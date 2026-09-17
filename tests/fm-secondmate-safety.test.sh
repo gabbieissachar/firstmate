@@ -864,22 +864,284 @@ test_home_seed_refuses_missing_projects_without_signal() {
   pass "home seeding fails loudly on accidental project omission and rejects mixed --no-projects"
 }
 
-test_home_seed_refuses_local_only_project() {
+test_home_seed_permits_local_only_project_with_origin() {
+  # LOCAL PATCH, not upstream (see the commit body): local-only projects used
+  # to be refused here because a secondmate's local-only landing was silent
+  # by construction (nothing synced its clone back to the captain's own).
+  # bin/fm-merge-local.sh now delivers to that clone directly and
+  # bin/fm-teardown.sh verifies against it, so the refusal this replaced no
+  # longer protects anything - a local-only project with a real origin seeds
+  # like any other mode.
   local home subhome err
   home="$TMP_ROOT/local-only-seed-home"
   subhome="$TMP_ROOT/local-only-seed-subhome"
   err="$TMP_ROOT/local-only-seed.err"
   mkdir -p "$home/projects" "$home/data" "$home/state"
   fm_git_init_commit "$home/projects/alpha"
+  fm_git_add_origin "$home/projects/alpha" "$TMP_ROOT/remotes/local-only-seed-alpha.git"
+  printf '%s\n' '- alpha [local-only] - alpha project (added 2026-06-22)' > "$home/data/projects.md"
+
+  FM_HOME="$home" FM_SECONDMATE_CHARTER='local-only domain' \
+    "$ROOT/bin/fm-home-seed.sh" design "$subhome" alpha >/dev/null 2>"$err" \
+    || fail "seed refused a local-only project with a real origin: $(cat "$err")"
+  assert_grep '- design - local-only domain' "$home/data/secondmates.md" "local-only seed registry line missing"
+  [ -d "$subhome/projects/alpha" ] || fail "local-only project was not cloned into the secondmate home"
+  pass "home seeding permits local-only projects that carry a real origin"
+}
+
+test_home_seed_refuses_local_only_project_without_origin() {
+  # The mode-specific refusal is gone, but every mode still needs an origin to
+  # clone from - a local-only project with no remote at all (this fleet's
+  # historically common case before every clone here got the captain's own
+  # clone as origin) still fails, just on the ordinary missing-origin path
+  # every other mode already uses.
+  local home subhome err
+  home="$TMP_ROOT/local-only-seed-no-origin-home"
+  subhome="$TMP_ROOT/local-only-seed-no-origin-subhome"
+  err="$TMP_ROOT/local-only-seed-no-origin.err"
+  mkdir -p "$home/projects" "$home/data" "$home/state"
+  fm_git_init_commit "$home/projects/alpha"
   printf '%s\n' '- alpha [local-only] - alpha project (added 2026-06-22)' > "$home/data/projects.md"
 
   if FM_HOME="$home" "$ROOT/bin/fm-home-seed.sh" design "$subhome" alpha >/dev/null 2>"$err"; then
-    fail "seed allowed a local-only project into a secondmate home"
+    fail "seed allowed a local-only project with no origin remote at all"
   fi
-  grep -F 'project alpha is local-only; secondmate routes support only no-mistakes and direct-PR projects' "$err" >/dev/null \
-    || fail "seed did not explain local-only project rejection"
-  [ ! -e "$subhome" ] || fail "seed created a subhome before rejecting a local-only project"
-  pass "home seeding refuses local-only projects"
+  grep -F 'project alpha is local-only but has no origin remote' "$err" >/dev/null \
+    || fail "seed did not explain the missing-origin rejection"
+  [ ! -e "$subhome" ] || fail "seed created a subhome before rejecting a project with no origin"
+  pass "home seeding still refuses a local-only project with no origin at all"
+}
+
+test_local_only_delivery_pending_on_captain_conflict() {
+  # Regression for decision-ledger.md C1/G12: a secondmate's local-only
+  # delivery must never silently discard or clobber the captain's own
+  # uncommitted work. When the captain's clone has an uncommitted edit in the
+  # same file the delivered commit touches, bin/fm-merge-local.sh must report
+  # "pending", never a silent "merged", and the captain's clone - its head,
+  # its dirty edit, and the delivery branch - must survive untouched.
+  # bin/fm-teardown.sh must still accept the work as landed, since it did
+  # reach the captain's clone (as the durable fm-delivery/<id> branch), just
+  # not yet fold into the captain's own branch.
+  local home id captain_clone fleet_clone wt before_captain_head out status fakebin
+
+  home="$TMP_ROOT/local-only-delivery-pending"
+  id=local-only-pending-delivery
+  captain_clone="$TMP_ROOT/captain-clone-pending"
+  fleet_clone="$home/projects/alpha"
+  wt="$home/projects/$id"
+  mkdir -p "$home/data" "$home/state"
+  fakebin=$(make_fake_tmux "$home")
+
+  # The captain's own clone: a real non-bare working checkout, exactly like
+  # every local-only project's origin in this fleet (decision-ledger.md G8),
+  # never a bare mirror.
+  fm_git_init_commit "$captain_clone"
+  printf 'captain base\n' > "$captain_clone/shared.txt"
+  git -C "$captain_clone" add shared.txt
+  git -C "$captain_clone" -c user.name='Firstmate Tests' -c user.email='tests@example.invalid' \
+    commit -qm 'add shared file'
+
+  # This home's fleet clone, seeded from the captain's clone exactly as
+  # fm-home-seed.sh's source_origin_url would (its origin IS the captain's
+  # own clone).
+  git clone --quiet "$captain_clone" "$fleet_clone"
+
+  # The crewmate's worktree, delivering a change to the SAME file the captain
+  # is about to edit.
+  git -C "$fleet_clone" worktree add --quiet -b "fm/$id" "$wt" \
+    || fail "could not add the crewmate worktree fixture"
+  printf 'captain base\ndelivered change\n' > "$wt/shared.txt"
+  git -C "$wt" add shared.txt
+  git -C "$wt" -c user.name='Firstmate Tests' -c user.email='tests@example.invalid' \
+    commit -qm 'deliver the change'
+
+  # The captain has an UNCOMMITTED edit in the same file - the overlap case
+  # decision-ledger.md G12 tested directly against git.
+  printf 'captain base\ncaptain is mid-edit\n' > "$captain_clone/shared.txt"
+  before_captain_head=$(git -C "$captain_clone" rev-parse HEAD)
+
+  fm_write_meta "$home/state/$id.meta" \
+    "window=firstmate:fm-$id" "endpoint_task_id=$id" "worktree=$wt" \
+    "project=$fleet_clone" "harness=codex" "kind=ship" "mode=local-only" \
+    "spawn_gen=fixture-$id"
+
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-merge-local.sh" "$id" 2>&1)
+  status=$?
+  [ "$status" -eq 0 ] || fail "delivery reported failure instead of pending: $out"
+  assert_contains "$out" "pending (overlapping local edits)" "delivery did not report the pending outcome"
+  assert_not_contains "$out" "merged: fm-delivery/$id landed" \
+    "delivery silently merged over the captain's uncommitted edit"
+
+  # The captain's clone is untouched: same head, same dirty edit, delivery
+  # branch retained as the durable record.
+  [ "$(git -C "$captain_clone" rev-parse HEAD)" = "$before_captain_head" ] \
+    || fail "captain clone's branch moved despite the reported conflict"
+  grep -qF 'captain is mid-edit' "$captain_clone/shared.txt" \
+    || fail "captain's uncommitted edit was discarded"
+  git -C "$captain_clone" show-ref --verify --quiet "refs/heads/fm-delivery/$id" \
+    || fail "delivery branch was not retained as the durable pending record"
+
+  # Teardown must not treat this as unlanded: the worktree's commit reached
+  # the captain's clone (it is on fm-delivery/<id>), even though it has not
+  # yet folded into the captain's own branch. A fake treehouse/tmux stands in
+  # for the pool-slot and window plumbing this test does not exercise.
+  PATH="$fakebin:$PATH" FM_HOME="$home" "$ROOT/bin/fm-teardown.sh" "$id" \
+    >"$home/teardown.out" 2>"$home/teardown.err" \
+    || fail "teardown refused pending-but-delivered work: $(cat "$home/teardown.err")"
+
+  pass "local-only delivery reports pending on a captain-clone conflict and discards nothing"
+}
+
+test_local_only_teardown_refuses_deleted_delivery_ref_with_dangling_object() {
+  # Regression for the 2026-09-17 adversarial review, HIGH #1: object
+  # existence is not delivery reachability. `git cat-file -e` proves only
+  # that the object database still holds a commit, which stays true after
+  # the one ref that ever pointed to it is deleted (with no gc run) - so a
+  # delivery branch removed without ever integrating its content must still
+  # be refused, not silently accepted as landed.
+  local home id captain_clone fleet_clone wt head_sha fakebin out status
+
+  home="$TMP_ROOT/local-only-dangling-object"
+  id=local-only-dangling-object
+  captain_clone="$TMP_ROOT/captain-clone-dangling"
+  fleet_clone="$home/projects/alpha"
+  wt="$home/projects/$id"
+  mkdir -p "$home/data" "$home/state"
+  fakebin=$(make_fake_tmux "$home")
+
+  fm_git_init_commit "$captain_clone"
+  git clone --quiet "$captain_clone" "$fleet_clone"
+  git -C "$fleet_clone" worktree add --quiet -b "fm/$id" "$wt" \
+    || fail "could not add the crewmate worktree fixture"
+  printf 'delivered change\n' > "$wt/delivered.txt"
+  git -C "$wt" add delivered.txt
+  git -C "$wt" -c user.name='Firstmate Tests' -c user.email='tests@example.invalid' \
+    commit -qm 'deliver the change'
+  head_sha=$(git -C "$wt" rev-parse HEAD)
+
+  fm_write_meta "$home/state/$id.meta" \
+    "window=firstmate:fm-$id" "endpoint_task_id=$id" "worktree=$wt" \
+    "project=$fleet_clone" "harness=codex" "kind=ship" "mode=local-only" \
+    "spawn_gen=fixture-$id"
+
+  # Deliver the commit as fm-delivery/<id>, then remove the ONLY ref that
+  # ever pointed to it, without running gc - the object stays in the object
+  # database exactly as the reviewer's reproduction showed.
+  git -C "$fleet_clone" push --quiet "$captain_clone" "$head_sha:refs/heads/fm-delivery/$id" \
+    || fail "could not push the delivery branch fixture"
+  git -C "$captain_clone" branch -D "fm-delivery/$id" >/dev/null \
+    || fail "could not delete the delivery branch fixture"
+  git -C "$captain_clone" cat-file -e "${head_sha}^{commit}" \
+    || fail "fixture setup broke: the delivered object should still be present after an ungc'd branch delete"
+
+  out=$(PATH="$fakebin:$PATH" FM_HOME="$home" "$ROOT/bin/fm-teardown.sh" "$id" 2>&1)
+  status=$?
+  [ "$status" -ne 0 ] || fail "teardown accepted a commit no branch in the captain clone retains: $out"
+  assert_contains "$out" "no branch in" "refusal did not name the missing-branch reason"
+  assert_contains "$out" "retains commit $head_sha" "refusal did not name the undelivered commit"
+
+  pass "teardown refuses a deleted delivery ref even though its object is still present"
+}
+
+test_local_only_teardown_refuses_despite_stale_origin_tracking_ref() {
+  # Regression for the 2026-09-17 adversarial review, HIGH #2: a stale
+  # refs/remotes/origin/fm-delivery/<id> tracking ref in the FLEET clone (the
+  # kind git leaves behind after any push whose destination matches the
+  # default fetch refspec, whether or not that update was asked for) must
+  # never let `git log HEAD --not --remotes` read the worktree as already
+  # pushed and skip the captain-clone verification entirely. The captain
+  # clone here never receives anything at all.
+  local home id captain_clone fleet_clone wt head_sha fakebin out status
+
+  home="$TMP_ROOT/local-only-stale-tracking-ref"
+  id=local-only-stale-tracking-ref
+  captain_clone="$TMP_ROOT/captain-clone-stale-tracking"
+  fleet_clone="$home/projects/alpha"
+  wt="$home/projects/$id"
+  mkdir -p "$home/data" "$home/state"
+  fakebin=$(make_fake_tmux "$home")
+
+  fm_git_init_commit "$captain_clone"
+  git clone --quiet "$captain_clone" "$fleet_clone"
+  git -C "$fleet_clone" worktree add --quiet -b "fm/$id" "$wt" \
+    || fail "could not add the crewmate worktree fixture"
+  printf 'delivered change\n' > "$wt/delivered.txt"
+  git -C "$wt" add delivered.txt
+  git -C "$wt" -c user.name='Firstmate Tests' -c user.email='tests@example.invalid' \
+    commit -qm 'deliver the change'
+  head_sha=$(git -C "$wt" rev-parse HEAD)
+
+  fm_write_meta "$home/state/$id.meta" \
+    "window=firstmate:fm-$id" "endpoint_task_id=$id" "worktree=$wt" \
+    "project=$fleet_clone" "harness=codex" "kind=ship" "mode=local-only" \
+    "spawn_gen=fixture-$id"
+
+  # Plant the stale tracking ref directly in the fleet clone - the captain
+  # clone never sees this commit at all.
+  git -C "$fleet_clone" update-ref "refs/remotes/origin/fm-delivery/$id" "$head_sha"
+  [ -z "$(git -C "$wt" log --oneline HEAD --not --remotes -- 2>/dev/null)" ] \
+    || fail "fixture setup broke: the stale tracking ref should already make HEAD read as pushed"
+  git -C "$captain_clone" show-ref --verify --quiet "refs/heads/fm-delivery/$id" \
+    && fail "fixture setup broke: the captain clone should never have received this branch"
+
+  out=$(PATH="$fakebin:$PATH" FM_HOME="$home" "$ROOT/bin/fm-teardown.sh" "$id" 2>&1)
+  status=$?
+  [ "$status" -ne 0 ] || fail "teardown accepted work the captain clone never received: $out"
+  assert_contains "$out" "has work not yet delivered to the captain's own clone" \
+    "refusal did not name the undelivered-to-captain reason"
+
+  pass "teardown still verifies the captain clone despite a stale fleet-clone tracking ref"
+}
+
+test_local_only_delivery_skips_merge_on_destination_mismatch() {
+  # Regression for the 2026-09-17 adversarial review, MEDIUM: fm-merge-local.sh
+  # must not fast-forward whatever branch the captain clone happens to have
+  # checked out ("ambient HEAD"). If that is not the project's expected
+  # default branch, the delivery still lands as a durable side branch, but
+  # the automatic merge must be skipped rather than risk touching unrelated
+  # active work on the wrong branch.
+  local home id captain_clone fleet_clone wt before_feature_head out status
+
+  home="$TMP_ROOT/local-only-destination-mismatch"
+  id=local-only-destination-mismatch
+  captain_clone="$TMP_ROOT/captain-clone-destination-mismatch"
+  fleet_clone="$home/projects/alpha"
+  wt="$home/projects/$id"
+  mkdir -p "$home/data" "$home/state"
+
+  fm_git_init_commit "$captain_clone"
+  git clone --quiet "$captain_clone" "$fleet_clone"
+  git -C "$fleet_clone" worktree add --quiet -b "fm/$id" "$wt" \
+    || fail "could not add the crewmate worktree fixture"
+  printf 'delivered change\n' > "$wt/delivered.txt"
+  git -C "$wt" add delivered.txt
+  git -C "$wt" -c user.name='Firstmate Tests' -c user.email='tests@example.invalid' \
+    commit -qm 'deliver the change'
+
+  # The captain has some unrelated branch checked out instead of the
+  # project's real default branch.
+  git -C "$captain_clone" checkout --quiet -b some-feature-branch
+  before_feature_head=$(git -C "$captain_clone" rev-parse HEAD)
+
+  fm_write_meta "$home/state/$id.meta" \
+    "window=firstmate:fm-$id" "endpoint_task_id=$id" "worktree=$wt" \
+    "project=$fleet_clone" "harness=codex" "kind=ship" "mode=local-only" \
+    "spawn_gen=fixture-$id"
+
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-merge-local.sh" "$id" 2>&1)
+  status=$?
+  [ "$status" -eq 0 ] || fail "delivery reported failure instead of pending: $out"
+  assert_contains "$out" "pending (destination mismatch)" \
+    "delivery did not report the destination-mismatch outcome"
+  assert_not_contains "$out" "merged: fm-delivery/$id landed" \
+    "delivery silently merged into the wrong checked-out branch"
+
+  [ "$(git -C "$captain_clone" rev-parse HEAD)" = "$before_feature_head" ] \
+    || fail "the wrong checked-out branch moved despite the reported mismatch"
+  git -C "$captain_clone" show-ref --verify --quiet "refs/heads/fm-delivery/$id" \
+    || fail "delivery branch was not retained as the durable pending record"
+
+  pass "local-only delivery skips the automatic merge when the captain clone has the wrong branch checked out"
 }
 
 test_home_seed_refuses_registry_delimiter_home() {
@@ -2981,7 +3243,12 @@ test_home_seed_refuses_projectless_home_with_symlinked_projects
 test_home_seed_refuses_projectless_home_with_non_directory_projects
 test_home_seed_refuses_projectless_home_with_uninspectable_registry
 test_home_seed_refuses_missing_projects_without_signal
-test_home_seed_refuses_local_only_project
+test_home_seed_permits_local_only_project_with_origin
+test_home_seed_refuses_local_only_project_without_origin
+test_local_only_delivery_pending_on_captain_conflict
+test_local_only_teardown_refuses_deleted_delivery_ref_with_dangling_object
+test_local_only_teardown_refuses_despite_stale_origin_tracking_ref
+test_local_only_delivery_skips_merge_on_destination_mismatch
 test_home_seed_refuses_registry_delimiter_home
 test_home_seed_refuses_active_home_and_root
 test_home_seed_refuses_home_marked_for_another_id

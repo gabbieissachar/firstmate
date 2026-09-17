@@ -769,9 +769,17 @@ test_local_only_merged_to_local_main_allows() {
   # Fast-forward the project's main to the worktree's HEAD commit so HEAD is
   # reachable from main. update-ref works whether or not main is checked out,
   # and the worktree shares the project's object db so the commit is visible.
+  # LOCAL PATCH, not upstream (see the commit body): the local-only landed
+  # check now asks the project's origin whether it holds the commit, not the
+  # project's own local branch (decision-ledger.md C1/G7 - a local-only
+  # clone's origin is the captain's own clone in this fleet, so a commit that
+  # never reached it never reached the captain either). Push the
+  # fast-forwarded branch to origin so this still represents genuinely landed
+  # work instead of the exact gap that check now closes.
   local wt_head
   wt_head=$(git -C "$case_dir/wt" rev-parse HEAD)
   git -C "$case_dir/project" update-ref refs/heads/main "$wt_head"
+  git -C "$case_dir/project" push -q origin main
 
   set +e
   run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
@@ -1890,6 +1898,11 @@ test_secondmate_home_teardown_delivers_final_line_or_refuses() {
   wt_commit "$case_dir" "merged work"
   wt_head=$(git -C "$case_dir/wt" rev-parse HEAD)
   git -C "$case_dir/project" update-ref refs/heads/main "$wt_head"
+  # LOCAL PATCH, not upstream (see the commit body): push so the landed check
+  # (now asking the project's origin, not its own local branch) sees this as
+  # genuinely delivered rather than refusing before this test's own concern
+  # (the parent-channel delivery) is ever reached.
+  git -C "$case_dir/project" push -q origin main
   printf 'working: shipping\ndone: PR https://github.com/example/repo/pull/9 checks green\n' \
     > "$case_dir/state/task-x1.status"
   set +e
@@ -1914,6 +1927,10 @@ test_secondmate_home_teardown_delivers_final_line_or_refuses() {
   wt_commit "$case_dir" "merged work"
   wt_head=$(git -C "$case_dir/wt" rev-parse HEAD)
   git -C "$case_dir/project" update-ref refs/heads/main "$wt_head"
+  # LOCAL PATCH, not upstream (see the commit body): push so this fixture's
+  # only refusal is the one it means to test (the parent channel write), not
+  # the landed check.
+  git -C "$case_dir/project" push -q origin main
   printf 'done: PR https://github.com/example/repo/pull/9 checks green\n' > "$case_dir/state/task-x1.status"
   set +e
   FM_HOME="$case_dir/home" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"

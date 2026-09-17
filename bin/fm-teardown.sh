@@ -66,9 +66,15 @@
 # A gh lookup error falls back to the content check; if that is also inconclusive,
 # teardown refuses rather than risk discarding unlanded work.
 # Uncommitted changes are never landed.
-# local-only projects additionally accept work merged into the local default
-# branch (firstmate performs that merge after configured approval) as a fallback
-# for the common case where there is no remote at all.
+# LOCAL PATCH, not upstream (see the commit body): local-only projects
+# additionally accept work delivered to the captain's own clone as landed.
+# bin/fm-merge-local.sh performs that delivery after configured approval,
+# pushing the merged commit there as a fm-delivery/<task-id> branch and
+# attempting to land it directly. This asks that clone whether it holds the
+# commit, never this home's own copy of the project: every local-only clone in
+# this fleet HAS a remote, and it is the captain's own clone, so a check
+# confined to this home's copy cannot tell whether the captain's clone ever
+# received anything - that gap was the defect this replaced.
 # Scout tasks (kind=scout in meta) carve out of that check: their worktree is
 # declared scratch and the report at data/<task-id>/report.md is the work
 # product. Teardown proceeds only once the report exists and the shared
@@ -1144,6 +1150,29 @@ default_branch() {
   return 1
 }
 
+# Resolve $PROJ's own origin as a local filesystem path: for a local-only
+# project that origin IS the captain's own working clone (see the local-only
+# landed check below). A non-local-path origin is a misconfiguration to
+# report rather than guess past. safe.bareRepository=all is passed on every
+# command that reads the resolved path directly: a captain clone is never
+# bare in this fleet (G8), but this path came from our own fleet
+# configuration, not an untrusted argument, so overriding a workstation's own
+# bare-repository safety default for it is not a new trust boundary.
+resolve_captain_clone() {
+  local proj=$1 url path
+  url=$(git -C "$proj" remote get-url origin 2>/dev/null || true)
+  [ -n "$url" ] || { echo "error: $proj has no origin remote; cannot verify delivery to the captain's clone" >&2; return 1; }
+  case "$url" in
+    file://*) path=${url#file://} ;;
+    /*) path=$url ;;
+    *) echo "error: origin of $proj ($url) is not a local filesystem path; cannot verify delivery to the captain's clone" >&2; return 1 ;;
+  esac
+  [ -d "$path" ] || { echo "error: captain clone $path (origin of $proj) does not exist" >&2; return 1; }
+  git -c safe.bareRepository=all -C "$path" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || { echo "error: $path (origin of $proj) is not a git repository" >&2; return 1; }
+  ( cd "$path" && pwd -P )
+}
+
 meta_value() {
   local meta=$1 key=$2
   fm_meta_get "$meta" "$key"
@@ -1663,7 +1692,8 @@ teardown_treehouse_return() {
 }
 
 validate_worktree_teardown_safety() {
-  local dirty_raw dirty unpushed_raw unpushed DEFAULT unmerged_raw unmerged branch
+  local dirty_raw dirty unpushed_raw unpushed DEFAULT branch head_sha captain_clone
+  local contains_raw contains_status non_origin_remote
   [ -d "$WT" ] || return 0
   [ "$FORCE" != "--force" ] || return 0
   case "$KIND" in
@@ -1690,23 +1720,51 @@ validate_worktree_teardown_safety() {
   fi
   unpushed=$(printf '%s\n' "$unpushed_raw" | head -5)
 
-  if [ -n "$unpushed" ] && [ "$MODE" = local-only ]; then
-    DEFAULT=$(default_branch) || { echo "REFUSED: cannot determine default branch for $PROJ; expected origin/HEAD, main, or master." >&2; return 1; }
-    if ! unmerged_raw=$(git -C "$WT" log --oneline HEAD --not "$DEFAULT" -- 2>/dev/null); then
-      if worktree_safety_blocked_by_lock "commits not on $DEFAULT"; then
-        return "$TEARDOWN_WORKTREE_SAFETY_LOCK_BLOCKED"
-      fi
-      echo "REFUSED: cannot inspect worktree $WT for commits not on $DEFAULT." >&2
-      echo "Restore the git index state, or get the captain's explicit OK to discard, then --force." >&2
+  if [ "$MODE" = local-only ]; then
+    if [ -n "$dirty" ]; then
+      echo "REFUSED: local-only worktree $WT has uncommitted changes." >&2
+      echo "uncommitted changes present" >&2
+      echo "Commit them (or get the captain's explicit OK to discard, then --force)." >&2
       return 1
     fi
-    unmerged=$(printf '%s\n' "$unmerged_raw" | head -5)
-    if [ -n "$dirty" ] || [ -n "$unmerged" ]; then
-      echo "REFUSED: local-only worktree $WT has work not yet merged into $DEFAULT and not on any remote." >&2
-      [ -n "$dirty" ] && echo "uncommitted changes present" >&2
-      [ -n "$unmerged" ] && printf 'commits not yet on %s:\n%s\n' "$DEFAULT" "$unmerged" >&2
-      echo "Merge the branch into local $DEFAULT first (bin/fm-merge-local.sh after the captain approves), or push to a fork/remote, or get the captain's explicit OK to discard, then --force." >&2
-      return 1
+    DEFAULT=$(default_branch) || { echo "REFUSED: cannot determine default branch for $PROJ; expected origin/HEAD, main, or master." >&2; return 1; }
+    # A genuinely different remote already holding this content (e.g. a
+    # fork-pushed upstream contribution) still counts as landed, same as any
+    # other mode - unrelated to this project's own captain-clone delivery.
+    # But this project's own "origin" tracking refs are excluded from that
+    # signal and verified against the captain clone directly instead,
+    # unconditionally: a stale refs/remotes/origin/fm-delivery/<id> ref left
+    # behind by fm-merge-local.sh's own earlier push (git updates a
+    # remote-tracking ref for any pushed ref matching the fetch refspec,
+    # refs/heads/* by default, whether or not that update was asked for) must
+    # never be read as proof the captain's clone actually retains anything
+    # (adversarial review, 2026-09-17, HIGH #2).
+    non_origin_remote=$(git -C "$WT" branch -r --contains HEAD 2>/dev/null | sed 's/^[* ]*//' | grep -v '^origin/' | head -1 || true)
+    if [ -z "$non_origin_remote" ]; then
+      if ! captain_clone=$(resolve_captain_clone "$PROJ"); then
+        echo "REFUSED: cannot verify delivery to the captain's clone for $WT." >&2
+        echo "Restore $PROJ's origin remote, or get the captain's explicit OK to discard, then --force." >&2
+        return 1
+      fi
+      head_sha=$(git -C "$WT" rev-parse --quiet --verify HEAD 2>/dev/null) || {
+        echo "REFUSED: cannot resolve HEAD in worktree $WT." >&2
+        return 1
+      }
+      # `git branch --contains` proves the commit is reachable from a live
+      # branch ref in the captain clone (fm-delivery/<id>, or the captain's
+      # own branch after a successful integration). `cat-file -e` alone is
+      # not enough: it proves only that the object survives in the database,
+      # which stays true even after the one ref that ever pointed to it is
+      # deleted and never garbage-collected (adversarial review, 2026-09-17,
+      # HIGH #1).
+      contains_status=0
+      contains_raw=$(git -c safe.bareRepository=all -C "$captain_clone" branch --contains "$head_sha" 2>/dev/null) || contains_status=$?
+      if [ "$contains_status" -ne 0 ] || [ -z "$contains_raw" ]; then
+        echo "REFUSED: local-only worktree $WT has work not yet delivered to the captain's own clone ($captain_clone) and not on any remote." >&2
+        echo "no branch in $captain_clone retains commit $head_sha" >&2
+        echo "Merge the branch into local $DEFAULT first (bin/fm-merge-local.sh after the captain approves), or push to a fork/remote, or get the captain's explicit OK to discard, then --force." >&2
+        return 1
+      fi
     fi
   elif [ -n "$dirty" ]; then
     echo "REFUSED: worktree $WT has uncommitted changes." >&2

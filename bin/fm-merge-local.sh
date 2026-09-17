@@ -14,6 +14,18 @@
 # merge, so a captain approval must be recorded as an `answer --release` before
 # this entrypoint is invoked. The lock ends when the fast-forward returns;
 # docs/captain-hold-lifecycle.md owns the accepted merge-to-cleanup residual.
+#
+# LOCAL PATCH, not upstream (see the commit body). After the fast-forward
+# above, $PROJ (this home's fleet clone) still has not reached the captain:
+# for every local-only project here, $PROJ's own "origin" IS the captain's
+# real working clone. This delivers the merged commit there as a
+# fm-delivery/<task-id> branch and attempts to land it directly, reporting one
+# of three outcomes (merged / pending (overlapping local edits) / failed).
+# bin/fm-teardown.sh's local-only landed check reads that same clone rather
+# than $PROJ, which is the defect this closes. A second lock, keyed on the
+# resolved captain-clone path rather than this task, serializes that
+# delivery: two homes (main plus any secondmate) can share one captain clone,
+# and the per-task lock above does not cover that race.
 # Usage: fm-merge-local.sh <task-id>
 set -eu
 
@@ -55,8 +67,10 @@ fi
 MERGE_EXPECTED_SPAWN_GEN=$FM_BACKLOG_META_SPAWN_GEN
 
 MERGE_CONTROL_LOCK=
+CLONE_DELIVERY_LOCK=
 merge_control_cleanup() {
   [ -z "$MERGE_CONTROL_LOCK" ] || fm_lock_release "$MERGE_CONTROL_LOCK" || true
+  [ -z "$CLONE_DELIVERY_LOCK" ] || fm_lock_release "$CLONE_DELIVERY_LOCK" || true
 }
 trap merge_control_cleanup EXIT
 MERGE_CONTROL_LOCK="$STATE/.control-$ID.lock"
@@ -132,4 +146,100 @@ fm_lock_release "$MERGE_CONTROL_LOCK" || true
 MERGE_CONTROL_LOCK=
 [ "$merge_status" -eq 0 ] || exit "$merge_status"
 after=$(git -C "$PROJ" rev-parse --short "$DEFAULT")
+after_full=$(git -C "$PROJ" rev-parse "$DEFAULT")
 echo "merged $BRANCH into local $DEFAULT ($before -> $after) in $PROJ"
+
+# Resolve $PROJ's own origin as a local filesystem path. Every local-only
+# project's origin here is the captain's own working clone (fm-home-seed.sh's
+# source_origin_url inherits it), never a hosted remote, so a non-local-path
+# origin is a misconfiguration to report rather than guess past.
+# safe.bareRepository=all is passed on every command that reads $CAPTAIN_CLONE
+# directly: a captain clone is never bare in this fleet (G8), but this path
+# came from our own fleet configuration, not an untrusted argument, so
+# overriding a workstation's own bare-repository safety default for it is not
+# a new trust boundary - it only changes how a repo we already resolved as
+# this project's configured origin gets inspected.
+resolve_captain_clone() {
+  local proj=$1 url path
+  url=$(git -C "$proj" remote get-url origin 2>/dev/null || true)
+  [ -n "$url" ] || { echo "error: $proj has no origin remote; cannot deliver to the captain's clone" >&2; return 1; }
+  case "$url" in
+    file://*) path=${url#file://} ;;
+    /*) path=$url ;;
+    *) echo "error: origin of $proj ($url) is not a local filesystem path; cannot deliver to the captain's clone" >&2; return 1 ;;
+  esac
+  [ -d "$path" ] || { echo "error: captain clone $path (origin of $proj) does not exist" >&2; return 1; }
+  git -c safe.bareRepository=all -C "$path" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || { echo "error: $path (origin of $proj) is not a git repository" >&2; return 1; }
+  ( cd "$path" && pwd -P )
+}
+
+CAPTAIN_CLONE=$(resolve_captain_clone "$PROJ") || exit 1
+PROJ_ABS=$(cd "$PROJ" && pwd -P)
+[ "$CAPTAIN_CLONE" != "$PROJ_ABS" ] || { echo "error: origin of $PROJ resolves back to $PROJ itself; refusing to deliver to itself" >&2; exit 1; }
+CAPTAIN_GIT_DIR=$(git -c safe.bareRepository=all -C "$CAPTAIN_CLONE" rev-parse --absolute-git-dir 2>/dev/null) \
+  || { echo "error: cannot resolve the git directory of $CAPTAIN_CLONE" >&2; exit 1; }
+
+DELIVERY_BRANCH="fm-delivery/$ID"
+
+# Two homes can deliver into the same captain clone; the per-task lock above
+# does not cover that race, so lock on the clone's own git directory instead
+# of the task, and hold it for this whole push-and-merge-attempt sequence.
+# The captain clone's checked-out branch is read fresh once, under this lock,
+# and used for both checks below rather than trusting an earlier snapshot.
+CLONE_DELIVERY_LOCK="$CAPTAIN_GIT_DIR/fm-delivery.lock"
+fm_lock_acquire_wait "$CLONE_DELIVERY_LOCK"
+
+captain_cur=$(git -c safe.bareRepository=all -C "$CAPTAIN_CLONE" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+
+# The delivery branch name must never collide with whatever the captain has
+# checked out. Git already refuses that push unconditionally with no config
+# change (decision-ledger.md G11 TEST 1), but task ids are assumed unique -
+# assert it rather than trust the assumption.
+if [ "$captain_cur" = "$DELIVERY_BRANCH" ]; then
+  fm_lock_release "$CLONE_DELIVERY_LOCK" || true
+  CLONE_DELIVERY_LOCK=
+  echo "error: refusing to deliver: $DELIVERY_BRANCH would collide with the captain clone's checked-out branch" >&2
+  exit 1
+fi
+
+push_status=0
+push_err=$(git -C "$PROJ" push --quiet origin "$after_full:refs/heads/$DELIVERY_BRANCH" 2>&1) || push_status=$?
+if [ "$push_status" -ne 0 ]; then
+  fm_lock_release "$CLONE_DELIVERY_LOCK" || true
+  CLONE_DELIVERY_LOCK=
+  echo "failed: could not deliver $after_full to $CAPTAIN_CLONE (push to $DELIVERY_BRANCH failed)" >&2
+  [ -z "$push_err" ] || printf '%s\n' "$push_err" >&2
+  exit 1
+fi
+
+# Only attempt the automatic merge when the captain clone actually has the
+# expected destination branch checked out. Merging into whatever happens to
+# be checked out ("ambient HEAD") can fast-forward and report success on the
+# wrong branch while $DEFAULT never moves, and can touch unrelated active
+# work on that branch (adversarial review, 2026-09-17, MEDIUM). A mismatch is
+# not a failure - the delivery branch is safely pushed either way - so it
+# takes the same safe "pending" outcome as a genuine merge conflict, just
+# without ever running the merge.
+capt_merge_status=0
+pending_label="overlapping local edits"
+merge_err=
+if [ "$captain_cur" != "$DEFAULT" ]; then
+  capt_merge_status=1
+  pending_label="destination mismatch"
+  merge_err="captain clone has '$captain_cur' checked out, not the expected destination '$DEFAULT'; leaving $DELIVERY_BRANCH in place rather than merging into an unexpected branch"
+else
+  merge_err=$(git -c safe.bareRepository=all -C "$CAPTAIN_CLONE" merge --ff-only "$DELIVERY_BRANCH" 2>&1) || capt_merge_status=$?
+fi
+if [ "$capt_merge_status" -eq 0 ]; then
+  git -c safe.bareRepository=all -C "$CAPTAIN_CLONE" branch -d "$DELIVERY_BRANCH" >/dev/null 2>&1 || true
+  git -C "$PROJ" update-ref -d "refs/remotes/origin/$DELIVERY_BRANCH" >/dev/null 2>&1 || true
+fi
+fm_lock_release "$CLONE_DELIVERY_LOCK" || true
+CLONE_DELIVERY_LOCK=
+if [ "$capt_merge_status" -eq 0 ]; then
+  echo "merged: $DELIVERY_BRANCH landed in $CAPTAIN_CLONE"
+else
+  echo "pending ($pending_label): $DELIVERY_BRANCH delivered to $CAPTAIN_CLONE but not yet integrated; it stays in place until the captain resolves it" >&2
+  printf '%s\n' "$merge_err" >&2
+fi
