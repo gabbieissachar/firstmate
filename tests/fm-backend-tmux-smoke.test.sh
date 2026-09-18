@@ -144,6 +144,71 @@ case "$large" in
 esac
 pass "real tmux: fm_backend_tmux_capture's -S -N bound trims old history for a small window and reaches it for a large one"
 
+# --- tty input cap before the pane shell holds its prompt -------------------
+#
+# A pane's tty only buffers a bounded amount of input while a foreground child
+# holds it, because that tty is in canonical mode (MAX_INPUT; 1024 bytes on
+# darwin). fm-spawn.sh's launch command exceeds that on the main harnesses, and a
+# truncated send leaves unbalanced quoting, so the Enter that follows submits a
+# fragment and no agent ever starts. This is the empirical half of that
+# guarantee: the cap is a platform constant, so the case establishes what this
+# platform actually does and then asserts the part that must hold everywhere -
+# once the shell holds its own prompt, its line editor owns the tty in raw mode
+# and the same payload arrives whole.
+#
+# Sized far above any plausible canonical buffer (darwin 1024, Linux n_tty 4096)
+# so a platform with a larger cap is reported rather than passing vacuously.
+cap_pad=$(printf 'x%.0s' $(seq 1 8000))
+cap_cmd="V='$cap_pad'; printf 'TTYCAP-%s-END\\n' \${#V}"
+[ "${#cap_cmd}" -gt 8000 ] || fail "the cap probe payload is too small to exercise any canonical buffer"
+
+settle_shell_prompt() {  # leave the pane at a prompt whatever state it is in
+  local i=0
+  while [ "$i" -lt 100 ]; do
+    tmux send-keys -t "$TARGET" C-c
+    tmux send-keys -t "$TARGET" -l "printf 'settled-%s\\n' now"
+    tmux send-keys -t "$TARGET" Enter
+    wait_for_capture_text "$TARGET" "settled-now" 10 && return 0
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# A foreground child holds the tty, which is the exact window `treehouse get`'s
+# nested interactive shell leaves open while it sources its startup files.
+settle_shell_prompt || fail "could not return the pane to a prompt before the cap probe"
+tmux send-keys -t "$TARGET" -l "clear; sleep 3"
+tmux send-keys -t "$TARGET" Enter
+sleep 0.5
+fm_backend_tmux_send_literal "$TARGET" "$cap_cmd" \
+  || fail "fm_backend_tmux_send_literal failed for the cap probe"
+fm_backend_tmux_send_key "$TARGET" Enter || fail "fm_backend_tmux_send_key Enter failed"
+if wait_for_capture_text "$TARGET" "TTYCAP-8000-END" 150; then
+  TTY_CAP_OBSERVED=false
+else
+  TTY_CAP_OBSERVED=true
+fi
+
+# Whatever the platform did above, the same payload must arrive whole once the
+# pane's own shell holds its prompt. That is the property fm-spawn.sh's
+# launch-send readiness gate depends on.
+settle_shell_prompt || fail "could not return the pane to a prompt after the cap probe"
+tmux send-keys -t "$TARGET" -l "clear; printf 'cleared-%s\\n' ok"
+tmux send-keys -t "$TARGET" Enter
+wait_for_capture_text "$TARGET" "cleared-ok" 50 || fail "the pane did not settle before the intact-send case"
+fm_backend_tmux_send_literal "$TARGET" "$cap_cmd" \
+  || fail "fm_backend_tmux_send_literal failed at the shell prompt"
+fm_backend_tmux_send_key "$TARGET" Enter || fail "fm_backend_tmux_send_key Enter failed"
+wait_for_capture_text "$TARGET" "TTYCAP-8000-END" 150 \
+  || fail "a ${#cap_cmd}-byte literal send did not survive even with the pane shell at its prompt"
+
+if [ "$TTY_CAP_OBSERVED" = true ]; then
+  pass "real tmux: a ${#cap_cmd}-byte literal send is lost while a foreground child holds the tty and arrives whole once the shell holds its prompt"
+else
+  pass "real tmux: a ${#cap_cmd}-byte literal send arrives whole at the shell prompt; this platform also buffered it under a foreground child, so its canonical cap is above that size"
+fi
+settle_shell_prompt || fail "could not return the pane to a prompt after the cap cases"
+
 # --- resolve_bare_selector (live-window-listing) -----------------------------
 
 resolved=$(fm_backend_tmux_resolve_bare_selector "$WINDOW") \

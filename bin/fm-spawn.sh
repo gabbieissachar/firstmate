@@ -3230,6 +3230,86 @@ spawn_send_key() { # <target> <key>
   esac
 }
 
+# A pane's tty drops keystrokes it cannot buffer. While a foreground child holds
+# that tty - `treehouse get`'s nested interactive shell sourcing its startup
+# files - the tty is in canonical mode, whose input queue is capped at MAX_INPUT
+# (1024 bytes on darwin). Every byte past the cap is discarded and partly
+# re-spliced, leaving a fragment whose quoting no longer balances; the separate
+# Enter then submits that fragment, so the harness never starts and no status
+# file or backend binding ever appears. Once the pane's own shell holds its
+# prompt its line editor owns the tty in raw mode, where no such cap applies.
+#
+# Measured on tmux 3.6a with zsh 5.9.1: against a pane with a foreground child,
+# 976 bytes arrive intact and 1026 corrupt, while the same payloads are intact at
+# any size once the shell holds its prompt. The budget below sits under that
+# cliff with margin, because the cap is a platform constant this cannot read.
+# Only the launch command approaches it - a claude launch line measures 1140
+# bytes, and 2342 with config/launch-env-allowlist, while every other send in
+# this path is under 150.
+#
+# tmux's `paste-buffer -p` is not an alternative: tmux emits bracketed-paste
+# markers only when the destination application has enabled them, which needs the
+# line editor already active - exactly what is missing here. Reading the tty's
+# own termios flags is not either; `stty -f` on a live pane tty disturbs the pane.
+FM_SPAWN_TTY_SAFE_BYTES=${FM_SPAWN_TTY_SAFE_BYTES:-768}
+
+# spawn_wait_for_shell_prompt: 0 when the launch command may be sent, 1 when this
+# pane was readable throughout and never reached a shell prompt.
+#
+# The worktree-discovery poll cannot stand in for this: it reads only the pane's
+# cwd, which `treehouse get`'s cd satisfies well before that nested shell reaches
+# a prompt. Only OUTPUT proves a command ran, so the probe assembles its marker
+# from two printf ARGUMENTS and the echoed command line therefore never contains
+# the marker contiguously. The probe is re-sent periodically because a shell still
+# inside its startup files can drop the submit, and a queued duplicate costs only
+# a second harmless printf.
+#
+# Two independent signals come back from one probe, and only both together can
+# tell an unready shell apart from a pane this guard cannot observe at all.
+#
+# A tty ECHOES typed characters immediately, before anything executes, so the
+# probe's own command line appearing proves a real tty is carrying our
+# keystrokes - verified against a real pane in both states. Its rendered OUTPUT
+# appears only once a shell actually ran it, which is the readiness this guard
+# needs. The stem is therefore the echo signal and the stem-plus-nonce the ready
+# signal, and the probe builds the marker from two printf ARGUMENTS so the echoed
+# command line can never carry the stem and nonce contiguously.
+#
+# No echo at all means our keystrokes are not reaching a tty we can see: a
+# backend whose capture is unavailable, or a stubbed pane that renders canned
+# text and executes nothing. This guard is an addition, so where it cannot
+# observe it steps aside and leaves the send exactly as it was rather than
+# denying a spawn on no evidence. Echo without output is the real hazard state -
+# a live pane whose shell has not taken its prompt - and that is what refuses.
+# Consecutive echo-less reads, never a single one, settle the difference, so one
+# transient capture hiccup on a live pane cannot be read as unobservable.
+spawn_wait_for_shell_prompt() { # <target>
+  local target=$1 nonce stem marker probe pane i=0 blind_reads=0
+  local max=${FM_SPAWN_PROMPT_POLLS:-120} interval=${FM_SPAWN_PROMPT_INTERVAL:-0.5}
+  local blind=${FM_SPAWN_PROMPT_UNREADABLE_READS:-6}
+  nonce="$ID-$$"
+  stem='FM-SPAWN-PROMPT-'
+  marker="$stem$nonce"
+  probe="printf '%s%s\\n' '$stem' '$nonce'"
+  while [ "$i" -lt "$max" ]; do
+    if [ $((i % 20)) -eq 0 ]; then
+      spawn_send_text_line "$target" "$probe" >/dev/null 2>&1 || true
+    fi
+    pane=$(fm_backend_capture "$BACKEND" "$target" 120 "$W" 2>/dev/null || true)
+    case "$pane" in
+    *"$marker"*) return 0 ;;
+    *"$stem"*) blind_reads=0 ;;
+    *)
+      blind_reads=$((blind_reads + 1))
+      [ "$blind_reads" -lt "$blind" ] || return 0
+      ;;
+    esac
+    i=$((i + 1))
+    sleep "$interval"
+  done
+  return 1
+}
+
 kimi_capture() {
   fm_backend_capture "$BACKEND" "$T" 120 "$W" 2>/dev/null || true
 }
@@ -4369,6 +4449,11 @@ if [ "$LAUNCH_ENV_ENABLED" = 1 ]; then
   LAUNCH="$LAUNCH_ENV_PREFIX /bin/sh -c $(shell_quote "$LAUNCH")"
 fi
 sleep 0.3
+if [ "${#LAUNCH}" -gt "$FM_SPAWN_TTY_SAFE_BYTES" ] && ! spawn_wait_for_shell_prompt "$T"; then
+  printf 'failed: %s\n' "the pane shell never reached its own prompt, so the launch command could not be sent without the tty truncating it" >>"$STATE/$ID.status"
+  echo "error: the pane shell in window $T never reached its own prompt; refusing to send the ${#LAUNCH}-byte launch command into a tty that would silently truncate it" >&2
+  exit 1
+fi
 spawn_send_literal "$T" "$LAUNCH"
 sleep 0.3
 if [ "${HERDR_PROJECTED:-0}" -eq 1 ]; then
