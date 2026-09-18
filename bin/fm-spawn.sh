@@ -3464,7 +3464,14 @@ if [ "$RELAUNCH" -eq 1 ]; then
   fi
   [ "$KIND" = secondmate ] || validate_spawn_worktree "relaunch" "$T"
 elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
-  spawn_send_text_line "$WT_TARGET" 'treehouse get'
+  # Treehouse's own pool identity is keyed only by the project's remote URL
+  # (repo-basename + hash of origin), never by which home is asking, so two
+  # homes cloning the same project from the same origin would otherwise share
+  # one physical worktree pool and collide. Pin the pool root per home instead
+  # of accepting treehouse's machine-wide default.
+  spawn_treehouse_root=${FM_HOME}/state
+  spawn_treehouse_root=${spawn_treehouse_root//\'/\'\\\'\'}
+  spawn_send_text_line "$WT_TARGET" "TREEHOUSE_ROOT='$spawn_treehouse_root' treehouse get"
 
   # Wait for the treehouse subshell: the pane's cwd moves from the project to the worktree.
   # Target the stable window id, not the name: if the name is ever lost (e.g. an
