@@ -337,8 +337,11 @@ run_gate_spawn() {
     "$SPAWN" "$id" "$PROJ_DIR" --mode no-mistakes --yolo off 2>&1
 }
 
+# Anchored on the brief handoff every harness template carries, not on one
+# harness's approval flags: those flags have gone stale in assertions before, and
+# what these cases need to know is only whether the launch command was sent.
 launch_line_was_sent() {
-  grep -q 'ask-for-approval' "$LAUNCH_LOG"
+  grep -q 'encode launch-brief' "$LAUNCH_LOG"
 }
 
 # A pane whose shell reaches its prompt is what the gate waits for, and the

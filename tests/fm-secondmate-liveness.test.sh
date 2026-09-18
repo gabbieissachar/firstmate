@@ -162,12 +162,28 @@ SH
 test_herdr_agent_state_preserves_husk_classifier() {
   local pane_state expected out
 
+  # The husk mapping is asserted against a server that is positively RUNNING, so
+  # these cases exercise the classifier alone. Leaving the server probe unstubbed
+  # made this loop environment-dependent: the fictitious session below has no
+  # server, the probe answers `stopped`, and the recovery-grade widening in
+  # fm_backend_herdr_agent_state then correctly turned `unknown` into `missing`.
   for row in 'dead missing' 'no-agent dead' 'live alive' 'unknown unreadable'; do
     pane_state=${row%% *}
     expected=${row#* }
-    out=$(FM_TEST_PANE_STATE="$pane_state" bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_pane_agent_state() { printf "%s" "$FM_TEST_PANE_STATE"; }; fm_backend_herdr_agent_state "sess:p1"' "$ROOT")
+    out=$(FM_TEST_PANE_STATE="$pane_state" bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_pane_agent_state() { printf "%s" "$FM_TEST_PANE_STATE"; }; fm_backend_herdr_server_running_state() { printf "running"; }; fm_backend_herdr_agent_state "sess:p1"' "$ROOT")
     [ "$out" = "$expected" ] || fail "Herdr pane state $pane_state should map to $expected, got '$out'"
   done
+
+  # The one deliberate exception (issue #4091): a positively stopped server is
+  # authoritative absence for every pane in that session, so an otherwise
+  # ambiguous read widens to `missing` instead of stranding the task.
+  out=$(bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_pane_agent_state() { printf "unknown"; }; fm_backend_herdr_server_running_state() { printf "stopped"; }; fm_backend_herdr_agent_state "sess:p1"' "$ROOT")
+  [ "$out" = missing ] || fail "an unknown pane on a positively stopped Herdr server should widen to missing, got '$out'"
+
+  # A server whose own state cannot be read stays ambiguous: absence is claimed
+  # only from positive evidence of it.
+  out=$(bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_pane_agent_state() { printf "unknown"; }; fm_backend_herdr_server_running_state() { printf "unknown"; }; fm_backend_herdr_agent_state "sess:p1"' "$ROOT")
+  [ "$out" = unreadable ] || fail "an unknown pane on an unreadable Herdr server should stay unreadable, got '$out'"
 
   out=$(bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_agent_state "no-colon-target"' "$ROOT")
   [ "$out" = unreadable ] || fail "an unparseable Herdr target should classify as unreadable, got '$out'"
