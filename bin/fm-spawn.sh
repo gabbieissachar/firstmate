@@ -3254,7 +3254,7 @@ spawn_send_key() { # <target> <key>
 FM_SPAWN_TTY_SAFE_BYTES=${FM_SPAWN_TTY_SAFE_BYTES:-768}
 
 # spawn_wait_for_shell_prompt: 0 when the launch command may be sent, 1 when this
-# pane was readable throughout and never reached a shell prompt.
+# pane was observable throughout and never reached a shell prompt.
 #
 # The worktree-discovery poll cannot stand in for this: it reads only the pane's
 # cwd, which `treehouse get`'s cd satisfies well before that nested shell reaches
@@ -3275,14 +3275,26 @@ FM_SPAWN_TTY_SAFE_BYTES=${FM_SPAWN_TTY_SAFE_BYTES:-768}
 # signal, and the probe builds the marker from two printf ARGUMENTS so the echoed
 # command line can never carry the stem and nonce contiguously.
 #
-# No echo at all means our keystrokes are not reaching a tty we can see: a
-# backend whose capture is unavailable, or a stubbed pane that renders canned
-# text and executes nothing. This guard is an addition, so where it cannot
-# observe it steps aside and leaves the send exactly as it was rather than
-# denying a spawn on no evidence. Echo without output is the real hazard state -
-# a live pane whose shell has not taken its prompt - and that is what refuses.
-# Consecutive echo-less reads, never a single one, settle the difference, so one
-# transient capture hiccup on a live pane cannot be read as unobservable.
+# Echo without output is the real hazard state - a live pane whose shell has not
+# taken its prompt - and that is what refuses, after the full prompt budget.
+#
+# The third case is a pane this guard cannot observe AT ALL, and only an EMPTY
+# capture may be read that way. This guard is an addition, so where it can see
+# nothing it steps aside and leaves the send exactly as it was rather than
+# denying a spawn on no evidence. Consecutive empty reads, never a single one,
+# settle it, so one transient capture hiccup cannot be mistaken for a backend
+# without usable capture.
+#
+# A capture that returns CONTENT but not our echo is not that case, and reading
+# it as unobservable was a hole: a foreground child holding the tty with echo
+# disabled renders exactly that, and stepping aside there hands the oversized
+# launch to the canonical-mode tty this guard exists to keep it away from. Any
+# non-empty capture proves the channel works, so the absence of our echo is then
+# evidence about the PANE, not about our ability to see it - the poll keeps
+# waiting and refuses at the budget. The cost of being wrong is bounded and
+# loud: only over-budget launches probe at all, and a backend that renders a
+# frame but never its pane's own keystrokes fails with a named reason instead of
+# corrupting the launch silently.
 spawn_wait_for_shell_prompt() { # <target>
   local target=$1 nonce stem marker probe pane i=0 blind_reads=0
   local max=${FM_SPAWN_PROMPT_POLLS:-120} interval=${FM_SPAWN_PROMPT_INTERVAL:-0.5}
@@ -3299,6 +3311,7 @@ spawn_wait_for_shell_prompt() { # <target>
     case "$pane" in
     *"$marker"*) return 0 ;;
     *"$stem"*) blind_reads=0 ;;
+    *[![:space:]]*) blind_reads=0 ;;
     *)
       blind_reads=$((blind_reads + 1))
       [ "$blind_reads" -lt "$blind" ] || return 0
@@ -4449,9 +4462,17 @@ if [ "$LAUNCH_ENV_ENABLED" = 1 ]; then
   LAUNCH="$LAUNCH_ENV_PREFIX /bin/sh -c $(shell_quote "$LAUNCH")"
 fi
 sleep 0.3
-if [ "${#LAUNCH}" -gt "$FM_SPAWN_TTY_SAFE_BYTES" ] && ! spawn_wait_for_shell_prompt "$T"; then
+# BYTES, not characters. The tty's canonical-mode input cap counts bytes, and
+# `${#LAUNCH}` counts CHARACTERS under this fleet's UTF-8 locale, so the two
+# disagree the moment anything non-ASCII reaches the launch line. The brief,
+# state, home, and worktree paths interpolated above are absolute host paths and
+# are not restricted to ASCII: 600 characters of two-byte glyphs measure 600
+# against this budget while arriving as 1200 bytes, straight through the gate and
+# into the corruption zone it exists to keep the launch out of.
+LAUNCH_BYTES=$(printf '%s' "$LAUNCH" | LC_ALL=C wc -c | tr -d ' ')
+if [ "$LAUNCH_BYTES" -gt "$FM_SPAWN_TTY_SAFE_BYTES" ] && ! spawn_wait_for_shell_prompt "$T"; then
   printf 'failed: %s\n' "the pane shell never reached its own prompt, so the launch command could not be sent without the tty truncating it" >>"$STATE/$ID.status"
-  echo "error: the pane shell in window $T never reached its own prompt; refusing to send the ${#LAUNCH}-byte launch command into a tty that would silently truncate it" >&2
+  echo "error: the pane shell in window $T never reached its own prompt; refusing to send the ${LAUNCH_BYTES}-byte launch command into a tty that would silently truncate it" >&2
   exit 1
 fi
 spawn_send_literal "$T" "$LAUNCH"

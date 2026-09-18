@@ -240,8 +240,14 @@ test_primary_checkout_that_never_settles_fails_at_the_deadline() {
 #   ready  - renders the probe's marker, as a shell at its prompt would
 #   echo   - renders the probe's command line only, as a live pane whose shell
 #            has not taken its prompt does
-#   blind  - renders unrelated canned text and never our keystrokes, as a
-#            stubbed pane or a backend without usable capture does
+#   blind  - renders NOTHING at all, as a backend whose capture is unavailable
+#            does. This, and only this, is what lets the gate step aside.
+#   no-echo - renders unrelated canned text but never our keystrokes, as a live
+#            pane whose tty is held by a foreground child with echo disabled
+#            does. Observable, and never ready.
+#   slow   - echoes immediately but renders the marker only after
+#            FM_FAKE_READY_AFTER captures, as a healthy shell with a slow
+#            startup does
 # It also logs every send-keys payload so a test can prove whether the launch
 # command was sent at all.
 make_gate_fakebin() {
@@ -261,15 +267,24 @@ case "${1:-}" in
   list-windows) exit 0 ;;
   has-session|new-session|new-window|kill-window) exit 0 ;;
   capture-pane)
-    printf 'canned pane text that is not our keystrokes\n'
+    # An unobservable pane renders nothing whatsoever.
     [ "$MODE" = blind ] && exit 0
+    printf 'canned pane text that is not our keystrokes\n'
+    # Visible, but its tty never carries our keystrokes back.
+    [ "$MODE" = no-echo ] && exit 0
     [ -s "${FM_FAKE_PROBE_FILE:?}" ] || exit 0
     # The echoed command line, exactly as a tty would show it.
     cat "$FM_FAKE_PROBE_FILE"
     # Only a shell that ran it produces the rendered marker.
-    if [ "$MODE" = ready ]; then
-      sed -n "s/.*'\\(FM-SPAWN-PROMPT-\\)' '\\([^']*\\)'.*/\\1\\2/p" "$FM_FAKE_PROBE_FILE"
-    fi
+    case "$MODE" in
+      ready) ;;
+      slow)
+        printf 'x\n' >> "${FM_FAKE_CAPTURE_COUNT:?}"
+        [ "$(wc -l < "$FM_FAKE_CAPTURE_COUNT")" -ge "${FM_FAKE_READY_AFTER:-5}" ] || exit 0
+        ;;
+      *) exit 0 ;;
+    esac
+    sed -n "s/.*'\\(FM-SPAWN-PROMPT-\\)' '\\([^']*\\)'.*/\\1\\2/p" "$FM_FAKE_PROBE_FILE"
     exit 0
     ;;
   send-keys)
@@ -298,14 +313,17 @@ SH
 }
 
 # make_gate_case <name> <id> <mode> -> case record
+# <name> <id> <mode> [dir-name]: dir-name defaults to name, and exists so a case
+# can put non-ASCII into every absolute path the launch line interpolates while
+# the git branch below stays ASCII.
 make_gate_case() {
-  local name=$1 id=$2 mode=$3 case_dir home proj wt fakebin
-  case_dir="$TMP_ROOT/$name"
+  local name=$1 id=$2 mode=$3 dir_name=${4:-$1} harness=${5:-codex} case_dir home proj wt fakebin
+  case_dir="$TMP_ROOT/$dir_name"
   home="$case_dir/home"
   proj="$case_dir/project"
   wt="$case_dir/wt"
   fakebin=$(make_gate_fakebin "$case_dir/fake" "$mode")
-  fm_test_spawn_home "$home" codex
+  fm_test_spawn_home "$home" "$harness"
   fm_git_worktree "$proj" "$wt" "wt-$name"
   fm_test_spawn_brief "$home" "$id" "Exercise the launch-send readiness gate for $id."
   fm_test_fake_sleep_noop "$fakebin"
@@ -318,20 +336,28 @@ $1
 EOF
   PROBE_FILE="$GATE_DIR/probe-echo"
   LAUNCH_LOG="$GATE_DIR/launch.log"
+  CAPTURE_COUNT="$GATE_DIR/capture-count"
   : > "$PROBE_FILE"
   : > "$LAUNCH_LOG"
+  : > "$CAPTURE_COUNT"
 }
 
 # <id> [safe-bytes]: a tiny budget makes the gate engage for any launch line, so
 # these cases pin the gate itself rather than one harness template's byte count.
+# The literal `default` leaves FM_SPAWN_TTY_SAFE_BYTES unset instead, which is
+# how the two cases at the end of this file drive the REAL shipped budget
+# against a real harness template's real launch line.
 run_gate_spawn() {
   local id=$1 safe=${2:-1}
-  FM_ROOT_OVERRIDE='' FM_HOME="$HOME_DIR" \
+  local -a budget=()
+  [ "$safe" = default ] || budget=(FM_SPAWN_TTY_SAFE_BYTES="$safe")
+  env FM_ROOT_OVERRIDE='' FM_HOME="$HOME_DIR" \
     FM_STATE_OVERRIDE="$HOME_DIR/state" FM_DATA_OVERRIDE="$HOME_DIR/data" \
     FM_PROJECTS_OVERRIDE="$HOME_DIR/projects" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
     FM_SPAWN_NO_GUARD=1 TMUX="fake,1,0" FM_FAKE_PANE_PATH="$WT_DIR" \
     FM_FAKE_PROBE_FILE="$PROBE_FILE" FM_FAKE_LAUNCH_LOG="$LAUNCH_LOG" \
-    FM_SPAWN_TTY_SAFE_BYTES="$safe" FM_SPAWN_PROMPT_POLLS=12 \
+    FM_FAKE_CAPTURE_COUNT="$CAPTURE_COUNT" FM_FAKE_READY_AFTER="${READY_AFTER:-5}" \
+    "${budget[@]}" FM_SPAWN_PROMPT_POLLS=12 \
     FM_SPAWN_PROMPT_INTERVAL=0 FM_SPAWN_PROMPT_UNREADABLE_READS=3 \
     PATH="$FAKEBIN_DIR:$PATH" \
     "$SPAWN" "$id" "$PROJ_DIR" --mode no-mistakes --yolo off 2>&1
@@ -382,8 +408,9 @@ test_launch_send_refuses_a_pane_that_never_reaches_a_prompt() {
   pass "a live pane whose shell never reaches a prompt refuses instead of corrupting the launch"
 }
 
-# A pane that never shows our keystrokes proves nothing about its shell, so the
-# gate steps aside and the send stays exactly as it was before this guard.
+# A pane this guard cannot see AT ALL proves nothing about its shell, so the gate
+# steps aside and the send stays exactly as it was before this guard. Only an
+# empty capture earns that: see the case below for the pane it can see.
 test_launch_send_proceeds_when_the_pane_cannot_be_observed() {
   local rec id out status
   id=gate-blind-z7
@@ -416,6 +443,147 @@ test_launch_send_inside_the_budget_skips_the_gate() {
   pass "a launch line inside the tty budget is sent without probing the pane"
 }
 
+# The hole this closes: a pane whose capture WORKS but whose tty never echoes -
+# a foreground child holding it with echo disabled - is observable, not
+# unobservable. Reading it as unobservable stepped the gate aside and handed the
+# oversized launch to exactly the canonical-mode tty the gate exists to avoid.
+test_launch_send_refuses_a_pane_it_can_see_but_that_never_echoes() {
+  local rec id out status
+  id=gate-no-echo-z10
+  rec=$(make_gate_case gate-no-echo "$id" no-echo)
+  read_gate_record "$rec"
+
+  out=$(run_gate_spawn "$id")
+  status=$?
+  [ "$status" -ne 0 ] || \
+    fail "a visible pane that never echoed our keystrokes was treated as unobservable"$'\n'"$out"
+  if launch_line_was_sent; then
+    fail "the launch command was sent into a pane with no shell prompt"$'\n'"$(cat "$LAUNCH_LOG")"
+  fi
+  assert_grep 'never reached its own prompt' "$HOME_DIR/state/$id.status" \
+    "the refusal was not recorded as a failure firstmate can see"
+  pass "a pane the gate can see but that never echoes refuses instead of stepping aside"
+}
+
+# The refusal is terminal and no caller retries it, so the budget has to be wide
+# enough for a healthy shell on a loaded machine. A startup that takes most of
+# the budget must still end in an ordinary spawn, not a refusal.
+test_launch_send_waits_through_a_slow_but_healthy_shell_startup() {
+  local rec id out status READY_AFTER captures
+  id=gate-slow-z11
+  READY_AFTER=9
+  rec=$(make_gate_case gate-slow "$id" slow)
+  read_gate_record "$rec"
+
+  out=$(run_gate_spawn "$id")
+  status=$?
+  expect_code 0 "$status" "a slow but healthy shell should be waited for, not refused"$'\n'"$out"
+  launch_line_was_sent || fail "the launch command was never sent"$'\n'"$(cat "$LAUNCH_LOG")"
+  captures=$(wc -l < "$CAPTURE_COUNT" | tr -d ' ')
+  [ "$captures" -ge "$READY_AFTER" ] || \
+    fail "the gate did not wait through the slow startup (captures=$captures)"
+  pass "a shell that is slow but healthy is waited for within the prompt budget"
+}
+
+# FM_SPAWN_TTY_SAFE_BYTES is a BYTE budget and `${#LAUNCH}` counts CHARACTERS.
+# Under a UTF-8 locale the two diverge the moment anything non-ASCII reaches the
+# launch line, and the brief, state, home, and worktree paths interpolated into
+# it are absolute host paths with no ASCII restriction. A character check
+# therefore waves an oversized launch straight into the canonical-mode cap.
+#
+# The budget is taken from the launch line fm-spawn actually sent, so this pins
+# the real measurement rather than a guess at it: set to exactly the CHARACTER
+# count, a character check cannot fire (chars > chars is false) while a byte
+# check must (bytes > chars, because the path is multibyte).
+test_launch_send_gate_measures_bytes_not_characters() {
+  local pad rec id_measure id_enforce dir_a dir_b out status launch chars bytes
+
+  pad=$(printf '\xc3\xa9%.0s' $(seq 1 200))
+  dir_a="gate-mb-a-$pad"
+  dir_b="gate-mb-b-$pad"
+  id_measure=gate-mb-measure-z9
+  id_enforce=gate-mb-enforce-z9
+  # The measured budget only transfers if both runs build a launch line of the
+  # same length, so the two cases differ by ASCII of identical width.
+  [ "${#dir_a}" -eq "${#dir_b}" ] || fail "multibyte case dirs must be the same length"
+  [ "${#id_measure}" -eq "${#id_enforce}" ] || fail "multibyte case ids must be the same length"
+
+  # Measure: a budget nothing can exceed, so the launch line is sent and logged.
+  rec=$(make_gate_case gate-mb-a "$id_measure" ready "$dir_a")
+  read_gate_record "$rec"
+  out=$(run_gate_spawn "$id_measure" 999999)
+  status=$?
+  expect_code 0 "$status" "the measuring spawn should succeed"$'\n'"$out"
+  launch=$(grep 'encode launch-brief' "$LAUNCH_LOG" | head -1)
+  [ -n "$launch" ] || fail "no launch line was logged to measure"
+  chars=${#launch}
+  bytes=$(printf '%s' "$launch" | LC_ALL=C wc -c | tr -d ' ')
+  [ "$bytes" -gt "$chars" ] || \
+    fail "the multibyte path never reached the launch line (chars=$chars bytes=$bytes)"
+
+  # Enforce: the same launch line, a budget equal to its CHARACTER count, and a
+  # pane whose shell never reaches a prompt.
+  rec=$(make_gate_case gate-mb-b "$id_enforce" echo "$dir_b")
+  read_gate_record "$rec"
+  out=$(run_gate_spawn "$id_enforce" "$chars")
+  status=$?
+  [ "$status" -ne 0 ] || \
+    fail "a $bytes-byte launch cleared a $chars-byte budget: the gate is counting characters"$'\n'"$out"
+  if launch_line_was_sent; then
+    fail "the oversized launch was sent despite the refusal"$'\n'"$(cat "$LAUNCH_LOG")"
+  fi
+  assert_contains "$out" "$bytes-byte" \
+    "the refusal did not report the launch size in bytes"
+  pass "the launch-send gate measures the launch in bytes, not characters"
+}
+
+# The cases above force the budget, so none of them proves the SHIPPED budget
+# engages for a real harness template. These two drive the real default against
+# real launch lines, from opposite sides, on a pane whose shell never reaches a
+# prompt - so each outcome is decided purely by the launch line's own size.
+#
+# Measured on this suite's paths: the default harness template lands at 1069 to
+# 1130 bytes and codex at 406 to 520, so both sit a few hundred bytes clear of
+# the 768 default rather than near it.
+test_default_budget_gates_a_real_default_harness_launch() {
+  local rec id out status
+  id=gate-default-long-z12
+  rec=$(make_gate_case gate-default-long "$id" echo gate-default-long claude)
+  read_gate_record "$rec"
+
+  out=$(run_gate_spawn "$id" default)
+  status=$?
+  [ "$status" -ne 0 ] || \
+    fail "the shipped budget did not gate a real default-harness launch"$'\n'"$out"
+  if launch_line_was_sent; then
+    fail "the launch command was sent despite the refusal"$'\n'"$(cat "$LAUNCH_LOG")"
+  fi
+  grep -q 'FM-SPAWN-PROMPT-' "$LAUNCH_LOG" || \
+    fail "the gate never probed the pane at the shipped budget"$'\n'"$(cat "$LAUNCH_LOG")"
+  assert_contains "$out" "never reached its own prompt" \
+    "the refusal did not name the unready shell"
+  pass "the shipped budget gates a real default-harness launch line"
+}
+
+# The other side, and the reason the budget is not simply zero: a launch line
+# that is naturally safe must not pay for a probe, and must still be sent even
+# though this pane's shell never reaches a prompt.
+test_default_budget_leaves_a_naturally_short_launch_ungated() {
+  local rec id out status
+  id=gate-default-short-z13
+  rec=$(make_gate_case gate-default-short "$id" echo gate-default-short codex)
+  read_gate_record "$rec"
+
+  out=$(run_gate_spawn "$id" default)
+  status=$?
+  expect_code 0 "$status" "a naturally short launch line should not be gated"$'\n'"$out"
+  launch_line_was_sent || fail "the launch command was never sent"$'\n'"$(cat "$LAUNCH_LOG")"
+  if grep -q 'FM-SPAWN-PROMPT-' "$LAUNCH_LOG"; then
+    fail "a naturally short launch probed the pane anyway"$'\n'"$(cat "$LAUNCH_LOG")"
+  fi
+  pass "a naturally short launch line is sent at the shipped budget without probing"
+}
+
 test_single_stale_first_read_is_not_accepted
 test_already_settled_pane_costs_one_confirm_read
 test_transient_primary_checkout_is_not_accepted
@@ -424,5 +592,10 @@ test_launch_send_proceeds_once_the_shell_reaches_its_prompt
 test_launch_send_refuses_a_pane_that_never_reaches_a_prompt
 test_launch_send_proceeds_when_the_pane_cannot_be_observed
 test_launch_send_inside_the_budget_skips_the_gate
+test_launch_send_refuses_a_pane_it_can_see_but_that_never_echoes
+test_launch_send_waits_through_a_slow_but_healthy_shell_startup
+test_launch_send_gate_measures_bytes_not_characters
+test_default_budget_gates_a_real_default_harness_launch
+test_default_budget_leaves_a_naturally_short_launch_ungated
 
 echo "# all fm-spawn-worktree-settle tests passed"
