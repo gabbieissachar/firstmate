@@ -102,4 +102,99 @@ test_same_origin_clones_resolve_to_different_pool_roots() {
   pass "fm-spawn: two homes cloning the same real origin pin two different treehouse pool roots"
 }
 
+# --- recovery skill uses the per-home root too (adversarial-review P1) -----
+
+# stuck-crewmate-recovery's own supervisor-facing inspection command must
+# carry the same per-home TREEHOUSE_ROOT the fix pins in fm-spawn.sh, or a
+# supervisor inspecting a stuck task would read the OLD default pool - blind
+# to anything acquired under the new per-home root - and could misdiagnose
+# whether a recorded worktree is safe to relaunch.
+test_recovery_skill_pins_per_home_treehouse_root() {
+  local skill="$ROOT/.agents/skills/stuck-crewmate-recovery/SKILL.md"
+  assert_present "$skill" "stuck-crewmate-recovery skill file is missing"
+  # shellcheck disable=SC2016 # $FM_HOME is literal Markdown, not a shell expansion here.
+  assert_grep 'TREEHOUSE_ROOT="$FM_HOME/state" treehouse status' "$skill" \
+    "recovery playbook must inspect the per-home treehouse pool, not the machine-wide default"
+  pass "stuck-crewmate-recovery: recovery inspection command carries the per-home TREEHOUSE_ROOT"
+}
+
+# --- legacy pool report: read-only migration inventory (adversarial-review P2) ---
+
+# A "poison" treehouse fake: fails loudly and logs if ever invoked, so a pass
+# here behaviorally proves fm-treehouse-legacy-pool-report.sh never shells
+# out to treehouse at all (it only reads treehouse-state.json and git status
+# directly) - not just that it happens not to call destroy/prune today.
+make_poison_treehouse_fakebin() {
+  local dir=$1 log=$2 fakebin
+  fakebin=$(fm_fakebin "$dir")
+  cat > "$fakebin/treehouse" <<SH
+#!/usr/bin/env bash
+printf 'treehouse %s\n' "\$*" >> "$log"
+exit 1
+SH
+  chmod +x "$fakebin/treehouse"
+  printf '%s\n' "$fakebin"
+}
+
+test_legacy_pool_report_flags_state_without_destroying() {
+  local legacy_root home dirty_wt clean_wt fakebin poison_log out status
+
+  legacy_root="$TMP_ROOT/legacy-report-root"
+  home="$TMP_ROOT/legacy-report-home"
+  mkdir -p "$legacy_root/proj-abc123/1/proj" "$legacy_root/proj-abc123/2/proj" \
+    "$home/state"
+
+  git init -q -b main "$legacy_root/proj-abc123/1/proj"
+  git -C "$legacy_root/proj-abc123/1/proj" commit -q --allow-empty -m init
+  echo dirty >> "$legacy_root/proj-abc123/1/proj/f.txt"
+
+  git init -q -b main "$legacy_root/proj-abc123/2/proj"
+  git -C "$legacy_root/proj-abc123/2/proj" commit -q --allow-empty -m init
+  dirty_wt="$legacy_root/proj-abc123/1/proj"
+  clean_wt="$legacy_root/proj-abc123/2/proj"
+
+  cat > "$legacy_root/proj-abc123/treehouse-state.json" <<EOF
+{
+  "worktrees": [
+    {"name": "1", "path": "$dirty_wt", "created_at": "2026-09-01T00:00:00Z"},
+    {"name": "2", "path": "$clean_wt", "created_at": "2026-09-02T00:00:00Z", "leased": true, "lease_id": "abc", "lease_holder": "secondmate-nip"}
+  ]
+}
+EOF
+  printf 'worktree=%s\n' "$dirty_wt" > "$home/state/legacy-review-task.meta"
+
+  poison_log="$TMP_ROOT/legacy-report-poison.log"
+  fakebin=$(make_poison_treehouse_fakebin "$TMP_ROOT/legacy-report-fake" "$poison_log")
+
+  out=$(FM_HOME="$home" PATH="$fakebin:$PATH" \
+    "$ROOT/bin/fm-treehouse-legacy-pool-report.sh" --root "$legacy_root" 2>&1); status=$?
+
+  [ "$status" -eq 0 ] || fail "legacy pool report exited $status: $out"
+  assert_contains "$out" "READ-ONLY inventory" "report did not announce its read-only nature"
+  assert_contains "$out" "dirty" "report did not flag the dirty worktree"
+  assert_contains "$out" "task:legacy-review-task" "report did not cross-reference the referencing task record"
+  assert_contains "$out" "leased(secondmate-nip)" "report did not flag the leased worktree and its holder"
+  assert_contains "$out" "clean" "report did not report the leased worktree's clean git status"
+  assert_contains "$out" "Total: 1 pool(s), 2 worktree(s)" "report did not total the pool and worktree counts"
+
+  assert_absent "$poison_log" "legacy pool report must never shell out to treehouse itself"
+  [ -d "$dirty_wt" ] || fail "legacy pool report must never remove a flagged worktree (dirty)"
+  [ -d "$clean_wt" ] || fail "legacy pool report must never remove a flagged worktree (leased/clean)"
+  [ -f "$legacy_root/proj-abc123/treehouse-state.json" ] || \
+    fail "legacy pool report must never modify or remove the pool's own state file"
+
+  pass "fm-treehouse-legacy-pool-report: flags dirty/leased/referenced legacy slots and touches nothing"
+}
+
+test_legacy_pool_report_handles_missing_root() {
+  local out status
+  out=$("$ROOT/bin/fm-treehouse-legacy-pool-report.sh" --root "$TMP_ROOT/no-such-legacy-root" 2>&1); status=$?
+  [ "$status" -eq 0 ] || fail "missing legacy root should not be an error, got exit $status: $out"
+  assert_contains "$out" "nothing to review" "missing legacy root should report nothing to review"
+  pass "fm-treehouse-legacy-pool-report: an absent legacy root is reported, not an error"
+}
+
 test_same_origin_clones_resolve_to_different_pool_roots
+test_recovery_skill_pins_per_home_treehouse_root
+test_legacy_pool_report_flags_state_without_destroying
+test_legacy_pool_report_handles_missing_root
