@@ -433,27 +433,37 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 # `[`, and whitespace, signs, and hex all reach it verbatim too, so every shape
 # but a plain decimal is refused rather than guessed at.
 #
-# Two rules below exist because being merely all-digit is NOT enough to hand a
-# value to `[`:
+# Three rules below exist because being merely all-digit is NOT enough to hand a
+# value to `[`, and because "all-digit" itself is not a fixed question:
 #
-#  1. LENGTH IS CHECKED BEFORE MAGNITUDE. `[` errors on a decimal outside signed
+#  1. THE C LOCALE DECIDES WHAT A DIGIT IS. `[0-9]` is a collation RANGE, so
+#     under a locale whose collation covers other decimal scripts it matches
+#     those too: on the system bash 3.2 that `#!/usr/bin/env bash` resolves to
+#     wherever no newer bash is installed, `LC_ALL=fa_IR.UTF-8` makes Persian
+#     digits pass `[0-9]`, sail through the length check, and then fail the same
+#     downstream comparison as every other bad value - so the launch went out
+#     unprobed. Bash 5 happens to reject them, which is why a suite run only
+#     there reported this as already fixed. Each validator therefore pins
+#     `LC_ALL=C` for its own scope, fixing what `[0-9]` and `${#}` mean whatever
+#     the caller's locale is, and `local` restores that locale on return.
+#  2. LENGTH IS CHECKED BEFORE MAGNITUDE. `[` errors on a decimal outside signed
 #     64-bit exactly as it does on letters, so `9223372036854775808` passes every
 #     lexical test and then breaks the very comparison meant to range-check it.
 #     The digit bound is what makes the later `-lt` provably safe, so it has to
 #     come first, and only `${#value}` - a string length against a literal -
 #     is measured before it. The bound sits far above any value this fleet has a
 #     use for and well inside a 32-bit signed range.
-#  2. EVERY VALIDATOR ENDS ON AN EXPLICIT `return`. An `if` whose condition
-#     ERRORS leaves the enclosing compound returning SUCCESS, so a function
-#     ending on a bare `if` reports "valid" for exactly the inputs its last
-#     check could not evaluate. That is how an out-of-range value passed
-#     validation and reached the gate, which then failed the same way and read
-#     it as "under budget". The explicit return makes the verdict independent of
-#     whether the last test could run at all.
+#  3. Every validator ends on an explicit `return`, because an `if` whose
+#     condition ERRORS leaves the enclosing compound returning SUCCESS. On its
+#     own this is NOT what makes a comparison error safe - rule 2 is, by ensuring
+#     no value that could error ever reaches the comparison. Rule 3 only keeps a
+#     validator's verdict from depending on the shape of its last statement, so
+#     a later edit cannot reintroduce the swallow.
 FM_SPAWN_CONTROL_MAX_DIGITS=9
 
 spawn_require_count() { # <name> <value> <minimum>
   local name=$1 value=$2 min=$3
+  local LC_ALL=C
   case "$value" in
   '' | *[!0-9]*)
     echo "error: $name must be a decimal integer (got '$value')" >&2
@@ -485,6 +495,7 @@ spawn_require_count() { # <name> <value> <minimum>
 # `sleep` for longer than this fleet will ever wait - its own silent failure.
 spawn_require_duration() { # <name> <value>
   local name=$1 value=$2 whole frac=''
+  local LC_ALL=C
   case "$value" in
   '' | *[!0-9.]* | *.*.*)
     echo "error: $name must be a non-negative decimal number of seconds (got '$value')" >&2
@@ -3403,6 +3414,21 @@ spawn_send_key() { # <target> <key>
 # loud: only over-budget launches probe at all, and a backend that renders a
 # frame but never its pane's own keystrokes fails with a named reason instead of
 # corrupting the launch silently.
+# Whether a capture carries anything at all. `[[:space:]]` is locale-defined by
+# the same rule that made `[0-9]` unsafe above: NBSP and the other non-ASCII
+# spaces count as blank under any UTF-8 locale but as content under C, on both
+# bash 3.2 and 5. Reading a capture as blank is exactly what lets the guard step
+# aside, so pin C and let "blank" mean ASCII whitespace only. That is the
+# conservative direction - fewer captures read as unobservable, so the guard
+# keeps waiting and refuses rather than releasing an unprobed launch.
+spawn_capture_has_content() { # <capture>
+  local LC_ALL=C
+  case "$1" in
+  *[![:space:]]*) return 0 ;;
+  esac
+  return 1
+}
+
 spawn_wait_for_shell_prompt() { # <target>
   local target=$1 nonce stem marker probe pane i=0 blind_reads=0
   local max=$FM_SPAWN_PROMPT_POLLS interval=$FM_SPAWN_PROMPT_INTERVAL
@@ -3419,10 +3445,13 @@ spawn_wait_for_shell_prompt() { # <target>
     case "$pane" in
     *"$marker"*) return 0 ;;
     *"$stem"*) blind_reads=0 ;;
-    *[![:space:]]*) blind_reads=0 ;;
     *)
-      blind_reads=$((blind_reads + 1))
-      [ "$blind_reads" -lt "$blind" ] || return 0
+      if spawn_capture_has_content "$pane"; then
+        blind_reads=0
+      else
+        blind_reads=$((blind_reads + 1))
+        [ "$blind_reads" -lt "$blind" ] || return 0
+      fi
       ;;
     esac
     i=$((i + 1))

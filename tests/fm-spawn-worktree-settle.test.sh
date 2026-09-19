@@ -357,7 +357,7 @@ run_gate_spawn() {
     FM_SPAWN_NO_GUARD=1 TMUX="fake,1,0" FM_FAKE_PANE_PATH="$WT_DIR" \
     FM_FAKE_PROBE_FILE="$PROBE_FILE" FM_FAKE_LAUNCH_LOG="$LAUNCH_LOG" \
     FM_FAKE_CAPTURE_COUNT="$CAPTURE_COUNT" FM_FAKE_READY_AFTER="${READY_AFTER:-5}" \
-    "${budget[@]}" FM_SPAWN_PROMPT_POLLS=12 \
+    ${budget[@]+"${budget[@]}"} FM_SPAWN_PROMPT_POLLS=12 \
     FM_SPAWN_PROMPT_INTERVAL=0 FM_SPAWN_PROMPT_UNREADABLE_READS=3 \
     PATH="$FAKEBIN_DIR:$PATH" \
     "$SPAWN" "$id" "$PROJ_DIR" --mode no-mistakes --yolo off 2>&1
@@ -636,19 +636,72 @@ test_largest_in_range_gate_control_is_accepted() {
 # control left at its shipped default so the case pins that control alone. The
 # pacing args exist only for the empty-override case, which must actually reach
 # the probe loop instead of refusing.
+# FM_TEST_CONTROL_LOCALE and FM_TEST_CONTROL_SHELL let a case pick the exact
+# interpreter and locale the validators run under, which the locale case below
+# needs and no other case sets.
 run_invalid_control_spawn() {
   local id=$1 var=$2 value=$3 polls=${4:-} interval=${5:-}
   local -a pacing=()
+  local -a runner=()
   [ -z "$polls" ] || pacing+=(FM_SPAWN_PROMPT_POLLS="$polls")
   [ -z "$interval" ] || pacing+=(FM_SPAWN_PROMPT_INTERVAL="$interval")
+  [ -z "${FM_TEST_CONTROL_LOCALE:-}" ] || pacing+=(LC_ALL="$FM_TEST_CONTROL_LOCALE")
+  [ -z "${FM_TEST_CONTROL_SHELL:-}" ] || runner=("$FM_TEST_CONTROL_SHELL")
   env FM_ROOT_OVERRIDE='' FM_HOME="$HOME_DIR" \
     FM_STATE_OVERRIDE="$HOME_DIR/state" FM_DATA_OVERRIDE="$HOME_DIR/data" \
     FM_PROJECTS_OVERRIDE="$HOME_DIR/projects" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
     FM_SPAWN_NO_GUARD=1 TMUX="fake,1,0" FM_FAKE_PANE_PATH="$WT_DIR" \
     FM_FAKE_PROBE_FILE="$PROBE_FILE" FM_FAKE_LAUNCH_LOG="$LAUNCH_LOG" \
     FM_FAKE_CAPTURE_COUNT="$CAPTURE_COUNT" \
-    "${pacing[@]}" "$var=$value" PATH="$FAKEBIN_DIR:$PATH" \
+    ${pacing[@]+"${pacing[@]}"} "$var=$value" PATH="$FAKEBIN_DIR:$PATH" \
+    ${runner[@]+"${runner[@]}"} \
     "$SPAWN" "$id" "$PROJ_DIR" --mode no-mistakes --yolo off 2>&1
+}
+
+# `[0-9]` is a collation RANGE, so what counts as a digit is the LOCALE's
+# business, not ASCII's. Under a locale whose collation covers other decimal
+# scripts, those scripts' digits match it - and then fail the numeric comparison
+# downstream exactly like any other bad value, which is the same silent bypass.
+#
+# This case must pick its own interpreter. `#!/usr/bin/env bash` resolves to
+# whatever bash leads PATH, and a newer bash hides the bug completely: bash 5
+# rejects these digits under every locale, while the system bash 3.2 that a
+# stock macOS fleet member actually runs accepts them. Testing only the ambient
+# shell is what let this reach round 5, so the case names /bin/bash explicitly,
+# and skips loudly rather than passing quietly when that shell or locale is
+# absent.
+test_gate_controls_refuse_foreign_digits_under_a_foreign_locale() {
+  local rec id out var n=0 persian sysbash=/bin/bash loc=fa_IR.UTF-8
+  if [ ! -x "$sysbash" ] || ! locale -a 2>/dev/null | grep -qx "$loc"; then
+    pass "SKIP: $sysbash or the $loc locale is absent, so the foreign-digit case cannot run here"
+    return 0
+  fi
+  persian=$(printf '\xd9\xa1\xd9\xa2\xd9\xa3')
+  for var in FM_SPAWN_TTY_SAFE_BYTES FM_SPAWN_PROMPT_POLLS \
+    FM_SPAWN_PROMPT_UNREADABLE_READS FM_SPAWN_PROMPT_INTERVAL; do
+    n=$((n + 1))
+    id="gate-locale-$n-z17"
+    rec=$(make_gate_case "gate-locale-$n" "$id" ready "gate-locale-$n" claude)
+    read_gate_record "$rec"
+
+    out=$(FM_TEST_CONTROL_LOCALE="$loc" FM_TEST_CONTROL_SHELL="$sysbash" \
+      run_invalid_control_spawn "$id" "$var" "$persian")
+    if [ -s "$LAUNCH_LOG" ]; then
+      fail "$var with foreign digits reached a pane under $loc on $sysbash"$'\n'"$(cat "$LAUNCH_LOG")"
+    fi
+    assert_contains "$out" "$var" \
+      "the refusal under $loc did not name the control that was wrong"$'\n'"$out"
+  done
+  # The same shell and locale must still ACCEPT a legitimate ASCII value, or the
+  # fix would be refusing everything there rather than reading digits correctly.
+  id=gate-locale-ok-z17
+  rec=$(make_gate_case gate-locale-ok "$id" ready gate-locale-ok codex)
+  read_gate_record "$rec"
+  out=$(FM_TEST_CONTROL_LOCALE="$loc" FM_TEST_CONTROL_SHELL="$sysbash" \
+    run_invalid_control_spawn "$id" FM_SPAWN_TTY_SAFE_BYTES 768 4 0)
+  launch_line_was_sent || \
+    fail "a legitimate ASCII value was refused under $loc on $sysbash"$'\n'"$out"
+  pass "foreign-script digits are refused on $sysbash under $loc for all $n controls, and ASCII still passes"
 }
 
 test_invalid_gate_controls_refuse_before_touching_a_pane() {
@@ -755,5 +808,6 @@ test_default_budget_leaves_a_naturally_short_launch_ungated
 test_invalid_gate_controls_refuse_before_touching_a_pane
 test_empty_gate_control_falls_back_to_the_shipped_default
 test_largest_in_range_gate_control_is_accepted
+test_gate_controls_refuse_foreign_digits_under_a_foreign_locale
 
 echo "# all fm-spawn-worktree-settle tests passed"
