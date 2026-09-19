@@ -577,7 +577,7 @@ test_default_budget_gates_a_real_default_harness_launch() {
 # budget on its own, and the claim being made is that a short launch stays
 # byte-identical to the pre-gate behaviour for all of them.
 test_default_budget_leaves_a_naturally_short_launch_ungated() {
-  local rec id out status harness n=0
+  local rec id out status harness sent_bytes n=0
   for harness in codex opencode; do
     n=$((n + 1))
     id="gate-default-short-$harness-z13"
@@ -593,8 +593,34 @@ test_default_budget_leaves_a_naturally_short_launch_ungated() {
     if grep -q 'FM-SPAWN-PROMPT-' "$LAUNCH_LOG"; then
       fail "a naturally short $harness launch probed the pane anyway"$'\n'"$(cat "$LAUNCH_LOG")"
     fi
+    # An absent probe alone does not say the line was SHORT, only that the gate
+    # did not fire. Measure the launch line the same way the gate does, in bytes
+    # under LC_ALL=C, so this case states the premise it depends on instead of
+    # assuming it. The recorded line carries a trailing newline the gate never
+    # sees, hence the -1.
+    sent_bytes=$(grep 'encode launch-brief' "$LAUNCH_LOG" | LC_ALL=C wc -c | tr -d ' ')
+    sent_bytes=$((sent_bytes - 1))
+    [ "$sent_bytes" -le 768 ] || \
+      fail "the $harness launch line measured $sent_bytes bytes, over the 768 shipped budget, so this case no longer exercises the ungated path"
   done
-  pass "a naturally short launch line is sent at the shipped budget without probing, for all $n short harnesses"
+  pass "a naturally short launch line is measured under the shipped budget and sent without probing, for all $n short harnesses"
+}
+
+# The bound is a BOUND, not a blanket refusal: the largest in-range value must
+# still be accepted, or a future tightening could quietly refuse every spawn and
+# every case above would still pass.
+test_largest_in_range_gate_control_is_accepted() {
+  local rec id out status
+  id=gate-max-digits-z16
+  rec=$(make_gate_case gate-max-digits "$id" ready gate-max-digits codex)
+  read_gate_record "$rec"
+
+  out=$(run_invalid_control_spawn "$id" FM_SPAWN_TTY_SAFE_BYTES 999999999 4 0)
+  status=$?
+  expect_code 0 "$status" "the largest in-range safe-byte value was refused"$'\n'"$out"
+  launch_line_was_sent || \
+    fail "the launch command was never sent under the largest in-range budget"$'\n'"$(cat "$LAUNCH_LOG")"
+  pass "the largest value inside the documented digit bound is accepted"
 }
 
 # The gate's numeric controls reach `[` and `sleep` verbatim. `[` ERRORS on a
@@ -627,9 +653,19 @@ run_invalid_control_spawn() {
 
 test_invalid_gate_controls_refuse_before_touching_a_pane() {
   local rec id out status var value var_value n=0
-  # The safe-byte budget is the one whose failure is silent, so it carries the
-  # widest set of shapes: `[` reads a leading zero as octal, and hex, exponent,
-  # embedded whitespace, and a negative all reach it verbatim too.
+  # Two families, because they fail for different reasons.
+  #
+  # NON-NUMERIC shapes never survive the lexical check: `[` reads a leading zero
+  # as octal, and hex, exponent, embedded whitespace, and a negative all reach it
+  # verbatim too.
+  #
+  # OUT-OF-RANGE shapes are all-digit, so they pass every lexical test and then
+  # break the comparison meant to range-check them - `[` errors on a decimal
+  # outside signed 64-bit exactly as it does on letters, and an erroring `[`
+  # inside an `if` leaves the compound returning success. Every count control
+  # carries the whole family, because the defect was in the shared validator
+  # rather than in any one control, and `1000000000` pins the documented digit
+  # bound itself so the boundary cannot drift unnoticed.
   for var_value in \
     'FM_SPAWN_TTY_SAFE_BYTES|not-a-number' \
     'FM_SPAWN_TTY_SAFE_BYTES|007' \
@@ -637,13 +673,25 @@ test_invalid_gate_controls_refuse_before_touching_a_pane() {
     'FM_SPAWN_TTY_SAFE_BYTES|1e3' \
     'FM_SPAWN_TTY_SAFE_BYTES|-5' \
     'FM_SPAWN_TTY_SAFE_BYTES|12 34' \
+    'FM_SPAWN_TTY_SAFE_BYTES|9223372036854775808' \
+    'FM_SPAWN_TTY_SAFE_BYTES|99999999999999999999999999999999999999999999' \
+    'FM_SPAWN_TTY_SAFE_BYTES|1000000000' \
     'FM_SPAWN_PROMPT_POLLS|not-a-number' \
     'FM_SPAWN_PROMPT_POLLS|0' \
+    'FM_SPAWN_PROMPT_POLLS|9223372036854775808' \
+    'FM_SPAWN_PROMPT_POLLS|99999999999999999999999999999999999999999999' \
+    'FM_SPAWN_PROMPT_POLLS|1000000000' \
     'FM_SPAWN_PROMPT_UNREADABLE_READS|not-a-number' \
     'FM_SPAWN_PROMPT_UNREADABLE_READS|0' \
+    'FM_SPAWN_PROMPT_UNREADABLE_READS|9223372036854775808' \
+    'FM_SPAWN_PROMPT_UNREADABLE_READS|99999999999999999999999999999999999999999999' \
+    'FM_SPAWN_PROMPT_UNREADABLE_READS|1000000000' \
     'FM_SPAWN_PROMPT_INTERVAL|not-a-number' \
     'FM_SPAWN_PROMPT_INTERVAL|1s' \
-    'FM_SPAWN_PROMPT_INTERVAL|0.5.1'; do
+    'FM_SPAWN_PROMPT_INTERVAL|0.5.1' \
+    'FM_SPAWN_PROMPT_INTERVAL|9223372036854775808' \
+    'FM_SPAWN_PROMPT_INTERVAL|1000000000' \
+    'FM_SPAWN_PROMPT_INTERVAL|0.1000000000'; do
     var=${var_value%%|*}
     value=${var_value#*|}
     n=$((n + 1))
@@ -706,5 +754,6 @@ test_default_budget_gates_a_real_default_harness_launch
 test_default_budget_leaves_a_naturally_short_launch_ungated
 test_invalid_gate_controls_refuse_before_touching_a_pane
 test_empty_gate_control_falls_back_to_the_shipped_default
+test_largest_in_range_gate_control_is_accepted
 
 echo "# all fm-spawn-worktree-settle tests passed"

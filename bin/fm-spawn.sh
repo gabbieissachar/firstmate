@@ -432,48 +432,88 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 # Nothing is normalized into range: a leading zero would be read as OCTAL by
 # `[`, and whitespace, signs, and hex all reach it verbatim too, so every shape
 # but a plain decimal is refused rather than guessed at.
+#
+# Two rules below exist because being merely all-digit is NOT enough to hand a
+# value to `[`:
+#
+#  1. LENGTH IS CHECKED BEFORE MAGNITUDE. `[` errors on a decimal outside signed
+#     64-bit exactly as it does on letters, so `9223372036854775808` passes every
+#     lexical test and then breaks the very comparison meant to range-check it.
+#     The digit bound is what makes the later `-lt` provably safe, so it has to
+#     come first, and only `${#value}` - a string length against a literal -
+#     is measured before it. The bound sits far above any value this fleet has a
+#     use for and well inside a 32-bit signed range.
+#  2. EVERY VALIDATOR ENDS ON AN EXPLICIT `return`. An `if` whose condition
+#     ERRORS leaves the enclosing compound returning SUCCESS, so a function
+#     ending on a bare `if` reports "valid" for exactly the inputs its last
+#     check could not evaluate. That is how an out-of-range value passed
+#     validation and reached the gate, which then failed the same way and read
+#     it as "under budget". The explicit return makes the verdict independent of
+#     whether the last test could run at all.
+FM_SPAWN_CONTROL_MAX_DIGITS=9
+
 spawn_require_count() { # <name> <value> <minimum>
   local name=$1 value=$2 min=$3
   case "$value" in
-  0 | [1-9]*) ;;
-  *)
-    echo "error: $name must be a decimal integer without a leading zero (got '$value')" >&2
-    return 1
-    ;;
-  esac
-  case "$value" in
-  *[!0-9]*)
+  '' | *[!0-9]*)
     echo "error: $name must be a decimal integer (got '$value')" >&2
     return 1
     ;;
   esac
+  case "$value" in
+  0 | [1-9]*) ;;
+  *)
+    echo "error: $name must not have a leading zero (got '$value')" >&2
+    return 1
+    ;;
+  esac
+  if [ "${#value}" -gt "$FM_SPAWN_CONTROL_MAX_DIGITS" ]; then
+    echo "error: $name must be at most $FM_SPAWN_CONTROL_MAX_DIGITS digits (got '$value')" >&2
+    return 1
+  fi
   if [ "$value" -lt "$min" ]; then
     echo "error: $name must be $min or greater (got '$value')" >&2
     return 1
   fi
+  return 0
 }
 
 # The poll interval is handed to `sleep`, so it takes a fraction. Only a plain
 # non-negative decimal is accepted; a suffixed duration like `1s` is portable to
-# GNU sleep but not to every sleep this fleet runs on.
+# GNU sleep but not to every sleep this fleet runs on. It never reaches `[`, but
+# it carries the same digit bound, because an unbounded one parks the spawn in
+# `sleep` for longer than this fleet will ever wait - its own silent failure.
 spawn_require_duration() { # <name> <value>
-  local name=$1 value=$2
-  case "$value" in
-  *.*) [ -n "${value%%.*}" ] && [ -n "${value#*.}" ] || value="reject" ;;
-  esac
+  local name=$1 value=$2 whole frac=''
   case "$value" in
   '' | *[!0-9.]* | *.*.*)
-    echo "error: $name must be a non-negative decimal number of seconds (got '$2')" >&2
+    echo "error: $name must be a non-negative decimal number of seconds (got '$value')" >&2
     return 1
     ;;
   esac
-  case "${value%%.*}" in
+  whole=${value%%.*}
+  case "$value" in
+  *.*)
+    frac=${value#*.}
+    if [ -z "$whole" ] || [ -z "$frac" ]; then
+      echo "error: $name needs a digit on both sides of the decimal point (got '$value')" >&2
+      return 1
+    fi
+    ;;
+  esac
+  case "$whole" in
   0 | [1-9]*) ;;
   *)
-    echo "error: $name must not have a leading zero before the decimal point (got '$2')" >&2
+    echo "error: $name must not have a leading zero before the decimal point (got '$value')" >&2
     return 1
     ;;
   esac
+  if [ "${#whole}" -gt "$FM_SPAWN_CONTROL_MAX_DIGITS" ] ||
+    [ "${#frac}" -gt "$FM_SPAWN_CONTROL_MAX_DIGITS" ]; then
+    echo "error: $name must be at most $FM_SPAWN_CONTROL_MAX_DIGITS digits on each side of the decimal point (got '$value')" >&2
+    return 1
+  fi
+  return 0
 }
 
 FM_SPAWN_TTY_SAFE_BYTES=${FM_SPAWN_TTY_SAFE_BYTES:-768}
