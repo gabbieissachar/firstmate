@@ -269,6 +269,10 @@ case "${1:-}" in
   capture-pane)
     # An unobservable pane renders nothing whatsoever.
     [ "$MODE" = blind ] && exit 0
+    # Raw non-breaking-space BYTES and nothing else. Deliberately the bytes
+    # rather than any prose stand-in, because the bytes are what a locale's
+    # [[:space:]] classifies, and that classification is the thing under test.
+    [ "$MODE" = nbsp ] && { printf '\302\240\302\240\n'; exit 0; }
     printf 'canned pane text that is not our keystrokes\n'
     # Visible, but its tty never carries our keystrokes back.
     [ "$MODE" = no-echo ] && exit 0
@@ -351,6 +355,7 @@ run_gate_spawn() {
   local id=$1 safe=${2:-1}
   local -a budget=()
   [ "$safe" = default ] || budget=(FM_SPAWN_TTY_SAFE_BYTES="$safe")
+  [ -z "${FM_TEST_CONTROL_LOCALE:-}" ] || budget+=(LC_ALL="$FM_TEST_CONTROL_LOCALE")
   env FM_ROOT_OVERRIDE='' FM_HOME="$HOME_DIR" \
     FM_STATE_OVERRIDE="$HOME_DIR/state" FM_DATA_OVERRIDE="$HOME_DIR/data" \
     FM_PROJECTS_OVERRIDE="$HOME_DIR/projects" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
@@ -606,6 +611,38 @@ test_default_budget_leaves_a_naturally_short_launch_ungated() {
   pass "a naturally short launch line is measured under the shipped budget and sent without probing, for all $n short harnesses"
 }
 
+# A pane rendering ONLY non-breaking spaces is blank under a UTF-8 locale's
+# `[[:space:]]` and content under C. Blank is what increments the step-aside
+# counter, so leaving that classification to the caller's locale releases an
+# over-budget launch into a tty that never showed a prompt - which the round-6
+# review proved live against a real pane with echo disabled, not hypothetically.
+#
+# This locks in spawn_capture_has_content's `LC_ALL=C` pin. Only the locale
+# differs from the surrounding cases; the pane, the budget and the harness are
+# the ordinary over-budget shape, so a failure here can only be the
+# classification.
+test_launch_send_refuses_a_pane_rendering_only_non_breaking_spaces() {
+  local rec id out status loc=fa_IR.UTF-8
+  if ! locale -a 2>/dev/null | grep -qx "$loc"; then
+    pass "SKIP: the $loc locale is absent, so the non-breaking-space case cannot run here"
+    return 0
+  fi
+  id=gate-nbsp-z18
+  rec=$(make_gate_case gate-nbsp "$id" nbsp gate-nbsp claude)
+  read_gate_record "$rec"
+
+  out=$(FM_TEST_CONTROL_LOCALE="$loc" run_gate_spawn "$id" default)
+  status=$?
+  if launch_line_was_sent; then
+    fail "a pane rendering only non-breaking spaces released an over-budget launch under $loc"$'\n'"$(cat "$LAUNCH_LOG")"
+  fi
+  [ "$status" -ne 0 ] || \
+    fail "the spawn succeeded against a pane that never showed a prompt under $loc"$'\n'"$out"
+  assert_contains "$out" "never reached its own prompt" \
+    "the refusal did not name the unready shell"$'\n'"$out"
+  pass "a pane rendering only non-breaking-space bytes counts as content under $loc, so the gate refuses instead of stepping aside"
+}
+
 # The bound is a BOUND, not a blanket refusal: the largest in-range value must
 # still be accepted, or a future tightening could quietly refuse every spawn and
 # every case above would still pass.
@@ -809,5 +846,6 @@ test_invalid_gate_controls_refuse_before_touching_a_pane
 test_empty_gate_control_falls_back_to_the_shipped_default
 test_largest_in_range_gate_control_is_accepted
 test_gate_controls_refuse_foreign_digits_under_a_foreign_locale
+test_launch_send_refuses_a_pane_rendering_only_non_breaking_spaces
 
 echo "# all fm-spawn-worktree-settle tests passed"
