@@ -542,9 +542,12 @@ test_launch_send_gate_measures_bytes_not_characters() {
 # real launch lines, from opposite sides, on a pane whose shell never reaches a
 # prompt - so each outcome is decided purely by the launch line's own size.
 #
-# Measured on this suite's paths: the default harness template lands at 1069 to
-# 1130 bytes and codex at 406 to 520, so both sit a few hundred bytes clear of
-# the 768 default rather than near it.
+# Measured on this suite's paths against the 768 default: claude 1162 bytes,
+# codex 609, opencode 413. Claude and opencode sit a comfortable distance either
+# side, but codex clears the budget by only about 160 bytes, and the temp paths
+# interpolated into these lines grow with TMPDIR. If codex ever crosses, the
+# short-side case below fails on its own premise rather than on the gate, and
+# the refusal it prints names the measured byte count, which is what says so.
 test_default_budget_gates_a_real_default_harness_launch() {
   local rec id out status
   id=gate-default-long-z12
@@ -568,20 +571,119 @@ test_default_budget_gates_a_real_default_harness_launch() {
 # The other side, and the reason the budget is not simply zero: a launch line
 # that is naturally safe must not pay for a probe, and must still be sent even
 # though this pane's shell never reaches a prompt.
+#
+# Run over every harness whose template is naturally under the shipped budget,
+# not just one: each is a separate template whose byte count can drift across the
+# budget on its own, and the claim being made is that a short launch stays
+# byte-identical to the pre-gate behaviour for all of them.
 test_default_budget_leaves_a_naturally_short_launch_ungated() {
+  local rec id out status harness n=0
+  for harness in codex opencode; do
+    n=$((n + 1))
+    id="gate-default-short-$harness-z13"
+    rec=$(make_gate_case "gate-default-short-$harness" "$id" echo \
+      "gate-default-short-$harness" "$harness")
+    read_gate_record "$rec"
+
+    out=$(run_gate_spawn "$id" default)
+    status=$?
+    expect_code 0 "$status" "a naturally short $harness launch line should not be gated"$'\n'"$out"
+    launch_line_was_sent || \
+      fail "the $harness launch command was never sent"$'\n'"$(cat "$LAUNCH_LOG")"
+    if grep -q 'FM-SPAWN-PROMPT-' "$LAUNCH_LOG"; then
+      fail "a naturally short $harness launch probed the pane anyway"$'\n'"$(cat "$LAUNCH_LOG")"
+    fi
+  done
+  pass "a naturally short launch line is sent at the shipped budget without probing, for all $n short harnesses"
+}
+
+# The gate's numeric controls reach `[` and `sleep` verbatim. `[` ERRORS on a
+# value it cannot parse instead of returning false, and the gate's own `&&` then
+# reads that error as "under budget", so a malformed override would send the
+# oversized launch with no probe at all - silently reopening the corruption this
+# gate exists to close. Each control must refuse the spawn instead, and refuse
+# early enough that nothing has touched a pane yet: an empty send log is what
+# proves that, since a spawn that got as far as its pane has already sent
+# `treehouse get`.
+#
+# <id> <var> <value> [polls] [interval]: one malformed control, every other
+# control left at its shipped default so the case pins that control alone. The
+# pacing args exist only for the empty-override case, which must actually reach
+# the probe loop instead of refusing.
+run_invalid_control_spawn() {
+  local id=$1 var=$2 value=$3 polls=${4:-} interval=${5:-}
+  local -a pacing=()
+  [ -z "$polls" ] || pacing+=(FM_SPAWN_PROMPT_POLLS="$polls")
+  [ -z "$interval" ] || pacing+=(FM_SPAWN_PROMPT_INTERVAL="$interval")
+  env FM_ROOT_OVERRIDE='' FM_HOME="$HOME_DIR" \
+    FM_STATE_OVERRIDE="$HOME_DIR/state" FM_DATA_OVERRIDE="$HOME_DIR/data" \
+    FM_PROJECTS_OVERRIDE="$HOME_DIR/projects" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
+    FM_SPAWN_NO_GUARD=1 TMUX="fake,1,0" FM_FAKE_PANE_PATH="$WT_DIR" \
+    FM_FAKE_PROBE_FILE="$PROBE_FILE" FM_FAKE_LAUNCH_LOG="$LAUNCH_LOG" \
+    FM_FAKE_CAPTURE_COUNT="$CAPTURE_COUNT" \
+    "${pacing[@]}" "$var=$value" PATH="$FAKEBIN_DIR:$PATH" \
+    "$SPAWN" "$id" "$PROJ_DIR" --mode no-mistakes --yolo off 2>&1
+}
+
+test_invalid_gate_controls_refuse_before_touching_a_pane() {
+  local rec id out status var value var_value n=0
+  # The safe-byte budget is the one whose failure is silent, so it carries the
+  # widest set of shapes: `[` reads a leading zero as octal, and hex, exponent,
+  # embedded whitespace, and a negative all reach it verbatim too.
+  for var_value in \
+    'FM_SPAWN_TTY_SAFE_BYTES|not-a-number' \
+    'FM_SPAWN_TTY_SAFE_BYTES|007' \
+    'FM_SPAWN_TTY_SAFE_BYTES|0x10' \
+    'FM_SPAWN_TTY_SAFE_BYTES|1e3' \
+    'FM_SPAWN_TTY_SAFE_BYTES|-5' \
+    'FM_SPAWN_TTY_SAFE_BYTES|12 34' \
+    'FM_SPAWN_PROMPT_POLLS|not-a-number' \
+    'FM_SPAWN_PROMPT_POLLS|0' \
+    'FM_SPAWN_PROMPT_UNREADABLE_READS|not-a-number' \
+    'FM_SPAWN_PROMPT_UNREADABLE_READS|0' \
+    'FM_SPAWN_PROMPT_INTERVAL|not-a-number' \
+    'FM_SPAWN_PROMPT_INTERVAL|1s' \
+    'FM_SPAWN_PROMPT_INTERVAL|0.5.1'; do
+    var=${var_value%%|*}
+    value=${var_value#*|}
+    n=$((n + 1))
+    id="gate-invalid-$n-z14"
+    rec=$(make_gate_case "gate-invalid-$n" "$id" ready "gate-invalid-$n" claude)
+    read_gate_record "$rec"
+
+    out=$(run_invalid_control_spawn "$id" "$var" "$value")
+    status=$?
+    [ "$status" -ne 0 ] || \
+      fail "$var='$value' was accepted instead of refusing the spawn"$'\n'"$out"
+    assert_contains "$out" "$var" \
+      "the refusal for '$value' did not name the control that was wrong"
+    if [ -s "$LAUNCH_LOG" ]; then
+      fail "$var='$value' reached a pane before refusing"$'\n'"$(cat "$LAUNCH_LOG")"
+    fi
+    [ ! -e "$HOME_DIR/state/$id.meta" ] || \
+      fail "$var='$value' published task metadata despite refusing"
+  done
+  pass "an invalid gate control refuses the spawn before any pane is touched, for all $n shapes"
+}
+
+# An empty override is not malformed: `${VAR:-default}` treats it as unset, so it
+# must resolve to the shipped default and gate exactly as an unset value does.
+test_empty_gate_control_falls_back_to_the_shipped_default() {
   local rec id out status
-  id=gate-default-short-z13
-  rec=$(make_gate_case gate-default-short "$id" echo gate-default-short codex)
+  id=gate-empty-override-z15
+  rec=$(make_gate_case gate-empty-override "$id" echo gate-empty-override claude)
   read_gate_record "$rec"
 
-  out=$(run_gate_spawn "$id" default)
+  out=$(run_invalid_control_spawn "$id" FM_SPAWN_TTY_SAFE_BYTES "" 4 0)
   status=$?
-  expect_code 0 "$status" "a naturally short launch line should not be gated"$'\n'"$out"
-  launch_line_was_sent || fail "the launch command was never sent"$'\n'"$(cat "$LAUNCH_LOG")"
-  if grep -q 'FM-SPAWN-PROMPT-' "$LAUNCH_LOG"; then
-    fail "a naturally short launch probed the pane anyway"$'\n'"$(cat "$LAUNCH_LOG")"
+  [ "$status" -ne 0 ] || \
+    fail "an empty safe-byte override did not fall back to the gating default"$'\n'"$out"
+  assert_contains "$out" "never reached its own prompt" \
+    "an empty override did not behave like the shipped default"
+  if launch_line_was_sent; then
+    fail "an empty override sent the launch command unprobed"$'\n'"$(cat "$LAUNCH_LOG")"
   fi
-  pass "a naturally short launch line is sent at the shipped budget without probing"
+  pass "an empty gate-control override resolves to the shipped default rather than refusing"
 }
 
 test_single_stale_first_read_is_not_accepted
@@ -597,5 +699,7 @@ test_launch_send_waits_through_a_slow_but_healthy_shell_startup
 test_launch_send_gate_measures_bytes_not_characters
 test_default_budget_gates_a_real_default_harness_launch
 test_default_budget_leaves_a_naturally_short_launch_ungated
+test_invalid_gate_controls_refuse_before_touching_a_pane
+test_empty_gate_control_falls_back_to_the_shipped_default
 
 echo "# all fm-spawn-worktree-settle tests passed"

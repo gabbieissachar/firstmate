@@ -418,6 +418,72 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 PROJECTS="${FM_PROJECTS_OVERRIDE:-$FM_HOME/projects}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
+
+# The tty-safety gate's numeric controls (documented at FM_SPAWN_TTY_SAFE_BYTES
+# below) reach `[` and `sleep` verbatim, so a malformed one cannot be allowed to
+# derail them at use. `[` ERRORS on a value it cannot parse rather than
+# returning false, and the gate's own `&&` then reads that error as "under
+# budget" and sends the oversized launch with no probe at all - silently
+# reopening exactly the corruption the gate exists to close. The same value also
+# governs how long the probe waits and how readily it steps aside. So they are
+# resolved and checked HERE, before anything creates or touches a pane, and an
+# invalid one refuses the spawn outright instead of quietly weakening it.
+#
+# Nothing is normalized into range: a leading zero would be read as OCTAL by
+# `[`, and whitespace, signs, and hex all reach it verbatim too, so every shape
+# but a plain decimal is refused rather than guessed at.
+spawn_require_count() { # <name> <value> <minimum>
+  local name=$1 value=$2 min=$3
+  case "$value" in
+  0 | [1-9]*) ;;
+  *)
+    echo "error: $name must be a decimal integer without a leading zero (got '$value')" >&2
+    return 1
+    ;;
+  esac
+  case "$value" in
+  *[!0-9]*)
+    echo "error: $name must be a decimal integer (got '$value')" >&2
+    return 1
+    ;;
+  esac
+  if [ "$value" -lt "$min" ]; then
+    echo "error: $name must be $min or greater (got '$value')" >&2
+    return 1
+  fi
+}
+
+# The poll interval is handed to `sleep`, so it takes a fraction. Only a plain
+# non-negative decimal is accepted; a suffixed duration like `1s` is portable to
+# GNU sleep but not to every sleep this fleet runs on.
+spawn_require_duration() { # <name> <value>
+  local name=$1 value=$2
+  case "$value" in
+  *.*) [ -n "${value%%.*}" ] && [ -n "${value#*.}" ] || value="reject" ;;
+  esac
+  case "$value" in
+  '' | *[!0-9.]* | *.*.*)
+    echo "error: $name must be a non-negative decimal number of seconds (got '$2')" >&2
+    return 1
+    ;;
+  esac
+  case "${value%%.*}" in
+  0 | [1-9]*) ;;
+  *)
+    echo "error: $name must not have a leading zero before the decimal point (got '$2')" >&2
+    return 1
+    ;;
+  esac
+}
+
+FM_SPAWN_TTY_SAFE_BYTES=${FM_SPAWN_TTY_SAFE_BYTES:-768}
+FM_SPAWN_PROMPT_POLLS=${FM_SPAWN_PROMPT_POLLS:-120}
+FM_SPAWN_PROMPT_UNREADABLE_READS=${FM_SPAWN_PROMPT_UNREADABLE_READS:-6}
+FM_SPAWN_PROMPT_INTERVAL=${FM_SPAWN_PROMPT_INTERVAL:-0.5}
+spawn_require_count FM_SPAWN_TTY_SAFE_BYTES "$FM_SPAWN_TTY_SAFE_BYTES" 0 || exit 1
+spawn_require_count FM_SPAWN_PROMPT_POLLS "$FM_SPAWN_PROMPT_POLLS" 1 || exit 1
+spawn_require_count FM_SPAWN_PROMPT_UNREADABLE_READS "$FM_SPAWN_PROMPT_UNREADABLE_READS" 1 || exit 1
+spawn_require_duration FM_SPAWN_PROMPT_INTERVAL "$FM_SPAWN_PROMPT_INTERVAL" || exit 1
 # shellcheck source=bin/fm-config-inherit-lib.sh
 . "$SCRIPT_DIR/fm-config-inherit-lib.sh"
 if ! LAUNCH_ENV_ENABLED=$(fm_config_source_present "$CONFIG/launch-env-allowlist"); then
@@ -3251,7 +3317,9 @@ spawn_send_key() { # <target> <key>
 # markers only when the destination application has enabled them, which needs the
 # line editor already active - exactly what is missing here. Reading the tty's
 # own termios flags is not either; `stty -f` on a live pane tty disturbs the pane.
-FM_SPAWN_TTY_SAFE_BYTES=${FM_SPAWN_TTY_SAFE_BYTES:-768}
+#
+# This control and the three that pace the probe below are resolved and validated
+# near the top of this script, before anything touches a pane.
 
 # spawn_wait_for_shell_prompt: 0 when the launch command may be sent, 1 when this
 # pane was observable throughout and never reached a shell prompt.
@@ -3297,8 +3365,8 @@ FM_SPAWN_TTY_SAFE_BYTES=${FM_SPAWN_TTY_SAFE_BYTES:-768}
 # corrupting the launch silently.
 spawn_wait_for_shell_prompt() { # <target>
   local target=$1 nonce stem marker probe pane i=0 blind_reads=0
-  local max=${FM_SPAWN_PROMPT_POLLS:-120} interval=${FM_SPAWN_PROMPT_INTERVAL:-0.5}
-  local blind=${FM_SPAWN_PROMPT_UNREADABLE_READS:-6}
+  local max=$FM_SPAWN_PROMPT_POLLS interval=$FM_SPAWN_PROMPT_INTERVAL
+  local blind=$FM_SPAWN_PROMPT_UNREADABLE_READS
   nonce="$ID-$$"
   stem='FM-SPAWN-PROMPT-'
   marker="$stem$nonce"
