@@ -29,6 +29,9 @@
 #  15. Remote parent-replies.status is not classified as wrong-home
 #  16. An escalated correlation stays retryable while undelivered, is never reset
 #      once delivered, and its delivery-unknown decision still closes on resolve
+#  17. A legitimate reply that merely names "pending-reply-missed" in passing
+#      still resolves, while the library's own blocked escalation lines, for
+#      all three payload-note shapes, never self-resolve
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -1570,6 +1573,84 @@ test_escalated_undelivered_correlation_stays_retryable() {
   pass "an escalated correlation stays retryable only while undelivered"
 }
 
+# fm_pending_reply_line_resolves must reject only lines shaped like this
+# library's own blocked/escalation output (a "blocked" verb plus one of its
+# three known payload-note prefixes), not any line that merely contains the
+# phrase "pending-reply-missed" in passing prose.
+test_reply_mentioning_missed_guard_by_name_resolves() {
+  local home state corr
+  home=$(setup_parent missed-guard-mention)
+  state="$home/state"
+  export FM_PENDING_REPLY_NOW=9800
+  corr=$(fm_pending_reply_create "$home" "$state" "hibit" "confirm the guard fix")
+  fm_pending_reply_mark_delivered "$state" "$corr"
+  printf 'done [corr=%s]: shipped the pending-reply-missed guard fix, ready for review\n' "$corr" \
+    > "$state/hibit.status"
+  fm_pending_reply_try_resolve "$state" "$corr" \
+    || fail "a legitimate reply that merely names pending-reply-missed must still resolve"
+  [ "$(phase_of "$state" "$corr")" = resolved ] \
+    || fail "phase should be resolved after the correlated reply"
+  unset FM_PENDING_REPLY_NOW
+  pass "a reply that merely mentions pending-reply-missed by name still resolves"
+}
+
+test_restart_confirmation_naming_investigation_resolves() {
+  local home state corr
+  home=$(setup_parent restart-confirm-mention)
+  state="$home/state"
+  export FM_PENDING_REPLY_NOW=9820
+  corr=$(fm_pending_reply_create "$home" "$state" "hibit" "safe to restart?")
+  fm_pending_reply_mark_delivered "$state" "$corr"
+  printf 'done [corr=%s]: Safe to restart - the pending-reply-missed-investigation report is filed\n' \
+    "$corr" > "$state/hibit.status"
+  fm_pending_reply_try_resolve "$state" "$corr" \
+    || fail "a restart confirmation naming the investigation task must still resolve"
+  [ "$(phase_of "$state" "$corr")" = resolved ] \
+    || fail "phase should be resolved after the restart confirmation"
+  unset FM_PENDING_REPLY_NOW
+  pass "a restart confirmation mentioning the investigation task name still resolves"
+}
+
+test_own_escalation_lines_never_self_resolve() {
+  local home state corr line
+  home=$(setup_parent escalation-shape-guard)
+  state="$home/state"
+
+  # Synthetic lines that adversarially echo the real corr= token inside their
+  # own request= text, for each of the three payload-note prefixes this
+  # library writes. Even so, the blocked+prefix shape must keep them excluded.
+  corr=$(fm_pending_reply_new_id)
+  line="blocked [key=pending-reply-$corr]: pending-reply-missed: task=hibit pending-reply-id=$corr request=please retry corr=$corr now"
+  if fm_pending_reply_line_resolves "$line" "$corr"; then
+    fail "a missed-report escalation line must never self-resolve, even if it echoes corr="
+  fi
+  line="blocked: pending-reply-delivery-unknown: task=hibit pending-reply-id=$corr request=describe corr=$corr status"
+  if fm_pending_reply_line_resolves "$line" "$corr"; then
+    fail "a delivery-unknown escalation line must never self-resolve, even if it echoes corr="
+  fi
+  line="blocked [key=pending-reply-$corr]: pending-reply-recovery-delivery-failed: task=hibit pending-reply-id=$corr request=corr=$corr retry"
+  if fm_pending_reply_line_resolves "$line" "$corr"; then
+    fail "a recovery-delivery escalation line must never self-resolve, even if it echoes corr="
+  fi
+
+  # Real end-to-end escalation: the library's own published line must not
+  # resolve its own record via the ordinary resolve path either.
+  export FM_PENDING_REPLY_NOW=9840
+  corr=$(fm_pending_reply_create "$home" "$state" "hibit" "why is phase 7 stuck")
+  fm_pending_reply_mark_delivered "$state" "$corr"
+  fm_pending_reply_mark_turn_completed "$state" "$corr" request
+  export FM_PENDING_REPLY_SEND_HOOK='true'
+  fm_pending_reply_send_recovery "$state" "$corr" || fail "recovery send failed"
+  fm_pending_reply_mark_turn_completed "$state" "$corr" recovery
+  fm_pending_reply_maybe_escalate "$state" "$corr" || fail "escalation should fire"
+  if fm_pending_reply_try_resolve "$state" "$corr" 2>/dev/null; then
+    fail "the library's own published escalation line must not resolve its own record"
+  fi
+  [ "$(phase_of "$state" "$corr")" = escalated ] || fail "phase must remain escalated"
+  unset FM_PENDING_REPLY_NOW FM_PENDING_REPLY_SEND_HOOK
+  pass "the library's own blocked escalation lines never self-resolve"
+}
+
 # --- run --------------------------------------------------------------------
 
 test_normal_correlated_reply_resolves_once
@@ -1611,5 +1692,8 @@ test_mechanical_helper_writes_parent_channel
 test_remote_parent_replies_is_not_wrong_home
 test_local_parent_replies_is_wrong_home_evidence
 test_escalated_undelivered_correlation_stays_retryable
+test_reply_mentioning_missed_guard_by_name_resolves
+test_restart_confirmation_naming_investigation_resolves
+test_own_escalation_lines_never_self_resolve
 
 printf 'ok - all pending-reply tests passed\n'
