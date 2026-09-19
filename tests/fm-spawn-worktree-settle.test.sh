@@ -653,15 +653,20 @@ test_invalid_gate_controls_refuse_before_touching_a_pane() {
 
     out=$(run_invalid_control_spawn "$id" "$var" "$value")
     status=$?
+    # The empty send log is asserted FIRST because it is the only assertion here
+    # that a passing gate and a bypassed one cannot both satisfy: this pane is
+    # primed to answer the probe, so the spawn exits 0 whether the gate engaged
+    # or was skipped entirely, and only "nothing was ever sent" distinguishes a
+    # refusal from a launch that went out under an unvalidated control.
+    if [ -s "$LAUNCH_LOG" ]; then
+      fail "$var='$value' reached a pane instead of refusing"$'\n'"$(cat "$LAUNCH_LOG")"
+    fi
+    [ ! -e "$HOME_DIR/state/$id.meta" ] || \
+      fail "$var='$value' published task metadata instead of refusing"
     [ "$status" -ne 0 ] || \
       fail "$var='$value' was accepted instead of refusing the spawn"$'\n'"$out"
     assert_contains "$out" "$var" \
       "the refusal for '$value' did not name the control that was wrong"
-    if [ -s "$LAUNCH_LOG" ]; then
-      fail "$var='$value' reached a pane before refusing"$'\n'"$(cat "$LAUNCH_LOG")"
-    fi
-    [ ! -e "$HOME_DIR/state/$id.meta" ] || \
-      fail "$var='$value' published task metadata despite refusing"
   done
   pass "an invalid gate control refuses the spawn before any pane is touched, for all $n shapes"
 }
