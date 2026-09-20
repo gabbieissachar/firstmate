@@ -1087,6 +1087,81 @@ test_stale_watch_reclaim_publishes_before_clear() {
   pass "stale watcher reclaim publishes durable recovery evidence before clear"
 }
 
+test_arm_kill_during_startup_does_not_corrupt_watch_lock() {
+  local dir state fakebin holder_out holder_pid i wpid identity_present
+  dir=$(make_case confirmation-timeout-lock-corruption)
+  state="$dir/state"
+  fakebin="$dir/fakebin"
+
+  # Pre-hold .watcher-down.lock with the production lock primitive, exactly
+  # as a live process doing recovery-marker bookkeeping would. This makes
+  # the watcher's own recovery-marker calls block deterministically instead
+  # of racing a timing window: no watcher code past that block point can run
+  # until this test releases the lock, so a kill sent while it holds this
+  # lock always lands wherever the watcher's startup has genuinely reached,
+  # with no dependency on host speed or load.
+  holder_out="$dir/holder.out"
+  FM_STATE_OVERRIDE="$state" bash -c '
+    . "$1"
+    fm_lock_acquire_wait "$2"
+    echo HELD
+    sleep 30
+  ' _ "$LIB" "$state/.watcher-down.lock" > "$holder_out" 2>&1 &
+  holder_pid=$!
+  i=0
+  while [ "$i" -lt 100 ]; do
+    grep -q HELD "$holder_out" 2>/dev/null && break
+    sleep 0.05
+    i=$((i + 1))
+  done
+  grep -q HELD "$holder_out" 2>/dev/null || fail "test holder did not acquire .watcher-down.lock"
+
+  PATH="$fakebin:$PATH" FM_STATE_OVERRIDE="$state" FM_POLL=5 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$dir/watch.out" 2>&1 &
+  wpid=$!
+  i=0
+  while [ "$i" -lt 400 ]; do
+    [ -f "$state/.watch.lock/pid" ] && break
+    sleep 0.05
+    i=$((i + 1))
+  done
+  [ -f "$state/.watch.lock/pid" ] || fail "watcher never claimed the watch lock"
+
+  # Give the watcher real time to either finish its own lock metadata (pid,
+  # pid-identity, fm-home, watcher-path) or block deeper in startup on the
+  # held lock - whichever the current code actually does.
+  sleep 2
+  identity_present=0
+  [ -s "$state/.watch.lock/pid-identity" ] && identity_present=1
+
+  # Kill exactly as bin/fm-watch-arm.sh's cleanup_child() does on a
+  # confirmation-timeout: an ordinary SIGTERM to the child, with no other
+  # coordination.
+  kill -TERM "$wpid" 2>/dev/null
+
+  # Release the held lock so a watcher that is only blocked (not yet exited)
+  # can finish processing the pending TERM through its own exit trap instead
+  # of hanging behind our fixture forever.
+  kill -TERM "$holder_pid" 2>/dev/null
+  wait "$holder_pid" 2>/dev/null
+
+  i=0
+  while [ "$i" -lt 100 ] && kill -0 "$wpid" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 "$wpid" 2>/dev/null; then
+    kill -KILL "$wpid" 2>/dev/null
+  fi
+  wait "$wpid" 2>/dev/null
+
+  [ "$identity_present" -eq 1 ] \
+    || fail "watcher blocked on downstream recovery bookkeeping before finishing its own lock claim (pid-identity missing): $(cat "$dir/watch.out")"
+  [ ! -e "$state/.watch.lock" ] \
+    || fail "a startup kill left a claimed-but-incomplete watch lock: $(ls -la "$state/.watch.lock" 2>&1)"
+  pass "watch-arm: a confirmation-timeout-style kill during startup never leaves the watch lock claimed but incomplete"
+}
+
 test_msys_pid_identity_uses_proc() {
   local live identity
   case "$(uname)" in
@@ -1114,6 +1189,7 @@ test_proc_pid_identity_ignores_wall_clock_and_detects_pid_reuse
 test_msys_pid_identity_uses_proc
 test_stale_watch_lock_reclaimed
 test_stale_watch_reclaim_publishes_before_clear
+test_arm_kill_during_startup_does_not_corrupt_watch_lock
 test_live_stale_watch_lock_is_actionable
 test_guard_warnings
 test_lock_single_winner_under_concurrency
