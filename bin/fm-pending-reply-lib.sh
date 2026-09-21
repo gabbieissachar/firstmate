@@ -565,14 +565,24 @@ fm_pending_reply_discard_undelivered() {  # <state-dir> <corr_id>
 # 0 if a status line is a correlated acknowledgement for <corr_id>.
 # Accepts short status replies and status lines that point at a document.
 # Unrelated verbs without the token never match. Stale/wrong corr never match.
-# The parent's own pending-reply-missed escalation line must not self-resolve:
-# it names the request with pending-reply-id= rather than corr=.
+# The parent's own blocked/escalation lines for this correlation must not
+# self-resolve. Narrowly shaped: verb "blocked" plus a note beginning with one
+# of the three payload-note prefixes fm_pending_reply_escalation_payload
+# writes for its own escalations (missed, delivery-unknown, and the
+# recovery-delivery-<outcome> family), reusing status_line_verb/
+# status_line_note rather than a blanket substring match - so a legitimate
+# reply that merely names the mechanism in passing can still resolve.
 fm_pending_reply_line_resolves() {  # <line> <corr_id>
-  local line=$1 corr=$2
+  local line=$1 corr=$2 note
   [ -n "$line" ] && [ -n "$corr" ] || return 1
-  case "$line" in
-    *pending-reply-missed*) return 1 ;;
-  esac
+  if [ "$(status_line_verb "$line")" = blocked ]; then
+    note=$(status_line_note "$line")
+    case "$note" in
+      pending-reply-missed:*|pending-reply-delivery-unknown:*|pending-reply-recovery-delivery-*)
+        return 1
+        ;;
+    esac
+  fi
   fm_pending_reply_text_has_corr "$line" "$corr"
 }
 
