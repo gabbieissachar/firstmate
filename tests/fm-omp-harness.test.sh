@@ -557,7 +557,15 @@ const marker = readFileSync(`${process.env.FM_HOME}/state/.omp-watch-extension-l
 if (marker[1] !== String(process.pid)) throw new Error("loaded marker must record the session pid");
 const again = await tool.execute();
 if (!/^watcher: unchanged - omp extension already owns an arm child/.test(again.content[0].text)) throw new Error(`redundant arm was not an ownership no-op: ${again.content[0].text}`);
-await new Promise((r) => setTimeout(r, 2500));
+// The wake is pushed from the arm child's own stdout/close handlers, never on a
+// timer, so poll for it and stop as soon as it lands instead of paying a flat
+// settle. The 2.5s cap is the old fixed wait, kept as the slow-machine bound;
+// the short settle after it still proves a SECOND wake does not follow.
+const wakeDeadline = Date.now() + 2500;
+while (sent.length === 0 && Date.now() < wakeDeadline) {
+  await new Promise((r) => setTimeout(r, 25));
+}
+await new Promise((r) => setTimeout(r, 150));
 if (sent.length !== 1) throw new Error(`expected one follow-up wake, saw ${sent.length}: ${JSON.stringify(sent)}`);
 if (!sent[0].m.startsWith("⁣FIRSTMATE_OP: v1 watcher: FIRSTMATE WATCHER WAKE: signal: omp-e2e done")) throw new Error(`unexpected wake text: ${sent[0].m}`);
 if (sent[0].o?.deliverAs !== "followUp") throw new Error("wake must be delivered as a follow-up");

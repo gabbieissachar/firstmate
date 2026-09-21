@@ -1027,11 +1027,14 @@ test_list_scheduled_non_lane_selections_use_serial_weights() {
   for script in "${scripts[@]}"; do
     printf '\n' >>"$repo/$script"
   done
+  # Parallel hints would order these captain-hold, lint, muse, brief; serial
+  # weights instead leave all four on the default and break the tie by path,
+  # then place the two genuinely serial-hinted scripts below it by measurement.
   printf '%s\n' \
-    tests/fm-muse-harness.test.sh \
     tests/fm-brief.test.sh \
     tests/fm-captain-hold-lifecycle.test.sh \
     tests/fm-lint.test.sh \
+    tests/fm-muse-harness.test.sh \
     tests/fm-kimi-harness.test.sh \
     tests/fm-operational-input.test.sh >"$tmp/expected"
   for selection in family all changed scripts; do
@@ -1388,7 +1391,9 @@ test_concurrent_runs_are_ordered_longest_first() {
   # The scheduler reorders the real run, so assert on the begin-marker order of
   # a real concurrent run over scripts whose hints differ by a wide margin.
   set +e
-  "$RUNNER" --jobs 2 \
+  # A nested run by intent: the suite is driving its own runner, so it carries
+  # the token rather than contending for this checkout's run lock.
+  FM_TEST_RUN_LOCK_TOKEN="${FM_TEST_RUN_LOCK_TOKEN:-nested:$$}" "$RUNNER" --jobs 2 \
     tests/fm-session-lock-ancestry.test.sh tests/fm-task-inbox.test.sh \
     >"$tmp/out" 2>"$tmp/err"
   set -e
@@ -1736,6 +1741,216 @@ assert len(doc["scripts"])==3
   pass "aggregate-json merges lane timing artifacts"
 }
 
+# --- whole-invocation run lock ----------------------------------------------
+#
+# Every case below runs against its own throwaway checkout with its own TMPDIR,
+# so the lock these fixtures contend for is observable by glob and can never be
+# the one a real run of this suite is holding. Each also clears
+# FM_TEST_RUN_LOCK_TOKEN: when this suite is itself driven by fm-test-run.sh the
+# outer run exports that token, and an inherited token would make the fixtures
+# skip the acquisition under test.
+
+# Echoes "<repo> <tmpdir>" for a runnable throwaway checkout whose probe script
+# runs for <sleep-secs>.
+make_run_lock_repo() {  # <tmp> <sleep-secs>
+  local tmp=$1 secs=$2 repo tmpdir
+  repo="$tmp/repo"
+  tmpdir="$tmp/tmpdir"
+  mkdir -p "$repo/bin" "$repo/tests" "$tmpdir"
+  cp "$RUNNER" "$repo/bin/fm-test-run.sh"
+  cp "$ROOT/tests/git-config-helpers.sh" "$repo/tests/"
+  printf '#!/usr/bin/env bash\nsleep %s\necho "ok - probe"\n' "$secs" \
+    >"$repo/tests/fm-lock-probe.test.sh"
+  chmod +x "$repo/bin/fm-test-run.sh" "$repo/tests/fm-lock-probe.test.sh"
+  printf '%s %s\n' "$repo" "$tmpdir"
+}
+
+# Start a run that holds the lock and report its pid in RUN_LOCK_HOLDER_PID.
+# The pid is returned through a variable rather than stdout because a command
+# substitution would make the job a child of that subshell, leaving the caller
+# unable to wait on it. `exec` replaces the subshell with the runner itself, so
+# the recorded pid is the process that owns the lock and can be signalled.
+RUN_LOCK_HOLDER_PID=
+start_run_lock_holder() {  # <repo> <tmpdir> <out>
+  local repo=$1 tmpdir=$2 out=$3
+  (
+    cd "$repo" || exit 1
+    exec env -u FM_TEST_RUN_LOCK_TOKEN TMPDIR="$tmpdir" \
+      bin/fm-test-run.sh tests/fm-lock-probe.test.sh >"$out" 2>&1
+  ) &
+  RUN_LOCK_HOLDER_PID=$!
+}
+
+# Echo the held lock's path once it exists, or fail after <tries> 50ms turns.
+await_run_lock() {  # <tmpdir> <tries>
+  local tmpdir=$1 tries=$2 i=0 lock
+  while [ "$i" -lt "$tries" ]; do
+    for lock in "$tmpdir"/fm-test-run-*.lock; do
+      if [ -s "$lock/pid" ]; then
+        printf '%s\n' "$lock"
+        return 0
+      fi
+    done
+    sleep 0.05
+    i=$((i + 1))
+  done
+  return 1
+}
+
+test_run_lock_refuses_a_second_executing_invocation() {
+  local tmp repo tmpdir rec holder second_rc
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-lock.XXXXXX")
+  rec=$(make_run_lock_repo "$tmp" 6)
+  repo=${rec%% *}; tmpdir=${rec##* }
+  start_run_lock_holder "$repo" "$tmpdir" "$tmp/first.out"
+  holder=$RUN_LOCK_HOLDER_PID
+  await_run_lock "$tmpdir" 200 >/dev/null || {
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    rm -rf "$tmp"
+    fail "the first run never took the run lock"
+  }
+  set +e
+  ( cd "$repo" && env -u FM_TEST_RUN_LOCK_TOKEN TMPDIR="$tmpdir" \
+      bin/fm-test-run.sh tests/fm-lock-probe.test.sh ) >"$tmp/second.out" 2>&1
+  second_rc=$?
+  set -e
+  wait "$holder" || fail "the lock holder's own run failed: $(cat "$tmp/first.out")"
+  [ "$second_rc" -eq 2 ] \
+    || fail "a second invocation against one checkout must refuse, got exit $second_rc"
+  grep -Fq 'is already running against' "$tmp/second.out" \
+    || fail "the refusal must name the holder: $(cat "$tmp/second.out")"
+  grep -Fq 'FM_TEST_SUMMARY total=1 failed=0' "$tmp/first.out" \
+    || fail "the lock holder must still complete its own run"
+  rm -rf "$tmp"
+  pass "a second executing invocation against one checkout refuses and names the holder"
+}
+
+test_run_lock_leaves_inspection_modes_unserialized() {
+  local tmp repo tmpdir rec holder rc
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-lock-list.XXXXXX")
+  rec=$(make_run_lock_repo "$tmp" 6)
+  repo=${rec%% *}; tmpdir=${rec##* }
+  start_run_lock_holder "$repo" "$tmpdir" "$tmp/holder.out"
+  holder=$RUN_LOCK_HOLDER_PID
+  await_run_lock "$tmpdir" 200 >/dev/null || {
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    rm -rf "$tmp"
+    fail "the holder never took the run lock"
+  }
+  set +e
+  ( cd "$repo" && env -u FM_TEST_RUN_LOCK_TOKEN TMPDIR="$tmpdir" \
+      bin/fm-test-run.sh --list tests/fm-lock-probe.test.sh ) >"$tmp/list.out" 2>&1
+  rc=$?
+  set -e
+  wait "$holder" || true
+  [ "$rc" -eq 0 ] \
+    || fail "an inspection mode must not wait on the run lock, got exit $rc: $(cat "$tmp/list.out")"
+  grep -Fq 'tests/fm-lock-probe.test.sh' "$tmp/list.out" \
+    || fail "--list printed no selection while a run held the lock"
+  rm -rf "$tmp"
+  pass "inspection modes execute nothing and never serialize behind a run"
+}
+
+test_run_lock_is_reclaimed_from_a_dead_owner() {
+  local tmp repo tmpdir rec holder lock rc
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-lock-stale.XXXXXX")
+  rec=$(make_run_lock_repo "$tmp" 30)
+  repo=${rec%% *}; tmpdir=${rec##* }
+  start_run_lock_holder "$repo" "$tmpdir" "$tmp/holder.out"
+  holder=$RUN_LOCK_HOLDER_PID
+  lock=$(await_run_lock "$tmpdir" 200) || {
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    rm -rf "$tmp"
+    fail "the holder never took the run lock"
+  }
+  # SIGKILL leaves the lock exactly as a crashed run would: no release, and a
+  # recorded owner that is gone. Anything gentler would run the release path.
+  kill -9 "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  [ -d "$lock" ] || fail "a killed run left no lock to reclaim"
+  set +e
+  ( cd "$repo" && env -u FM_TEST_RUN_LOCK_TOKEN TMPDIR="$tmpdir" \
+      bin/fm-test-run.sh tests/fm-lock-probe.test.sh ) >"$tmp/out" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] \
+    || fail "a lock whose owner is gone must be reclaimed, got exit $rc: $(cat "$tmp/out")"
+  grep -Fq 'reclaiming the run lock' "$tmp/out" \
+    || fail "reclaiming an abandoned lock must be reported: $(cat "$tmp/out")"
+  [ ! -d "$lock" ] || fail "the reclaimed lock was not released at exit"
+  rm -rf "$tmp"
+  pass "a run lock abandoned by a crashed run is reclaimed, reported, and released"
+}
+
+test_run_lock_never_blocks_a_nested_invocation() {
+  local tmp repo tmpdir rec holder lock rc
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-lock-nested.XXXXXX")
+  rec=$(make_run_lock_repo "$tmp" 6)
+  repo=${rec%% *}; tmpdir=${rec##* }
+  start_run_lock_holder "$repo" "$tmpdir" "$tmp/holder.out"
+  holder=$RUN_LOCK_HOLDER_PID
+  lock=$(await_run_lock "$tmpdir" 200) || {
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    rm -rf "$tmp"
+    fail "the holder never took the run lock"
+  }
+  # A suite this runner is executing re-invokes it; that nested run carries the
+  # holder's token and must proceed rather than deadlock against its own parent.
+  set +e
+  ( cd "$repo" && FM_TEST_RUN_LOCK_TOKEN="$lock:1" TMPDIR="$tmpdir" \
+      bin/fm-test-run.sh tests/fm-lock-probe.test.sh ) >"$tmp/nested.out" 2>&1
+  rc=$?
+  set -e
+  wait "$holder" || true
+  [ "$rc" -eq 0 ] \
+    || fail "a nested run must not wait on its parent's lock, got exit $rc: $(cat "$tmp/nested.out")"
+  rm -rf "$tmp"
+  pass "a nested run inherits the holder's token and never blocks on it"
+}
+
+test_concurrency_marker_separates_ceiling_from_simultaneity() {
+  local tmp repo tmpdir rec line jobs peak dispatched serial
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run-conc.XXXXXX")
+  rec=$(make_run_lock_repo "$tmp" 0)
+  repo=${rec%% *}; tmpdir=${rec##* }
+  set +e
+  ( cd "$repo" && env -u FM_TEST_RUN_LOCK_TOKEN TMPDIR="$tmpdir" \
+      bin/fm-test-run.sh tests/fm-lock-probe.test.sh ) >"$tmp/serial.out" 2>&1
+  set -e
+  line=$(grep -m1 '^FM_TEST_CONCURRENCY ' "$tmp/serial.out") \
+    || fail "a serial run printed no FM_TEST_CONCURRENCY marker"
+  [ "$line" = 'FM_TEST_CONCURRENCY jobs=1 peak=1 dispatched_concurrent=0 ran_serial=1' ] \
+    || fail "unexpected serial concurrency marker: $line"
+
+  # Three proven-isolated scripts under a ceiling of 4: the ceiling and the
+  # simultaneity it actually permitted are reported apart, and the dispatched
+  # count is a running total over the run, never a count of parallel workers.
+  set +e
+  FM_TEST_RUN_LOCK_TOKEN="${FM_TEST_RUN_LOCK_TOKEN:-nested:$$}" "$RUNNER" --jobs 4 \
+    tests/fm-transition-lib.test.sh tests/fm-ensure-agents-md.test.sh \
+    tests/fm-supervision-instructions.test.sh >"$tmp/conc.out" 2>&1
+  set -e
+  line=$(grep -m1 '^FM_TEST_CONCURRENCY ' "$tmp/conc.out") \
+    || fail "a concurrent run printed no FM_TEST_CONCURRENCY marker"
+  jobs=${line#*jobs=}; jobs=${jobs%% *}
+  peak=${line#*peak=}; peak=${peak%% *}
+  dispatched=${line#*dispatched_concurrent=}; dispatched=${dispatched%% *}
+  serial=${line#*ran_serial=}; serial=${serial%% *}
+  [ "$jobs" = 4 ] || fail "concurrency marker reported jobs=$jobs, expected the ceiling 4"
+  [ "$dispatched" = 3 ] || fail "concurrency marker reported dispatched_concurrent=$dispatched, expected 3"
+  [ "$serial" = 0 ] || fail "concurrency marker reported ran_serial=$serial, expected 0"
+  [ "$peak" -ge 1 ] || fail "peak concurrency $peak is below 1"
+  [ "$peak" -le "$jobs" ] || fail "peak concurrency $peak exceeds the ceiling $jobs"
+  [ "$peak" -le "$dispatched" ] \
+    || fail "peak concurrency $peak exceeds the $dispatched scripts ever dispatched"
+  rm -rf "$tmp"
+  pass "the concurrency marker reports the ceiling, the peak reached, and the dispatched total apart"
+}
+
 test_list_all_exact_suite_coverage
 test_family_selection
 test_single_script_selection
@@ -1775,3 +1990,8 @@ test_max_wall_ms_is_a_result_not_advice
 test_jobs_parallel_scheduler_and_failure_propagation
 test_herdr_ci_family_run_has_a_step_timeout
 test_aggregate_json
+test_run_lock_refuses_a_second_executing_invocation
+test_run_lock_leaves_inspection_modes_unserialized
+test_run_lock_is_reclaimed_from_a_dead_owner
+test_run_lock_never_blocks_a_nested_invocation
+test_concurrency_marker_separates_ceiling_from_simultaneity

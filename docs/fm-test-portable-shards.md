@@ -14,7 +14,7 @@ Shard 2 completed in all six, so its scripts come from the uploaded `fm-test-tim
 Shard 1 was cancelled at its job cap in five of the six, so its scripts come from the `FM_TEST_END duration_ms=` markers in each cancelled job's log, which record every script that finished before the cancellation, plus the one complete `fm-test-timing-portable-parallel-1` artifact from run 34462758357.
 Observed maxima provide conservative packing weights, not an upper bound on future durations.
 
-The measurements cover all 24 candidates, with six samples per script except:
+The measurements cover the 24 candidates proven before 2026-09-21, with six samples per script except:
 
 | Samples | Scripts |
 |---:|---|
@@ -26,6 +26,10 @@ The two scripts with one sample are the tail of shard 1 that only the complete r
 Collect completed per-script measurements for every member before calculating a split.
 A cancelled lane's elapsed duration is only a lower bound; its unfinished scripts have no completed duration for that invocation.
 The complete historical run supplies tail-script hints, not a completion time for any later cancelled invocation or for the rebalanced jobs.
+
+`tests/fm-muse-harness.test.sh` and `tests/fm-omp-harness.test.sh` joined the parallel set on 2026-09-21.
+Their hints are the values those two scripts already carried in `portable_serial_weight_hints`, measured the same way from the same CI runs, and moved rather than remeasured: both tables hold per-script serial CI durations, so the value is the same measurement under a new lane.
+Refresh them from `fm-test-timing-portable-parallel-*` artifacts at the next hint refresh, like every other parallel member.
 
 ## Parallel lanes
 

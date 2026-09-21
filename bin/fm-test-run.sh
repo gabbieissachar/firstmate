@@ -91,9 +91,28 @@
 #
 # After all scripts (stdout):
 #   FM_TEST_SUMMARY total=<n> failed=<n> skipped_gate=<n> duration_ms=<n>
+#   FM_TEST_CONCURRENCY jobs=<n> peak=<n> dispatched_concurrent=<n> ran_serial=<n>
+#     jobs is the worker ceiling this run was allowed; peak is the most workers
+#     that were ever executing at the same instant; dispatched_concurrent counts
+#     the scripts handed to the concurrent scheduler over the WHOLE run, and
+#     ran_serial the ones run one at a time. dispatched_concurrent is a running
+#     total, never a simultaneity: reading it as one is what turns an 8-worker
+#     ceiling into a reported "12 workers".
 #   FM_TEST_SUMMARY_FAMILY family=<name> count=<n> duration_ms=<n> failed=<n>
 #   FM_TEST_SLOWEST rank=<k> script=<path> duration_ms=<n>
 #   FM_TEST_BUDGET max_wall_ms=<n> duration_ms=<n>   (only with --max-wall-ms)
+#
+# Run lock:
+#   Every executing mode holds one exclusive lock for the whole invocation,
+#   keyed by the resolved repository root, so two separate invocations cannot
+#   race the same checkout. Separate worktrees and the fixture checkouts this
+#   suite builds key on their own roots and never serialize against each other.
+#   Inspection modes execute nothing and take no lock. A suite this runner is
+#   executing may re-invoke it; a nested run inherits FM_TEST_RUN_LOCK_TOKEN and
+#   proceeds without waiting. A lock whose recorded owner is gone is reclaimed
+#   and reported. By default a second invocation refuses at once, naming the
+#   holder: FM_TEST_RUN_LOCK_WAIT_SECS=<n> waits up to n seconds first, and
+#   FM_TEST_RUN_LOCK=0 opts out of locking entirely.
 #
 # Placement refusal:
 #   A task worker is assigned an isolated worktree, and that placement is
@@ -480,6 +499,8 @@ tests/fm-ensure-agents-md.test.sh
 tests/fm-grok-harness.test.sh
 tests/fm-herdr-lab.test.sh
 tests/fm-lint.test.sh
+tests/fm-muse-harness.test.sh
+tests/fm-omp-harness.test.sh
 tests/fm-pi-primary-types.test.sh
 tests/fm-pr-merge.test.sh
 tests/fm-review-diff.test.sh
@@ -512,6 +533,8 @@ tests/fm-ensure-agents-md.test.sh 901
 tests/fm-grok-harness.test.sh 6563
 tests/fm-herdr-lab.test.sh 9800
 tests/fm-lint.test.sh 164262
+tests/fm-muse-harness.test.sh 40970
+tests/fm-omp-harness.test.sh 47734
 tests/fm-pi-primary-types.test.sh 8624
 tests/fm-pr-merge.test.sh 111145
 tests/fm-review-diff.test.sh 2747
@@ -549,6 +572,7 @@ list_portable_parallel_1() {
 tests/fm-lint.test.sh
 tests/fm-pr-merge.test.sh
 tests/fm-test-run.test.sh
+tests/fm-omp-harness.test.sh
 tests/fm-cd-pretool-check.test.sh
 tests/fm-pi-primary-types.test.sh
 tests/fm-grok-harness.test.sh
@@ -564,6 +588,7 @@ EOF
 list_portable_parallel_2() {
   cat <<'EOF'
 tests/fm-captain-hold-lifecycle.test.sh
+tests/fm-muse-harness.test.sh
 tests/fm-x-mode.test.sh
 tests/fm-arm-pretool-check.test.sh
 tests/fm-backend-herdr.test.sh
@@ -741,11 +766,9 @@ tests/fm-lint-workflows.test.sh 785
 tests/fm-live-gate.test.sh 1755
 tests/fm-mail-check.test.sh 9162
 tests/fm-mail.test.sh 9703
-tests/fm-muse-harness.test.sh 40970
 tests/fm-muse-signals-live-e2e.test.sh 77
 tests/fm-nm-test-contract.test.sh 128
 tests/fm-no-mistakes-required.test.sh 247
-tests/fm-omp-harness.test.sh 47734
 tests/fm-omp-primary-live-e2e.test.sh 46
 tests/fm-on.test.sh 11001
 tests/fm-opencode-primary-live-e2e.test.sh 48
@@ -2149,6 +2172,7 @@ if [ "${#SCRIPTS[@]}" -eq 0 ]; then
   [ "$empty_duration" -ge 0 ] || empty_duration=0
   empty_rc=0
   printf 'FM_TEST_SUMMARY total=0 failed=0 skipped_gate=0 duration_ms=%s\n' "$empty_duration"
+  printf 'FM_TEST_CONCURRENCY jobs=%s peak=0 dispatched_concurrent=0 ran_serial=0\n' "$JOBS"
   # The budget covers the whole invocation, so a selection phase that outran it
   # still fails - reporting zero work is not the same as reporting no time.
   if [ -n "$MAX_WALL_MS" ]; then
@@ -2254,8 +2278,14 @@ if [ "$JOBS" -gt 1 ]; then
         done < <(list_concurrent_safe_families)
       fi
       # Longest first within each isolation phase: workers are handed scripts
-      # in order, so starting the longest last strands it at the tail.
-      printf '%s\t%s\t%s\n' "$phase" "$(portable_serial_weight_for "$s")" "$s" >>"$SCHEDULE_TMP"
+      # in order, so starting the longest last strands it at the tail. This
+      # reads the parallel hint FIRST (falling back to the serial hint, then the
+      # default) because every individually proven script is hinted only in the
+      # parallel table: ordering these by serial weights alone leaves them all
+      # tied on the default and dispatches them alphabetically, which is what
+      # strands the longest one. --list-scheduled keeps its documented
+      # serial-weight semantics; this is the order workers are actually handed.
+      printf '%s\t%s\t%s\n' "$phase" "$(portable_parallel_weight_for "$s")" "$s" >>"$SCHEDULE_TMP"
     else
       SERIAL_TAIL_SCRIPTS+=("$s")
     fi
@@ -2278,6 +2308,125 @@ if [ "$PER_SCRIPT_TIMEOUT_SECS" -gt 0 ]; then
   . "$ROOT/bin/fm-timeout-lib.sh"
 fi
 
+
+# --- whole-invocation run lock ----------------------------------------------
+#
+# Deliberately self-contained rather than sourcing bin/fm-wake-lib.sh's lock
+# helpers: that library resolves a fleet FM_HOME/STATE at source time and is the
+# supervision runtime this suite has to be able to TEST, so depending on it here
+# would mean a break in it could stop the very run that catches the break. The
+# fleet lock library stays the one owner of locks over fleet state; this one
+# guards a checkout during a test run and owns nothing else.
+FM_TEST_RUN_LOCK_DIR=
+
+# Per-checkout lock path, keyed by the resolved root so separate worktrees (and
+# the fixture repos the suite builds) never serialize against each other.
+run_lock_path() {
+  local key
+  key=$(printf '%s' "$ROOT" | cksum | awk '{ print $1 }')
+  case "$key" in
+    ''|*[!0-9]*) key=0 ;;
+  esac
+  printf '%s/fm-test-run-%s.lock\n' "${TMPDIR:-/tmp}" "$key"
+}
+
+# Process start time, used only to make PID reuse a mismatch rather than a
+# false "still held" verdict. Empty when the host's ps cannot report it.
+run_lock_start_time() {  # <pid>
+  ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed -e 's/^ *//' -e 's/ *$//' || true
+}
+
+# 0 when a live process still holds <lockdir>. An unreadable pid, a dead pid, or
+# a start time that no longer matches the recorded one all mean it does not.
+run_lock_holder_is_live() {  # <lockdir>
+  local lockdir=$1 pid recorded current
+  pid=$(cat "$lockdir/pid" 2>/dev/null) || return 1
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  recorded=$(cat "$lockdir/started" 2>/dev/null || true)
+  current=$(run_lock_start_time "$pid")
+  if [ -n "$recorded" ] && [ -n "$current" ] && [ "$recorded" != "$current" ]; then
+    return 1
+  fi
+  return 0
+}
+
+# Take the checkout's run lock, or refuse naming the holder. FM_TEST_RUN_LOCK=0
+# opts out entirely; FM_TEST_RUN_LOCK_WAIT_SECS>0 waits that long before
+# refusing instead of refusing at once.
+acquire_run_lock() {
+  local lockdir waited=0 incomplete=0 holder wait_secs announced=0
+  if [ "${FM_TEST_RUN_LOCK:-1}" = 0 ]; then
+    return 0
+  fi
+  # A suite this runner is executing re-invokes it (tests/fm-test-run.test.sh
+  # drives it against fixture checkouts), so a nested run inherits the token and
+  # never waits on the outer run that launched it.
+  if [ -n "${FM_TEST_RUN_LOCK_TOKEN:-}" ]; then
+    return 0
+  fi
+  wait_secs=${FM_TEST_RUN_LOCK_WAIT_SECS:-0}
+  case "$wait_secs" in
+    ''|*[!0-9]*) die "FM_TEST_RUN_LOCK_WAIT_SECS must be a whole number of seconds (got '$wait_secs')" ;;
+  esac
+  lockdir=$(run_lock_path)
+  while :; do
+    if mkdir "$lockdir" 2>/dev/null; then
+      if printf '%s\n' "$$" >"$lockdir/pid" 2>/dev/null \
+        && run_lock_start_time "$$" >"$lockdir/started" 2>/dev/null; then
+        FM_TEST_RUN_LOCK_DIR=$lockdir
+        export FM_TEST_RUN_LOCK_TOKEN="$lockdir:$$"
+        return 0
+      fi
+      rm -rf "$lockdir" 2>/dev/null || true
+      die "could not record ownership of the run lock $lockdir"
+    fi
+    if [ ! -s "$lockdir/pid" ]; then
+      # A holder between mkdir and its pid write. Give it a few turns before
+      # treating the lock as abandoned, so a race is never read as a crash.
+      incomplete=$((incomplete + 1))
+      if [ "$incomplete" -lt 20 ]; then
+        sleep 0.05
+        continue
+      fi
+    else
+      incomplete=0
+    fi
+    if ! run_lock_holder_is_live "$lockdir"; then
+      log "reclaiming the run lock abandoned by a dead run ($lockdir)"
+      rm -rf "$lockdir" 2>/dev/null || true
+      incomplete=0
+      continue
+    fi
+    holder=$(cat "$lockdir/pid" 2>/dev/null || printf 'unknown')
+    if [ "$waited" -ge "$wait_secs" ]; then
+      die "another fm-test-run.sh (pid $holder) is already running against $ROOT; wait for it, or set FM_TEST_RUN_LOCK_WAIT_SECS to wait, or FM_TEST_RUN_LOCK=0 to opt out"
+    fi
+    if [ "$announced" -eq 0 ]; then
+      log "waiting up to ${wait_secs}s for the run lock held by pid $holder ($lockdir)"
+      announced=1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
+# Release only a lock this process actually owns, so a reclaimed or never-taken
+# lock is never removed out from under its real holder.
+# Reached only through cleanup_run, which the EXIT trap invokes.
+# shellcheck disable=SC2329
+release_run_lock() {
+  local pid
+  [ -n "$FM_TEST_RUN_LOCK_DIR" ] || return 0
+  pid=$(cat "$FM_TEST_RUN_LOCK_DIR/pid" 2>/dev/null || true)
+  if [ "$pid" = "$$" ]; then
+    rm -rf "$FM_TEST_RUN_LOCK_DIR" 2>/dev/null || true
+  fi
+  FM_TEST_RUN_LOCK_DIR=
+}
+
 RUN_TMP=$(mktemp -d "${TMPDIR:-/tmp}/fm-test-run.XXXXXX")
 RECORDS="$RUN_TMP/records.tsv"
 FAMILIES_TSV="$RUN_TMP/families.tsv"
@@ -2289,15 +2438,27 @@ declare -a WORKER_SCRIPTS=()
 # Invoked indirectly by the EXIT trap below.
 # shellcheck disable=SC2329
 cleanup_run() {
+  release_run_lock
   rm -rf "$RUN_TMP"
 }
 
 trap cleanup_run EXIT
 
+# Taken after the trap is installed so an acquisition failure still cleans up,
+# and held until this invocation exits. Every inspection mode has already
+# returned above: they execute nothing and must never serialize against a run.
+acquire_run_lock
+
 RUN_ID="fm-test-run-${RUN_STARTED_MS}-$$"
 TOTAL=0
 FAILED=0
 SKIPPED_GATE=0
+# Concurrency actually reached, kept apart from the JOBS ceiling: a worker
+# slot is numbered once per script DISPATCHED over the whole run, so the count
+# of numbered slots reads as simultaneity and is not.
+PEAK_CONCURRENCY=0
+DISPATCHED_CONCURRENT=0
+RAN_SERIAL=0
 AGG_RC=0
 
 # Family accumulators as TSV lines updated in-memory via temp files.
@@ -2415,6 +2576,7 @@ run_script_bounded() {  # <script> <out> <stream> <id>
 run_one_serial() {
   local script=$1
   local base family expected out begin_iso begin_ms end_ms end_iso duration rc
+  RAN_SERIAL=$((RAN_SERIAL + 1))
   base=$(basename "$script")
   family=$(family_for_basename "$base")
   expected=$(expected_gate_skip_for_family "$family")
@@ -2442,6 +2604,7 @@ run_one_serial() {
 }
 
 if [ "$JOBS" -eq 1 ]; then
+  PEAK_CONCURRENCY=1
   for script in "${SCRIPTS[@]}"; do
     run_one_serial "$script"
   done
@@ -2567,6 +2730,8 @@ else
     WORKER_IDX[worker_n]=$worker_n
     WORKER_SCRIPTS[worker_n]=$script
     active_workers=$((active_workers + 1))
+    DISPATCHED_CONCURRENT=$((DISPATCHED_CONCURRENT + 1))
+    [ "$active_workers" -le "$PEAK_CONCURRENCY" ] || PEAK_CONCURRENCY=$active_workers
   done
   while [ "$active_workers" -gt 0 ]; do
     wait_one_completed_job_worker
@@ -2586,6 +2751,9 @@ fi
 
 printf 'FM_TEST_SUMMARY total=%s failed=%s skipped_gate=%s duration_ms=%s\n' \
   "$TOTAL" "$FAILED" "$SKIPPED_GATE" "$RUN_DURATION"
+[ "$RAN_SERIAL" -eq 0 ] || [ "$PEAK_CONCURRENCY" -ge 1 ] || PEAK_CONCURRENCY=1
+printf 'FM_TEST_CONCURRENCY jobs=%s peak=%s dispatched_concurrent=%s ran_serial=%s\n' \
+  "$JOBS" "$PEAK_CONCURRENCY" "$DISPATCHED_CONCURRENT" "$RAN_SERIAL"
 
 if [ -s "$FAMILIES_TSV" ]; then
   # Stable family summary order by name.

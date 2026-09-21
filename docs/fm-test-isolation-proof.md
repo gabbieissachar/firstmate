@@ -6,6 +6,9 @@ This record owns concurrent isolation evidence for the portable parallel candida
 
 ## Verification
 
+This is the most recent green pool-wide run.
+It covers the 24 candidates listed below that predate 2026-09-21; the two admitted on that date have their own record further down.
+
 - Date: 2026-08-20
 - Command: `bin/fm-test-isolation-proof.sh --jobs 4 --json /tmp/fm-isolation-proof.json`
 - Result: `FM_ISOLATION_SUMMARY total=24 failed=0 concurrency=4 duration_ms=113278`
@@ -34,6 +37,8 @@ This record owns concurrent isolation evidence for the portable parallel candida
 - `tests/fm-grok-harness.test.sh`
 - `tests/fm-herdr-lab.test.sh`
 - `tests/fm-lint.test.sh`
+- `tests/fm-muse-harness.test.sh`
+- `tests/fm-omp-harness.test.sh`
 - `tests/fm-pi-primary-types.test.sh`
 - `tests/fm-pr-merge.test.sh`
 - `tests/fm-review-diff.test.sh`
@@ -75,6 +80,29 @@ This record owns concurrent isolation evidence for the portable parallel candida
 | 513 | 0 | 9 | `tests/fm-ensure-agents-md.test.sh` |
 | 331 | 0 | 20 | `tests/fm-supervision-instructions.test.sh` |
 | 99 | 0 | 23 | `tests/fm-transition-lib.test.sh` |
+
+## 2026-09-21 admission: the two harness-dispatch scripts
+
+`tests/fm-muse-harness.test.sh` and `tests/fm-omp-harness.test.sh` were portable-serial members of the already-admitted `pure-contract-unit` family, so they could run concurrently with their own family but never joined the individually proven set the parallel lanes are packed from.
+
+- Date: 2026-09-21
+- Command: `bin/fm-test-isolation-proof.sh --pool portable --jobs 4`
+
+| Candidate | Result in the 4-worker matrix |
+|---:|---|
+| `tests/fm-muse-harness.test.sh` | `exit=0 duration_ms=546568` |
+| `tests/fm-omp-harness.test.sh` | `exit=0 duration_ms=259116` |
+
+Both ran under the harness's full isolation contract - a private mode-0700 root each, `TMPDIR`/`TMP` confined to it, ambient `FM_HOME` and `FM_*_OVERRIDE` cleared, and global git config unchanged across the run - concurrently with the rest of the pool.
+
+That run recorded `FM_ISOLATION_SUMMARY total=26 failed=4 concurrency=4 duration_ms=8239707`.
+None of the four failures is a shared-state failure, and none involves the two scripts admitted above, so the green pool record at the top still stands as the last pool-wide one and a healthy host or CI owns the next re-archive:
+
+- `tests/fm-pi-primary-types.test.sh` reported `skip: Pi extension typecheck prerequisite not found: tsc`, and this harness treats a gate skip as unable to admit concurrency rather than as a pass.
+- `tests/fm-herdr-lab.test.sh` failed `timed-out provision must fail: expected exit 1, got 0`, and failed identically when run alone on the same host. That is the CPU-oversubscription sensitivity this record already describes for `watcher-wake-lock`, not a shared-state failure.
+- `tests/fm-lint.test.sh` and `tests/fm-test-run.test.sh` both enumerate the repository's own test inventory, so both fail while any untracked `.sh` file sits in `tests/` - including a dot-prefixed one, which `find -name '*.sh'` matches but a `tests/*.sh` glob does not. Run this proof from a clean `tests/` directory; each passes once the strays are gone.
+
+Per-script durations from that host are not comparable with the table above: it measured `tests/fm-brief.test.sh` at 127943 ms against the 1315 ms in that table, so read the exits, not the durations.
 
 ## Family concurrency proofs
 
