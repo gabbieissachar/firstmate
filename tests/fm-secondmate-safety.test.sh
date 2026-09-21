@@ -563,6 +563,53 @@ test_secondmate_spawn_resolves_punctuated_registry_projects() {
   pass "secondmate spawn resolves home validation and projects from punctuated registry fields"
 }
 
+# A ship/scout spawn issued FROM a secondmate's own home for a project it
+# already has its own dedicated clone of must always use that clone, never a
+# different home's clone of the same project passed as a literal path - the
+# collision that surfaced when a secondmate's ship spawn was handed a
+# different home's clone path and only a shared Treehouse worktree lock
+# happened to catch it.
+test_secondmate_ship_spawn_refuses_foreign_home_clone_with_local_one() {
+  local sub other_home id name out status local_clone foreign_clone
+  sub="$TMP_ROOT/foreign-clone-sub"
+  other_home="$TMP_ROOT/foreign-clone-other"
+  name=personal
+  id=nope-foreign-clone-z1
+  local_clone="$sub/projects/$name"
+  foreign_clone="$other_home/projects/$name"
+
+  mkdir -p "$sub/data" "$sub/state" "$sub/config" "$local_clone"
+  mark_firstmate_home "$sub"
+  printf 'domain\n' > "$sub/.fm-secondmate-home"
+  git -C "$local_clone" init -q || fail "could not init the secondmate's own local clone fixture"
+
+  mkdir -p "$foreign_clone"
+  git -C "$foreign_clone" init -q || fail "could not init the foreign home's clone fixture"
+
+  out=$(FM_ROOT_OVERRIDE='' FM_STATE_OVERRIDE='' FM_DATA_OVERRIDE='' FM_PROJECTS_OVERRIDE='' FM_CONFIG_OVERRIDE='' \
+    FM_HOME="$sub" FM_SPAWN_NO_GUARD=1 \
+    "$ROOT/bin/fm-spawn.sh" "$id" "$foreign_clone" --mode local-only --yolo off 2>&1)
+  status=$?
+  [ "$status" -ne 0 ] || fail "ship spawn against a foreign home's clone of an already-provisioned project should refuse"
+  printf '%s\n' "$out" | grep -F "error: project dir $foreign_clone is outside this secondmate's own projects/" >/dev/null \
+    || fail "refusal did not name the foreign project dir: $out"
+  printf '%s\n' "$out" | grep -F "$local_clone is already this secondmate's own clone of $name" >/dev/null \
+    || fail "refusal did not point at the secondmate's own local clone: $out"
+
+  # The ordinary projects/<name> convention still resolves to the secondmate's
+  # own clone and is never caught by this refusal; it reaches the normal
+  # (unrelated) missing-brief failure instead.
+  out=$(FM_ROOT_OVERRIDE='' FM_STATE_OVERRIDE='' FM_DATA_OVERRIDE='' FM_PROJECTS_OVERRIDE='' FM_CONFIG_OVERRIDE='' \
+    FM_HOME="$sub" FM_SPAWN_NO_GUARD=1 \
+    "$ROOT/bin/fm-spawn.sh" "$id" "projects/$name" --mode local-only --yolo off 2>&1)
+  status=$?
+  [ "$status" -ne 0 ] || fail "ship spawn with a missing brief should still fail"
+  printf '%s\n' "$out" | grep -F "error: task $id has no brief at inaccessible data path $sub/data/$id/brief.md" >/dev/null \
+    || fail "spawning against the secondmate's own clone was wrongly refused as a foreign clone: $out"
+
+  pass "ship spawn from a secondmate's own home always resolves to its own project clone, never a different home's"
+}
+
 test_secondmate_spawn_refuses_ambiguous_and_mismatched_registry_bindings() {
   local row case_name home sub other fakebin log err meta_before
   for row in duplicate-id unterminated-duplicate-id duplicate-home supplied-mismatch metadata-mismatch; do
@@ -2039,7 +2086,7 @@ EOF
     FM_FAKE_TREEHOUSE_RETURN_FAIL=1 FM_FAKE_PROCEVENT_REARM_FAIL=1 \
     "$ROOT/bin/fm-teardown.sh" domain --force >/dev/null 2>"$err"
   rc=$?
-  set -e
+  set +e
 
   [ "$rc" -eq 4 ] || fail "nested process-event restoration failure was collapsed at a recursive teardown boundary"
   grep -F 'active waits may remain retired; recover registrations from ' "$err" >/dev/null || fail "nested restoration failure did not report its recovery backup"
@@ -2089,7 +2136,7 @@ EOF
     FM_FAKE_TREEHOUSE_RETURN_FAIL=1 \
     "$ROOT/bin/fm-teardown.sh" domain >/dev/null 2>"$err"
   rc=$?
-  set -e
+  set +e
 
   [ "$rc" -ne 0 ] || fail "teardown succeeded despite failed treehouse return"
   grep -F "treehouse return --force $subhome_abs" "$log" >/dev/null || fail "teardown did not try to return the leased home"
@@ -2106,7 +2153,7 @@ EOF
     FM_FAKE_TREEHOUSE_RETURN_FAIL=1 FM_FAKE_PROCEVENT_REARM_FAIL=1 \
     "$ROOT/bin/fm-teardown.sh" domain >/dev/null 2>"$err"
   rc=$?
-  set -e
+  set +e
 
   [ "$rc" -eq 4 ] || fail "failed process-event restoration did not return its distinct recoverable status"
   grep -F 'active waits may remain retired; recover registrations from ' "$err" >/dev/null || fail "failed process-event restoration did not report its recovery backup"
@@ -2241,7 +2288,7 @@ EOF
     FM_FAKE_TMUX_CAPTURE="$TMP_ROOT/force-duplicate-slot-fake/pane.txt" \
     "$ROOT/bin/fm-teardown.sh" domain --force >/dev/null 2>"$err"
   rc=$?
-  set -e
+  set +e
   [ "$rc" -ne 0 ] || fail "forced secondmate teardown returned a duplicated child slot"
   [ -d "$childwt" ] || fail "forced secondmate teardown removed the duplicated child slot"
   [ -e "$subhome/state/stale-child.meta" ] || fail "forced secondmate teardown removed the stale child record"
@@ -2328,7 +2375,7 @@ SH
     FM_STALE_WORKTREE_LOCK_RETRY_WAIT_SECS=0 FM_STALE_WORKTREE_LOCK_AGE_SECS=1 \
     "$ROOT/bin/fm-teardown.sh" domain --force >/dev/null 2>"$err"
   rc=$?
-  set -e
+  set +e
 
   [ "$rc" -ne 0 ] || fail "force teardown succeeded after child treehouse refused an unproven lock"
   [ -d "$childwt" ] || fail "force teardown raw-removed child worktree after unproven lock refusal"
@@ -3298,3 +3345,4 @@ test_secondmate_idle_pane_is_not_stale
 test_secondmate_charter_brief_is_idle_by_default
 test_backlog_handoff_aborts_safely
 test_backlog_handoff_refuses_done_items_and_non_secondmate_homes
+test_secondmate_ship_spawn_refuses_foreign_home_clone_with_local_one

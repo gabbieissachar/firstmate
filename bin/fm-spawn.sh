@@ -199,6 +199,15 @@
 #   Before a secondmate launch, the home is fast-forwarded to the primary's
 #   default-branch commit when safe: directly for a local home, or through the
 #   configured host for a remote home. Skipped syncs warn and launch unchanged.
+#   A ship/scout <project-dir> outside the "projects/*" convention is otherwise
+#   taken as a literal path. When the spawning FM_HOME is itself a validated
+#   secondmate home (docs/configuration.md's .fm-secondmate-home marker) and
+#   that literal path resolves outside this home's own projects/ while this
+#   home already has its own like-named clone there, the spawn refuses rather
+#   than launching against a different home's clone of the same project - the
+#   two clones share an origin but are independent .git object stores, so
+#   nothing else here would catch the mismatch before a shared Treehouse
+#   worktree lock might.
 #   Ship/scout spawns refuse to launch unless the resolved task path is a real
 #   git worktree root distinct from both the spawning project and its repository's
 #   primary checkout, including when the spawning project is a linked worktree.
@@ -2514,6 +2523,29 @@ path_is_ancestor_of() {
   return 1
 }
 
+# A ship/scout spawn's project-dir argument is trusted as a literal path
+# outside the "projects/*" convention (resolve_project_dir_arg above), so
+# nothing catches a secondmate whose caller passed a DIFFERENT home's clone of
+# a project this secondmate already has its own dedicated clone of - same
+# origin, independent .git object store, no low-level git collision, so nothing
+# else here would notice until a shared Treehouse worktree lock collides with
+# whichever home got there first. Refuse that mismatch before any worktree or
+# lock is touched: only when $FM_HOME is itself a validated secondmate home AND
+# the resolved project dir falls outside its own $PROJECTS AND that secondmate
+# already has its own clone under $PROJECTS/<same-name>.
+refuse_foreign_clone_when_local_one_exists() {
+  local proj_abs=$1 name local_clone
+  case "$proj_abs" in
+  "$PROJECTS"/*) return 0 ;;
+  esac
+  [ -f "$FM_HOME/$SUB_HOME_MARKER" ] || return 0
+  name="${proj_abs##*/}"
+  local_clone="$PROJECTS/$name"
+  [ -e "$local_clone/.git" ] || return 0
+  echo "error: project dir $proj_abs is outside this secondmate's own projects/, but $local_clone is already this secondmate's own clone of $name; spawn against projects/$name (this secondmate's own clone) instead of a different home's clone of the same project" >&2
+  return 1
+}
+
 validate_firstmate_home_for_spawn() {
   local id=$1 home=$2 abs_home abs_active_home abs_root marker_id
   abs_home=$(resolved_existing_dir "$home") || return 1
@@ -2680,6 +2712,7 @@ if [ "$KIND" = secondmate ]; then
   fi
 else
   PROJ_ABS="$(cd "$(resolve_project_dir_arg "$PROJ")" && pwd)"
+  refuse_foreign_clone_when_local_one_exists "$PROJ_ABS" || exit 1
   WT=""
   BRIEF="$DATA/$ID/brief.md"
 fi
