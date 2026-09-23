@@ -703,6 +703,7 @@ resolve_relaunch_profile() {
   CONFIG_HARNESS=
   CONFIG_MODEL=
   CONFIG_EFFORT=
+  PIN_HOME=
   if [ "$KIND" = secondmate ]; then
     # A secondmate's harness, model, and effort are a durable configured pin
     # that every respawn re-resolves (the secondmate-provisioning contract), so
@@ -711,9 +712,16 @@ resolve_relaunch_profile() {
     # and scouts deliberately do NOT resolve config here: their harness comes
     # from firstmate's own dispatch-profile judgment at intake, and silently
     # re-resolving it would bypass that consultation.
-    CONFIG_HARNESS=$("$SCRIPT_DIR/fm-harness.sh" secondmate 2>/dev/null || true)
-    CONFIG_MODEL=$("$SCRIPT_DIR/fm-harness.sh" secondmate-model 2>/dev/null || true)
-    CONFIG_EFFORT=$("$SCRIPT_DIR/fm-harness.sh" secondmate-effort 2>/dev/null || true)
+    # The secondmate home's own config/harness-pin answers first when present;
+    # a malformed pin refuses here, before anything is stopped, instead of
+    # quietly falling back to the primary-wide chain.
+    PIN_HOME=$(fm_meta_get "$META" home)
+    [ -n "$PIN_HOME" ] || PIN_HOME=$WT
+    "$SCRIPT_DIR/fm-harness.sh" pin "$PIN_HOME" >/dev/null \
+      || die "task $ID's harness pin in $PIN_HOME is unreadable or malformed; fix or remove it before relaunching"
+    CONFIG_HARNESS=$("$SCRIPT_DIR/fm-harness.sh" secondmate "$PIN_HOME" 2>/dev/null || true)
+    CONFIG_MODEL=$("$SCRIPT_DIR/fm-harness.sh" secondmate-model "$PIN_HOME" 2>/dev/null || true)
+    CONFIG_EFFORT=$("$SCRIPT_DIR/fm-harness.sh" secondmate-effort "$PIN_HOME" 2>/dev/null || true)
     case "$CONFIG_EFFORT" in
       ''|low|medium|high|xhigh|max|ultra) ;;
       *)
@@ -763,6 +771,10 @@ resolve_relaunch_profile() {
   if [ "$TARGET_EFFORT" = ultra ]; then
     "$SCRIPT_DIR/fm-harness.sh" validate-native-effort "$TARGET_HARNESS" "$TARGET_MODEL" "$TARGET_EFFORT" || return 1
   fi
+  # The launch owner enforces the same pin, but only after the old agent is
+  # stopped; checking here keeps a mismatched explicit profile on the pre-stop
+  # side of the transaction. A ship or scout answers to this home's own pin.
+  "$SCRIPT_DIR/fm-harness.sh" pin-check "${PIN_HOME:--}" "$TARGET_HARNESS" "$TARGET_MODEL" "$TARGET_EFFORT" || return 1
 }
 
 # safe_checkpoint: prove, before anything is stopped, that the work a relaunch

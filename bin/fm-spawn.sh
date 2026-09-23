@@ -2046,6 +2046,35 @@ launch_template() {
   esac
 }
 
+# Harness pin (config/harness-pin, bin/fm-harness.sh owns its format). A crew or
+# scout spawn reads this home's own pin; a secondmate launch reads the pin inside
+# that secondmate's home, found the same way the home is resolved below (explicit
+# home, then the task record, then the registry). With no pin this block changes
+# nothing. With one, an unspecified harness becomes the pinned one, an
+# unspecified model or effort takes the pin's token, and any explicit harness,
+# model, effort, or raw launch command that differs is refused before anything
+# is provisioned. The pin outranks the dispatch-profile backstop because it IS
+# the only runtime this home may launch.
+PIN_HOME=-
+if [ "$KIND" = secondmate ]; then
+  PIN_HOME=$FIRSTMATE_HOME
+  if [ -z "$PIN_HOME" ] && { [ -e "$STATE/$ID.meta" ] || [ -L "$STATE/$ID.meta" ]; }; then
+    PIN_HOME=$(fm_meta_get "$STATE/$ID.meta" home)
+  fi
+  [ -n "$PIN_HOME" ] || PIN_HOME=$(secondmate_registry_field "$DATA/secondmates.md" "$ID" home 2>/dev/null || true)
+fi
+PIN_LINE=
+if [ -n "$PIN_HOME" ]; then
+  PIN_LINE=$("$SCRIPT_DIR/fm-harness.sh" pin "$PIN_HOME") || exit 1
+fi
+if [ -n "$PIN_LINE" ]; then
+  read -r PIN_HARNESS PIN_MODEL PIN_EFFORT <<<"$PIN_LINE"
+  [ -n "$ARG3" ] || ARG3=$PIN_HARNESS
+  if [ "$MODEL_SET" -eq 0 ] && [ -n "$PIN_MODEL" ]; then MODEL=$PIN_MODEL; fi
+  if [ "$EFFORT_SET" -eq 0 ] && [ -n "$PIN_EFFORT" ]; then EFFORT=$PIN_EFFORT; fi
+  "$SCRIPT_DIR/fm-harness.sh" pin-check "$PIN_HOME" "$ARG3" "$MODEL" "$EFFORT" || exit 1
+fi
+
 case "$ARG3" in
 *' '*) # raw launch command (unverified-adapter escape hatch)
   RAW_LAUNCH=1

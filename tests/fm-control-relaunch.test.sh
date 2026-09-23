@@ -960,6 +960,78 @@ test_secondmate_relaunch_onto_a_crewmate_only_adapter_refuses_before_stop() {
   pass "fm-control relaunch: an adapter unverified for this task kind refuses before the agent is stopped"
 }
 
+# pin_secondmate_case <case-dir> <id>: a local secondmate record whose home
+# holds config/harness-pin "codex pin-model", under a primary whose inherited
+# crew harness is claude and which has no config/secondmate-harness.
+pin_secondmate_case() {
+  local dir=$1 id=$2 home="$1/home"
+  mkdir -p "$home/config" "$home/data/$id"
+  printf 'claude\n' > "$home/config/crew-harness"
+  printf '# secondmate brief\n' > "$home/data/$id/brief.md"
+  fm_git_worktree "$dir/proj" "$dir/smhome" sm-branch
+  mkdir -p "$dir/smhome/state" "$dir/smhome/data" "$dir/smhome/bin" "$dir/smhome/config"
+  printf '%s\n' "$id" > "$dir/smhome/.fm-secondmate-home"
+  printf '# agents\n' > "$dir/smhome/AGENTS.md"
+  printf 'codex pin-model\n' > "$dir/smhome/config/harness-pin"
+  {
+    echo "window=fmses:fm-$id"
+    echo "endpoint_task_id=$id"
+    echo "worktree=$dir/smhome"
+    echo "project=$dir/smhome"
+    echo "harness=codex"
+    echo "kind=secondmate"
+    echo "mode=secondmate"
+    echo "yolo=off"
+    echo "model=pin-model"
+    echo "effort=default"
+    echo "home=$dir/smhome"
+  } > "$home/state/$id.meta"
+  printf '%s\n' "fm-$id" > "$dir/fake/windows"
+  printf '%s' "$dir/smhome" > "$dir/fake/cwd"
+  printf 'codex' > "$dir/fake/command"
+  printf 'codex' > "$dir/fake/becomes"
+}
+
+test_secondmate_relaunch_honors_the_home_harness_pin_over_primary_config() {
+  local dir out rc
+  dir=$(new_case smhomepin sm8)
+  pin_secondmate_case "$dir" sm8
+  out=$(run_control "$dir" sm8 relaunch); rc=$?
+  expect_code 0 "$rc" "a pinned secondmate should relaunch on its pin"$'\n'"$out"
+  [ "$(journal_field "$dir" sm8 to_harness)" = codex ] \
+    || fail "a pinned secondmate relaunch fell back to primary config, got '$(journal_field "$dir" sm8 to_harness)'"
+  [ "$(journal_field "$dir" sm8 to_model)" = pin-model ] \
+    || fail "a pinned secondmate relaunch lost the pinned model, got '$(journal_field "$dir" sm8 to_model)'"
+  pass "fm-control relaunch: a secondmate home's harness pin outranks the primary-wide chain"
+}
+
+test_secondmate_relaunch_refuses_an_explicit_profile_off_its_pin_before_stop() {
+  local dir out rc
+  dir=$(new_case smpinrefuse sm9)
+  pin_secondmate_case "$dir" sm9
+  out=$(run_control "$dir" sm9 relaunch --harness claude); rc=$?
+  expect_code 1 "$rc" "an explicit harness off the pin should refuse"
+  assert_contains "$out" "harness pin" "the refusal should name the pin"
+  [ "$(cat "$dir/fake/command")" = codex ] \
+    || fail "the pin refusal must land before the running agent is stopped"
+  [ "$(meta_field "$dir" sm9 harness)" = codex ] \
+    || fail "a refused relaunch must leave the durable record on the pinned harness"
+  pass "fm-control relaunch: a profile off the home's harness pin refuses before the agent is stopped"
+}
+
+test_secondmate_relaunch_refuses_a_malformed_pin_before_stop() {
+  local dir out rc
+  dir=$(new_case smpinbad sm10)
+  pin_secondmate_case "$dir" sm10
+  printf 'not-a-harness\n' > "$dir/smhome/config/harness-pin"
+  out=$(run_control "$dir" sm10 relaunch); rc=$?
+  expect_code 1 "$rc" "a malformed pin should refuse, not fall back"
+  assert_contains "$out" "harness pin" "the refusal should name the pin"
+  [ "$(cat "$dir/fake/command")" = codex ] \
+    || fail "the malformed-pin refusal must land before the running agent is stopped"
+  pass "fm-control relaunch: a malformed harness pin refuses instead of falling back to primary config"
+}
+
 test_explicit_secondmate_harness_ignores_configured_profile_axes() {
   local dir home out rc
   dir=$(new_case smexplicit sm4)
@@ -2221,6 +2293,9 @@ test_secondmate_relaunch_picks_up_the_configured_harness_pin
 test_secondmate_relaunch_ignores_invalid_configured_effort_before_stop
 test_secondmate_relaunch_onto_a_crewmate_only_adapter_refuses_before_stop
 test_explicit_secondmate_harness_ignores_configured_profile_axes
+test_secondmate_relaunch_honors_the_home_harness_pin_over_primary_config
+test_secondmate_relaunch_refuses_an_explicit_profile_off_its_pin_before_stop
+test_secondmate_relaunch_refuses_a_malformed_pin_before_stop
 test_ship_relaunch_ignores_the_crew_harness_config
 test_spawn_relaunch_without_a_harness_reuses_the_recorded_one
 test_promoted_scout_relaunch_receives_the_current_delivery_contract

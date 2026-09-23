@@ -13,6 +13,21 @@
 #                                        config/secondmate-harness, or empty when absent.
 #        fm-harness.sh secondmate-effort   print the optional EFFORT token from
 #                                        config/secondmate-harness, or empty when absent.
+#        fm-harness.sh secondmate [<home>] / secondmate-model [<home>] /
+#                      secondmate-effort [<home>]
+#                                        with <home>, a valid <home>/config/harness-pin
+#                                        answers first (harness, model, effort), so every
+#                                        respawn of that secondmate lands on its pin; with
+#                                        no pin the chain above answers unchanged.
+#        fm-harness.sh pin [<home>]       print the validated harness-pin line of <home>
+#                                        (default: this home's config dir), or nothing
+#                                        when no pin exists. A present but malformed pin
+#                                        is an error (exit 2), never "no pin".
+#        fm-harness.sh pin-check [<home>|-] <harness> <model> <effort>
+#                                        exit 0 when no pin exists or the profile matches
+#                                        it; otherwise print the refusal and exit 1. Use
+#                                        "-" for this home's own pin. An empty model or
+#                                        effort, or "default", means that axis is unset.
 #        fm-harness.sh validate-native-effort <harness> <model> <effort>
 #                                        Refuse ultra unless the harness is pi or
 #                                        pi-signed and the model explicitly names
@@ -44,6 +59,15 @@
 # harness only, no model/effort. Only the first non-empty, non-comment line is parsed.
 # Model/effort come ONLY from this file - config/crew-harness stays a bare adapter
 # name and is never parsed for a model.
+# config/harness-pin format: the same single line "<harness> [<model>] [<effort>]".
+# It is a HOME-LOCAL pin, deliberately absent from the inherited config set
+# (bin/fm-config-inherit-lib.sh), so primary propagation never writes or removes
+# it. It governs two launches and nothing else: every crewmate or scout spawned
+# FROM the home holding it, and the launch OF that home's own secondmate agent by
+# its parent. It never governs a secondmate that home itself launches, so the
+# secondmate fallback chain below reads config/crew-harness without it. The
+# harness must be a verified adapter name, the effort one of the known levels,
+# and any other shape refuses rather than falling back to inherited config.
 # Detection evidence and precedence:
 #   Markers  - verified environment variables a harness publishes about itself.
 #              Cheap and unambiguous about WHICH harness set them, but they are
@@ -412,12 +436,114 @@ detect_own() {
   if [ "$strength" = comm ]; then echo "$harness"; else echo "$marker"; fi
 }
 
-# Resolve the effective crewmate harness: config/crew-harness (a bare adapter
+# Resolve the configured crewmate harness: config/crew-harness (a bare adapter
 # name) wins; absent or "default" mirrors firstmate's own harness.
-resolve_crew() {
+resolve_crew_config() {
   local crew=
   [ -f "$CONFIG/crew-harness" ] && crew=$(tr -d '[:space:]' < "$CONFIG/crew-harness" || true)
   if [ -z "$crew" ] || [ "$crew" = "default" ]; then detect_own; else echo "$crew"; fi
+}
+
+# Resolve the effective crewmate harness: this home's config/harness-pin, when
+# present, outranks the inherited config/crew-harness; a malformed pin refuses.
+resolve_crew() {
+  local line
+  line=$(pin_line "$CONFIG") || return 2
+  if [ -n "$line" ]; then
+    printf '%s\n' "${line%% *}"
+  else
+    resolve_crew_config
+  fi
+}
+
+# Print the first non-empty, non-comment line of <config-dir>/harness-pin after
+# validating it, or nothing when the file is absent. Anything present but not a
+# readable regular file, or a line of the wrong shape, prints the reason and
+# returns 2 so no caller can mistake a broken pin for an absent one.
+pin_line() {
+  local dir=$1 file line found=
+  file="$dir/harness-pin"
+  if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+    return 0
+  fi
+  if [ -L "$file" ] || [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    echo "error: harness pin $file is not a readable regular file; refusing rather than falling back to inherited harness config" >&2
+    return 2
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -n "$line" ] || continue
+    case "$line" in
+      '#'*) continue ;;
+    esac
+    found=$line
+    break
+  done < "$file"
+  line=$found
+  # shellcheck disable=SC2086  # deliberate word-splitting: tokenizing the line into fields
+  set -- $line
+  if [ "$#" -lt 1 ] || [ "$#" -gt 3 ]; then
+    echo "error: harness pin $file must hold one line '<harness> [<model>] [<effort>]'; refusing rather than falling back to inherited harness config" >&2
+    return 2
+  fi
+  case "$1" in
+    claude|codex|opencode|pi|pi-signed|grok|kimi|cursor|gemini|muse|rovo|omp|agy) ;;
+    *)
+      echo "error: harness pin $file names '$1', which is not a verified adapter; refusing rather than falling back to inherited harness config" >&2
+      return 2
+      ;;
+  esac
+  case "${3:-}" in
+    ''|low|medium|high|xhigh|max|ultra) ;;
+    *)
+      echo "error: harness pin $file effort '$3' is not one of low, medium, high, xhigh, max, ultra; refusing rather than falling back to inherited harness config" >&2
+      return 2
+      ;;
+  esac
+  printf '%s\n' "$*"
+}
+
+# Resolve the pin directory for an optional <home> argument: "<home>/config", or
+# this home's own config dir when the argument is empty or "-".
+pin_dir() {
+  case "${1:-}" in
+    ''|-) printf '%s\n' "$CONFIG" ;;
+    *) printf '%s/config\n' "$1" ;;
+  esac
+}
+
+# pin_field <home> <n>: token <n> (1=harness, 2=model, 3=effort) of <home>'s pin.
+pin_field() {
+  local line idx=$2
+  line=$(pin_line "$(pin_dir "$1")") || return 2
+  [ -n "$line" ] || return 0
+  # shellcheck disable=SC2086  # deliberate word-splitting: tokenizing the line into fields
+  set -- $line
+  case "$idx" in
+    1) printf '%s\n' "${1:-}" ;;
+    2) printf '%s\n' "${2:-}" ;;
+    3) printf '%s\n' "${3:-}" ;;
+  esac
+}
+
+# pin_check <home|-> <harness> <model> <effort>: the one owner of pin refusal.
+pin_check() {
+  local dir line want_h want_m want_e got_h=${2:-} got_m=${3:-} got_e=${4:-}
+  dir=$(pin_dir "${1:-}")
+  line=$(pin_line "$dir") || return 1
+  [ -n "$line" ] || return 0
+  # shellcheck disable=SC2086  # deliberate word-splitting: tokenizing the line into fields
+  set -- $line
+  want_h=$1 want_m=${2:-} want_e=${3:-}
+  [ "$got_m" != default ] || got_m=
+  [ "$got_e" != default ] || got_e=
+  if [ "$got_h" != "$want_h" ] ||
+    { [ -n "$want_m" ] && [ "$got_m" != "$want_m" ]; } ||
+    { [ -n "$want_e" ] && [ "$got_e" != "$want_e" ]; }; then
+    echo "error: harness pin $dir/harness-pin requires '$line', but this launch resolved harness=${got_h:-none} model=${got_m:-default} effort=${got_e:-default}; refusing rather than launching on a different runtime (edit that pin file to change it)" >&2
+    return 1
+  fi
 }
 
 # Print the first non-empty, non-comment line of config/secondmate-harness
@@ -459,10 +585,16 @@ secondmate_field() {
 # secondmate-harness behaves exactly as before this knob existed (a secondmate
 # launched on the crew harness). config/secondmate-harness is the PRIMARY's own
 # setting and is never inherited downstream - secondmates do not spawn secondmates.
+# With a <home> argument, that secondmate home's own config/harness-pin answers
+# first; the primary's own harness-pin never enters this chain.
 resolve_secondmate() {
   local sm
+  if [ -n "${1:-}" ]; then
+    sm=$(pin_field "$1" 1) || return 2
+    [ -z "$sm" ] || { printf '%s\n' "$sm"; return 0; }
+  fi
   sm=$(secondmate_field 1)
-  if [ -z "$sm" ] || [ "$sm" = "default" ]; then resolve_crew; else echo "$sm"; fi
+  if [ -z "$sm" ] || [ "$sm" = "default" ]; then resolve_crew_config; else echo "$sm"; fi
 }
 
 # Print the optional model token (2nd field) from config/secondmate-harness, or
@@ -470,6 +602,10 @@ resolve_secondmate() {
 # today) or when no model token is present.
 resolve_secondmate_model() {
   local sm
+  if [ -n "${1:-}" ]; then
+    sm=$(pin_field "$1" 1) || return 2
+    [ -z "$sm" ] || { pin_field "$1" 2; return; }
+  fi
   sm=$(secondmate_field 1)
   [ -n "$sm" ] && [ "$sm" != "default" ] || return 0
   secondmate_field 2
@@ -479,6 +615,10 @@ resolve_secondmate_model() {
 # the same way.
 resolve_secondmate_effort() {
   local sm
+  if [ -n "${1:-}" ]; then
+    sm=$(pin_field "$1" 1) || return 2
+    [ -z "$sm" ] || { pin_field "$1" 3; return; }
+  fi
   sm=$(secondmate_field 1)
   [ -n "$sm" ] && [ "$sm" != "default" ] || return 0
   secondmate_field 3
@@ -516,8 +656,10 @@ case "${1:-}" in
     harness_ancestry_descent "$descent_pid" ${1+"$@"}
     ;;
   crew) resolve_crew ;;
-  secondmate) resolve_secondmate ;;
-  secondmate-model) resolve_secondmate_model ;;
-  secondmate-effort) resolve_secondmate_effort ;;
+  secondmate) resolve_secondmate "${2:-}" ;;
+  secondmate-model) resolve_secondmate_model "${2:-}" ;;
+  secondmate-effort) resolve_secondmate_effort "${2:-}" ;;
+  pin) pin_line "$(pin_dir "${2:-}")" ;;
+  pin-check) shift; pin_check "$@" ;;
   *) detect_own ;;
 esac

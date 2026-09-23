@@ -359,6 +359,13 @@ When `config/crew-dispatch.json` exists, crewmate and scout spawns require an ex
 The inherited-local-material contract is owned by [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md); its harness-relevant consequence is that a secondmate's own crewmates use the primary's dispatch profiles and static harness value.
 Those inherited values are defaults and rules only; `fm-spawn` still permits a consciously chosen explicit runtime outside the config.
 `config/secondmate-harness` is not inherited because secondmates do not launch secondmates.
+`config/harness-pin` is an optional local, gitignored, home-local pin in the same `<harness> [<model>] [<effort>]` format, for a home that must never run on any other runtime.
+It is deliberately absent from the inherited set, so primary propagation never writes, rewrites, or removes it.
+In the home that holds it, the pin outranks inherited `config/crew-harness` and `config/crew-dispatch.json` for every crewmate and scout spawn: an unspecified harness, model, or effort takes the pin's token, and an explicit harness, model, effort, or raw launch command that differs is refused before anything is provisioned.
+When a parent launches, respawns, or relaunches that home's own secondmate agent, the pin answers before `config/secondmate-harness` and `config/crew-harness`, under the same refusal rule, so recovery, `/updatefirstmate`, and control-plane relaunch all land on it.
+A present but malformed pin refuses rather than reading as absent; with no pin every resolution above is unchanged.
+A primary's own pin governs only the primary's crewmates and never the secondmate fallback chain.
+`bin/fm-harness.sh` owns the format, `pin`, and `pin-check`.
 For grok, `fm-spawn.sh` installs one firstmate-owned global turn-end hook under `$GROK_HOME/hooks/`, or `~/.grok/hooks/` when `GROK_HOME` is unset, and drops a per-task `.fm-grok-turnend` pointer in the worktree, with teardown removing the task token and pointer.
 For Kimi crews, `fm-spawn.sh` runs `fm-kimi-turnend-hook.sh install`, drops a per-task `.fm-kimi-turnend` pointer in the worktree, and records the matching private registry token for teardown.
 Kimi continues to use the captain's normal Kimi home, including the existing config, skills, and memory; Firstmate does not create an isolated Kimi home.

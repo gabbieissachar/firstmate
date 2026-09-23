@@ -2631,6 +2631,138 @@ SH
   pass "B25 spawn quarantines stale rereads without blocking relaunch"
 }
 
+# ===========================================================================
+# D) Home harness pin (config/harness-pin). A home-local, NOT-inherited pin that
+#    outranks inherited crew config for crews launched from that home and the
+#    primary-wide secondmate chain for that home's own secondmate agent. With no
+#    pin every resolution above is unchanged.
+# ===========================================================================
+test_harness_pin_resolution() {
+  local d cfg home got rc out
+  d="$TMP_ROOT/pin-resolution"
+  cfg="$d/primary/config"
+  home="$d/smhome"
+  mkdir -p "$cfg" "$home/config"
+  printf 'claude\n' > "$cfg/crew-harness"
+  run_h() { PATH="$BLIND_BIN:$BASE_PATH" CLAUDECODE=1 FM_CONFIG_OVERRIDE="$1" "$ROOT/bin/fm-harness.sh" "${@:2}"; }
+  # No pin anywhere: every answer is today's answer, with or without <home>.
+  [ "$(run_h "$cfg" secondmate "$home")" = claude ] || fail "D1: unpinned home changed secondmate resolution"
+  [ -z "$(run_h "$cfg" secondmate-model "$home")" ] || fail "D1: unpinned home invented a model"
+  [ -z "$(run_h "$cfg" pin "$home")" ] || fail "D1: absent pin printed a line"
+  run_h "$cfg" pin-check "$home" claude default default || fail "D1: absent pin refused a launch"
+  # A pinned secondmate home answers first for that home only.
+  printf '# pinned\npi 9router/nathan\n' > "$home/config/harness-pin"
+  [ "$(run_h "$cfg" secondmate "$home")" = pi ] || fail "D2: pinned home did not answer secondmate"
+  [ "$(run_h "$cfg" secondmate-model "$home")" = 9router/nathan ] || fail "D2: pinned model not answered"
+  [ -z "$(run_h "$cfg" secondmate-effort "$home")" ] || fail "D2: unpinned effort axis invented a value"
+  [ "$(run_h "$cfg" secondmate)" = claude ] || fail "D2: pin leaked into a home-less secondmate resolution"
+  # Inside the pinned home, crew resolution is the pin despite inherited claude.
+  printf 'claude\n' > "$home/config/crew-harness"
+  [ "$(run_h "$home/config" crew)" = pi ] || fail "D3: in-home crew resolution ignored the pin"
+  # A primary's own pin governs its crew but never the secondmate fallback chain.
+  printf 'codex\n' > "$cfg/harness-pin"
+  [ "$(run_h "$cfg" crew)" = codex ] || fail "D4: primary pin did not govern its own crew"
+  [ "$(run_h "$cfg" secondmate)" = claude ] || fail "D4: primary pin leaked into the secondmate chain"
+  rm -f "$cfg/harness-pin"
+  # pin-check: match passes, any mismatched axis refuses.
+  run_h "$cfg" pin-check "$home" pi 9router/nathan default || fail "D5: matching profile refused"
+  run_h "$cfg" pin-check "$home" pi 9router/nathan high || fail "D5: an unpinned effort axis refused"
+  out=$(run_h "$cfg" pin-check "$home" claude default default 2>&1); rc=$?
+  expect_code 1 "$rc" "D5: harness mismatch must refuse"
+  assert_contains "$out" "requires 'pi 9router/nathan'" "D5: refusal should quote the pin"
+  out=$(run_h "$cfg" pin-check "$home" pi default default 2>&1); rc=$?
+  expect_code 1 "$rc" "D5: model mismatch must refuse"
+  # Malformed pins refuse instead of reading as absent.
+  for got in 'not-a-harness' 'pi m high extra' 'pi m impossible' '# only a comment'; do
+    printf '%s\n' "$got" > "$home/config/harness-pin"
+    out=$(run_h "$cfg" secondmate "$home" 2>&1); rc=$?
+    expect_code 2 "$rc" "D6: malformed pin '$got' must not resolve"
+    out=$(run_h "$home/config" crew 2>&1); rc=$?
+    expect_code 2 "$rc" "D6: malformed pin '$got' must not resolve crew"
+  done
+  rm -f "$home/config/harness-pin"
+  ln -s /dev/null "$home/config/harness-pin"
+  out=$(run_h "$cfg" pin "$home" 2>&1); rc=$?
+  expect_code 2 "$rc" "D6: a symlinked pin must refuse"
+  rm -f "$home/config/harness-pin"
+  pass "D1-D6 fm-harness.sh: harness pin answers first for its home, refuses mismatches and malformed pins, and changes nothing when absent"
+}
+
+# The pin is not in the inherited set, so a primary spawn never writes, rewrites,
+# or removes it, and the secondmate agent launches on it even though the primary
+# chain resolves claude.
+test_spawn_secondmate_honors_home_pin() {
+  local w sm meta launchlog out rc
+  w="$TMP_ROOT/spawn-home-pin"
+  sm="$w/sm"
+  launchlog="$w/launch.log"
+  mkdir -p "$w/home/config"
+  printf 'claude\n' > "$w/home/config/crew-harness"
+  make_seeded_home "$sm" sm
+  mkdir -p "$sm/config"
+  printf 'pi 9router/nathan\n' > "$sm/config/harness-pin"
+
+  out=$(spawn_secondmate_capture "$w" sm "$sm" "$launchlog" 2>&1); rc=$?
+  expect_code 0 "$rc" "pinned secondmate spawn should succeed"$'\n'"$out"
+  meta="$w/home/state/sm.meta"
+  [ "$(meta_field "$meta" harness)" = pi ] || fail "D7: pinned secondmate launched on '$(meta_field "$meta" harness)'"
+  [ "$(meta_field "$meta" model)" = 9router/nathan ] || fail "D7: pinned model not recorded"
+  assert_contains "$(cat "$launchlog")" "--model '9router/nathan'" "D7: launch did not carry the pinned model"
+  [ "$(cat "$sm/config/harness-pin")" = 'pi 9router/nathan' ] || fail "D7: primary spawn rewrote the home pin"
+  [ "$(cat "$sm/config/crew-harness")" = claude ] || fail "D7: inheritance stopped delivering crew-harness"
+
+  : > "$launchlog"
+  rm -f "$meta"
+  out=$(spawn_secondmate_capture "$w" sm "$sm" "$launchlog" --harness claude 2>&1); rc=$?
+  [ "$rc" -ne 0 ] || fail "D8: an explicit harness off the pin launched"
+  assert_contains "$out" "harness pin" "D8: refusal should name the pin"
+  [ ! -s "$launchlog" ] || fail "D8: a refused spawn still sent a launch command"
+  [ ! -e "$meta" ] || fail "D8: a refused spawn still wrote a task record"
+  pass "D7-D8 spawn: a secondmate launches on its home pin over primary config and refuses an explicit harness off it"
+}
+
+# Inside a pinned home, a crew spawn with no harness lands on the pin even with an
+# inherited dispatch-profile file, and an explicit off-pin harness refuses.
+test_spawn_crew_in_pinned_home() {
+  local w home proj wt fakebin launchlog id meta out rc
+  w="$TMP_ROOT/spawn-crew-pin"
+  home="$w/home"
+  proj="$w/crew-project"
+  wt="$w/crew-wt"
+  launchlog="$w/launch.log"
+  mkdir -p "$home/config" "$home/projects" "$home/state"
+  printf 'claude\n' > "$home/config/crew-harness"
+  printf '{"default":{"harness":"claude","model":"haiku","effort":"low"}}\n' > "$home/config/crew-dispatch.json"
+  printf 'pi 9router/nathan\n' > "$home/config/harness-pin"
+  fakebin=$(make_launch_capturing_tmux "$w/tmux-crew")
+  fm_git_worktree "$proj" "$wt" "wt-crew"
+  for id in crew-pin-a1 crew-pin-b2; do
+    mkdir -p "$home/data/$id"
+    printf '# Task\n## Captain'"'"'s intent\nPinned crew.\n\n## Firstmate spec\nNone.\n' > "$home/data/$id/brief.md"
+  done
+  : > "$launchlog"
+  out=$(PATH="$fakebin:$BASE_PATH" TMUX="fake,1,0" CLAUDECODE=1 \
+    FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" \
+    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    FM_PROJECTS_OVERRIDE="$home/projects" FM_CONFIG_OVERRIDE="$home/config" \
+    FM_SPAWN_NO_GUARD=1 FM_FAKE_PANE_PATH="$wt" FM_FAKE_LAUNCH_LOG="$launchlog" \
+    "$ROOT/bin/fm-spawn.sh" crew-pin-a1 "$proj" --mode no-mistakes --yolo off 2>&1); rc=$?
+  expect_code 0 "$rc" "pinned crew spawn should succeed"$'\n'"$out"
+  meta="$home/state/crew-pin-a1.meta"
+  [ "$(meta_field "$meta" harness)" = pi ] || fail "D9: pinned crew launched on '$(meta_field "$meta" harness)'"
+  [ "$(meta_field "$meta" model)" = 9router/nathan ] || fail "D9: pinned crew model not applied"
+  out=$(PATH="$fakebin:$BASE_PATH" TMUX="fake,1,0" CLAUDECODE=1 \
+    FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" \
+    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    FM_PROJECTS_OVERRIDE="$home/projects" FM_CONFIG_OVERRIDE="$home/config" \
+    FM_SPAWN_NO_GUARD=1 FM_FAKE_PANE_PATH="$wt" FM_FAKE_LAUNCH_LOG="$launchlog" \
+    "$ROOT/bin/fm-spawn.sh" crew-pin-b2 "$proj" --harness claude --model haiku --mode no-mistakes --yolo off 2>&1); rc=$?
+  [ "$rc" -ne 0 ] || fail "D10: an explicit crew harness off the pin launched"
+  assert_contains "$out" "harness pin" "D10: refusal should name the pin"
+  [ ! -e "$home/state/crew-pin-b2.meta" ] || fail "D10: a refused crew spawn wrote a task record"
+  pass "D9-D10 spawn: a pinned home's crews land on the pin over inherited config and refuse an off-pin harness"
+}
+
 test_harness_resolution
 test_cursor_marker_detection
 test_secondmate_model_effort_tokens
@@ -2682,5 +2814,8 @@ test_config_reread_bootstrap_path_and_spawn_flexibility
 test_bootstrap_respawns_before_config_reread
 test_spawn_quarantines_pending_rereads_on_cleanup_failure
 test_bootstrap_detect_only_does_not_create_state
+test_harness_pin_resolution
+test_spawn_secondmate_honors_home_pin
+test_spawn_crew_in_pinned_home
 
 echo "# all fm-secondmate-harness tests passed"
