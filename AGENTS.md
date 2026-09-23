@@ -570,6 +570,9 @@ Only `AGENTS.md`, `bin/`, and `.agents/skills/` are loaded by a running firstmat
 When the captain invokes `/updatefirstmate` or asks to update firstmate, load the `/updatefirstmate` skill.
 The skill owns the guarded fleet update and restart procedure; it never touches anything under `projects/`.
 
+`fm-update.sh` and `fm-fleet-sync.sh` cannot reconcile a project whose local-only patches have diverged from a moved upstream, because they are fast-forward-only by design.
+See `docs/local-patch-reconciliation.md` for the reviewed-merge procedure and cadence recommendation.
+
 ## 13. Agent-only reference skills
 
 These skills are not captain-invocable; load them only at their precise triggers.

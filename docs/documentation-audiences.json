@@ -369,6 +369,10 @@
       "audience": "operator-current"
     },
     {
+      "path": "docs/local-patch-reconciliation.md",
+      "audience": "operator-current"
+    },
+    {
       "path": "docs/orca-backend.md",
       "audience": "operator-current"
     },
