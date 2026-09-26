@@ -2192,8 +2192,8 @@ SH
 }
 
 test_config_reread_serializes_concurrent_pushes() {
-  local w head fakebin marker entered log first_out second_out first_pid first_status second_status
-  local first_instr second_instr first_line second_line
+  local w head fakebin marker entered release log first_out second_out first_pid second_pid
+  local first_status second_status first_instr second_instr first_line second_line overlap
   w=$(new_world config-reread-serialized-pushes)
   head=$(git -C "$w/main" rev-parse HEAD)
   add_sm_worktree "$w" sm "$head"
@@ -2201,10 +2201,16 @@ test_config_reread_serializes_concurrent_pushes() {
   printf 'old\n' > "$w/sm/config/crew-harness"
   printf 'one\n' > "$w/home/config/crew-harness"
 
+  # The first push parks inside its first doorbell keystroke - after it has
+  # propagated its bytes and enqueued its generation, while it still holds the
+  # per-home lock - until the test releases it. A fixed sleep cannot stand in
+  # for that hold: delivery takes seconds on a loaded host, so a short sleep
+  # never overlaps the second push and a short entry budget times out.
   fakebin=$(make_fake_toolchain "$w")
   mv "$fakebin/tmux" "$fakebin/tmux.real"
   marker="$w/first-send.marker"
   entered="$w/first-send.entered"
+  release="$w/first-send.release"
   log="$w/config-reread-serialized.tmux.log"
   cat > "$fakebin/tmux" <<SH
 #!/usr/bin/env bash
@@ -2212,7 +2218,10 @@ case "\$*" in
   *send-keys*)
     if (set -o noclobber; : > "$marker") 2>/dev/null; then
       : > "$entered"
-      sleep 1
+      for _ in \$(seq 1 1200); do
+        [ -e "$release" ] && break
+        sleep 0.1
+      done
     fi
     ;;
 esac
@@ -2221,27 +2230,63 @@ SH
   chmod +x "$fakebin/tmux"
 
   first_out="$w/first-push.out"
-  (
-    PATH="$fakebin:$BASE_PATH" FM_HOME="$w/home" FM_ROOT_OVERRIDE="$w/main" \
-      FM_SEND_SETTLE=0 FM_FAKE_TMUX_LOG="$log" \
-      "$ROOT/bin/fm-config-push.sh" > "$first_out" 2>&1
-  ) &
+  PATH="$fakebin:$BASE_PATH" FM_HOME="$w/home" FM_ROOT_OVERRIDE="$w/main" \
+    FM_SEND_SETTLE=0 FM_FAKE_TMUX_LOG="$log" \
+    "$ROOT/bin/fm-config-push.sh" > "$first_out" 2>&1 &
   first_pid=$!
-  # The loop leaves as soon as the push reaches its first send, so a generous
-  # bound costs nothing on a fast host; a slow one needs several seconds.
-  for _ in $(seq 1 1500); do
+  second_pid=
+  # Every early failure releases the hold and reaps both pushes so the world
+  # is quiescent before the suite's cleanup removes it.
+  serialized_fail() {
+    : > "$release"
+    wait "$first_pid" 2>/dev/null || true
+    [ -z "$second_pid" ] || wait "$second_pid" 2>/dev/null || true
+    fail "$1"
+  }
+  for _ in $(seq 1 1200); do
     [ -e "$entered" ] && break
-    sleep 0.02
+    kill -0 "$first_pid" 2>/dev/null || break
+    sleep 0.1
   done
-  [ -e "$entered" ] || fail "first config push did not reach pointer delivery"
+  [ -e "$entered" ] \
+    || serialized_fail "first config push did not reach pointer delivery: $(cat "$first_out")"
   first_instr=$(reread_instruction_path "$w/sm") \
-    || fail "first concurrent push did not publish its generation"
+    || serialized_fail "first concurrent push did not publish its generation"
+  [ "$(cat "$w/sm/config/crew-harness")" = one ] \
+    || serialized_fail "first concurrent push did not propagate its config bytes"
+
   printf 'two\n' > "$w/home/config/crew-harness"
   second_out="$w/second-push.out"
   PATH="$fakebin:$BASE_PATH" FM_HOME="$w/home" FM_ROOT_OVERRIDE="$w/main" \
     FM_SEND_SETTLE=0 FM_FAKE_TMUX_LOG="$log" \
-    "$ROOT/bin/fm-config-push.sh" > "$second_out" 2>&1
-  second_status=$?
+    "$ROOT/bin/fm-config-push.sh" > "$second_out" 2>&1 &
+  second_pid=$!
+  # Once the second push names the home it has validated it and is heading
+  # into the per-home lock. While the first push still holds that lock the
+  # second must neither propagate its bytes nor finish; watch a bounded window
+  # for either before releasing the first.
+  for _ in $(seq 1 1200); do
+    grep -Fq 'secondmate sm (' "$second_out" 2>/dev/null && break
+    kill -0 "$second_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  grep -Fq 'secondmate sm (' "$second_out" \
+    || serialized_fail "second config push did not reach the secondmate home: $(cat "$second_out")"
+  overlap=
+  for _ in $(seq 1 50); do
+    if [ "$(cat "$w/sm/config/crew-harness")" != one ]; then
+      overlap="second push propagated config while the first held the per-home lock"
+      break
+    fi
+    if ! kill -0 "$second_pid" 2>/dev/null; then
+      overlap="second push finished while the first held the per-home lock"
+      break
+    fi
+    sleep 0.1
+  done
+  [ -z "$overlap" ] || serialized_fail "$overlap"
+  : > "$release"
+  wait "$second_pid"; second_status=$?
   wait "$first_pid"; first_status=$?
   expect_code 0 "$first_status" "first serialized config push failed"
   expect_code 0 "$second_status" "second serialized config push failed"
