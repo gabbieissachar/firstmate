@@ -11,8 +11,9 @@ A divergence like that is reported and skipped, not resolved - this is expected,
 | Codex approval flags | `b40929da` | `bin/fm-spawn.sh` | LOCAL PATCH | ShopBack enterprise Codex policy disallows the bypass flag |
 | Deliver local-only work before landing (C1) | `1aa08b56` | `bin/fm-home-seed.sh`, `bin/fm-merge-local.sh`, `bin/fm-teardown.sh` | LOCAL PATCH | closes a silent data-loss window on secondmates |
 | Per-home treehouse pool root | `e1dec575`, `7b31bfb8` | `bin/fm-spawn.sh`, `.agents/skills/stuck-crewmate-recovery/SKILL.md`, `bin/fm-treehouse-legacy-pool-report.sh` | none | multi-home-count bug, meaningless upstream |
+| Home-local harness pin | `d0d5ac2d` | `bin/fm-harness.sh`, `bin/fm-control.sh`, `bin/fm-spawn.sh`, `docs/configuration.md` | none | keeps one secondmate on its own runtime across every respawn; sits beside upstream's worker account pin (`config/claude-account`, `config/pi-account`), which pins the account, not the harness |
 
-Add a row here in the same commit whenever a patch is deliberately kept local-only, whether or not it also carries the `LOCAL PATCH, not upstream` trailer - the trailer alone has already missed real entries once (this table's own third row).
+Add a row here in the same commit whenever a patch is deliberately kept local-only, whether or not it also carries the `LOCAL PATCH, not upstream` trailer - the trailer alone has already missed real entries (this table's own third and fourth rows).
 
 ## Daily check (cheap, read-only, safe)
 
@@ -40,17 +41,33 @@ Only in a checkout that shares the target repository's object store as a real gi
 Resolve any conflict by preserving the *intent* of both sides.
 Worked examples of what that reasoning looks like end to end: `data/upstream-reconcile-firstmate/report.md` and `data/resolve-spawn-launch-conflict/report.md`.
 
-Before reporting this reconciliation as ready, produce two more things, over the commit range `<merge-base>..origin/main` computed before the merge:
+Over the commit range `<merge-base>..origin/main` computed before the merge, produce two evaluation sections, in this order and at these points:
 
 1. **What changed and what it's about**, in plain terms.
    Read full commit bodies (not `--oneline`); upstream squash-merges each PR to one commit, so the body is usually already close to a PR description, often with `Refs #NNNN`.
    Group into a short paragraph per theme (2-4 sentences, "what shipped and why it matters"), naming the SHAs/PR numbers each theme rolls up so the raw commit set is never lost.
    Fall back to `gh pr view <number>` only for a commit whose subject carries no `(#NNNN)` and whose body is too terse to explain itself.
 2. **Fit with local conventions.**
-   Check, in order: (a) does the local-only-patch table above overlap any upstream-touched file - if so, read both sides' commits touching that file in full, the same depth as the worked examples; (b) does any local commit in this range carry the `LOCAL PATCH, not upstream` trailer over a touched file; (c) scratch-merge and run `bin/fm-test-run.sh --all` against the result - a red suite is itself a semantic-conflict signal even with zero git conflict markers, exactly as it was for the dead gate-validator code in `data/resolve-spawn-launch-conflict/report.md` section 4.5.
+   Check, in order: (a) does the local-only-patch table above overlap any upstream-touched file - if so, read both sides' commits touching that file in full, the same depth as the worked examples; (b) does any local commit in this range carry the `LOCAL PATCH, not upstream` trailer over a touched file; (c) run `bin/fm-test-run.sh --all` against the merged result - a red suite is itself a semantic-conflict signal even with zero git conflict markers, exactly as it was for the dead gate-validator code in `data/resolve-spawn-launch-conflict/report.md` section 4.5.
    Any hit gets its own named subsection, never folded into general commentary, and blocks calling the merge routine until it is resolved with the same "preserve both intents" reasoning a literal conflict already requires.
 
-Put the plain-language theme list and any fit-conflict flags in the merge commit or PR body, in addition to the fuller version in the task's own report, so a future reader of `git log` or the PR sees them without having to find the report.
+### Where and when the evaluation is written
+
+The task's own report, `data/<task-id>/report.md` in the supervising home, is the durable owner of the evaluation; a scratch or temporary file never counts.
+Write section 1 and checks (a) and (b) of section 2 to that report as soon as conflicts are resolved, before starting the test suite, because the suite takes hours and the evaluation must survive a lost session.
+Record check (c) afterwards as its own test section in the same report.
+Create the merge commit with section 1 and every fit flag already in its body, so a future reader of `git log` or the PR sees them without having to find the report; never commit a placeholder message to amend later.
+If the resolution or the test evaluation changes after that commit, amend the body so it still matches the report.
+
+The report uses this shape:
+
+- **Result**: merge-base, upstream tip, local and upstream commit counts, the merge commit, and whether it is ready.
+- **What changed and what it's about**: section 1.
+- **Fit with local conventions**: a per-file table (local commits, upstream commits, conflict or auto-merge, disposition), then one named subsection per hit from checks (a) and (b), then any literal conflict outside the table.
+- **Table update**: which rows of the local-only table this merge added, changed, or confirmed.
+- **Test evaluation**: exact command, start time and duration, and every failing script classified as regression, pre-existing environment blocker, or inconclusive, with the evidence for each; a failure is a regression only if it passes on pristine `origin/main` on the same host and fails on the merge.
+
+Before calling the reconciliation ready, confirm both: the report exists at that path with every section filled, and `git log -1` on the merge commit shows section 1 and the fit flags.
 
 ## Cadence
 
