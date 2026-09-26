@@ -62,6 +62,7 @@ If an addition needs more than a few lines of conditional detail (detail that ma
 `AGENTS.md`'s token cost is paid by every session of every fleet member, every time, whether or not that session ever hits the situation the new lines describe.
 A skill's cost is paid only by the sessions that actually load it.
 When in doubt, write the fact into the skill or doc first by patching that owner's existing language, and add only the one-line trigger to `AGENTS.md`.
+A secondmate loads a trimmed copy of `AGENTS.md` with its `secondmate-omit` blocks replaced by pointers ([`bin/fm-secondmate-context.sh`](../../../bin/fm-secondmate-context.sh) owns the format), so wrap new primary-only material in such a block and never wrap a rule a secondmate acts under.
 
 ## Trigger hygiene
 

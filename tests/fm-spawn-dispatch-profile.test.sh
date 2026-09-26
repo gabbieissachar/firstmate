@@ -850,6 +850,91 @@ test_pi_signed_persistent_secondmate_uses_pi_extensions_and_identity() {
   pass "pi-signed is a distinct persistent secondmate runtime with shared Pi supervision semantics"
 }
 
+# A secondmate runs from a full firstmate checkout; these cases pin that its
+# launch regenerates the trimmed always-loaded context and that each harness
+# loads that copy instead of the full supervisor contract.
+seed_secondmate_with_contract() {
+  local id=$1 harness=$2
+  printf '%s\n' "$harness" > "$HOME_DIR/config/secondmate-harness"
+  SM="$CASE_DIR/secondmate-home"
+  make_seeded_secondmate_home "$SM" "$id"
+  SM=$(cd "$SM" && pwd -P)
+  cp "$ROOT/AGENTS.md" "$SM/AGENTS.md"
+}
+
+test_pi_secondmate_launch_regenerates_the_trimmed_context() {
+  local rec id out status
+  id=profile-pi-secondmate-context-z30
+  rec=$(make_spawn_case profile-pi-secondmate-context codex "$id")
+  read_case_record "$rec"
+  seed_secondmate_with_contract "$id" pi
+  printf '%s\n' '<!-- fm-secondmate-context: generated stale -->' > "$SM/AGENTS.override.md"
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$SM" --secondmate)
+  status=$?
+  expect_code 0 "$status" "pi secondmate spawn should succeed"$'\n'"$out"
+  cmp -s <("$ROOT/bin/fm-secondmate-context.sh" render "$SM/AGENTS.md") "$SM/AGENTS.override.md" ||
+    fail "pi secondmate launch did not regenerate AGENTS.override.md from the home's contract"
+  cmp -s "$ROOT/AGENTS.md" "$SM/AGENTS.md" || fail "secondmate launch rewrote the supervisor contract"
+  pass "a pi secondmate launch regenerates the trimmed context Pi loads in place of AGENTS.md"
+}
+
+test_claude_secondmate_launch_swaps_in_the_trimmed_context() {
+  local rec id out status launch
+  id=profile-claude-secondmate-context-z31
+  rec=$(make_spawn_case profile-claude-secondmate-context claude "$id")
+  read_case_record "$rec"
+  seed_secondmate_with_contract "$id" claude
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$SM" --secondmate)
+  status=$?
+  expect_code 0 "$status" "claude secondmate spawn should succeed"$'\n'"$out"
+  assert_present "$SM/AGENTS.override.md" "claude secondmate launch did not generate the trimmed context"
+  launch=$(cat "$LAUNCH_LOG")
+  assert_contains "$launch" "\"sessionUrl\":false},\"claudeMdExcludes\":[\"$SM/CLAUDE.md\",\"$SM/AGENTS.md\"]}'" \
+    "claude secondmate launch still discovers the full contract through CLAUDE.md or AGENTS.md"
+  assert_contains "$launch" "--append-system-prompt-file '$SM/AGENTS.override.md' " \
+    "claude secondmate launch did not load the trimmed context"
+  assert_attribution_policy "$launch" "claude secondmate with trimmed context"
+  pass "a claude secondmate excludes the full contract and appends the trimmed context"
+}
+
+test_claude_secondmate_without_omit_markers_loads_the_full_contract() {
+  local rec id out status launch
+  id=profile-claude-secondmate-full-z32
+  rec=$(make_spawn_case profile-claude-secondmate-full claude "$id")
+  read_case_record "$rec"
+  printf '%s\n' claude > "$HOME_DIR/config/secondmate-harness"
+  SM="$CASE_DIR/secondmate-home"
+  make_seeded_secondmate_home "$SM" "$id"
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$SM" --secondmate 2>&1)
+  status=$?
+  expect_code 0 "$status" "claude secondmate spawn from an unmarked contract should still succeed"$'\n'"$out"
+  assert_contains "$out" "loads the full AGENTS.md" "the fallback to the full contract was silent"
+  assert_absent "$SM/AGENTS.override.md" "an unmarked contract produced a trimmed context"
+  launch=$(cat "$LAUNCH_LOG")
+  assert_not_contains "$launch" "claudeMdExcludes" "an unmarked contract still excluded the full contract"
+  assert_not_contains "$launch" "--append-system-prompt-file" "an unmarked contract still appended a context file"
+  assert_attribution_policy "$launch" "claude secondmate without trimmed context"
+  pass "a claude secondmate whose contract marks nothing keeps loading the full contract"
+}
+
+test_unverified_secondmate_harness_removes_a_generated_context() {
+  local rec id out status
+  id=profile-opencode-secondmate-context-z33
+  rec=$(make_spawn_case profile-opencode-secondmate-context codex "$id")
+  read_case_record "$rec"
+  seed_secondmate_with_contract "$id" opencode
+  "$ROOT/bin/fm-secondmate-context.sh" write "$SM" >/dev/null || fail "could not seed a generated context"
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$SM" --secondmate)
+  status=$?
+  expect_code 0 "$status" "opencode secondmate spawn should succeed"$'\n'"$out"
+  assert_absent "$SM/AGENTS.override.md" "a harness not verified to load the trimmed context kept a stale copy"
+  pass "a secondmate on a harness not verified for the trimmed context loads AGENTS.md as-is"
+}
+
 test_batch_forwards_shared_profile_flags() {
   local rec id1 id2 out status
   id1=profile-batch-a-z9
@@ -1470,6 +1555,10 @@ test_pi_tui_mode_probe_is_safe_for_old_and_new_pi
 test_pi_signed_threads_shared_pi_profile_and_preserves_identity
 test_pi_signed_missing_binary_refuses_before_endpoint_or_metadata
 test_pi_signed_persistent_secondmate_uses_pi_extensions_and_identity
+test_pi_secondmate_launch_regenerates_the_trimmed_context
+test_claude_secondmate_launch_swaps_in_the_trimmed_context
+test_claude_secondmate_without_omit_markers_loads_the_full_contract
+test_unverified_secondmate_harness_removes_a_generated_context
 test_batch_forwards_shared_profile_flags
 test_claude_forwards_firstmate_config_dir_when_set
 test_claude_omits_config_dir_prefix_when_unset

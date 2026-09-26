@@ -508,6 +508,28 @@ The lab home was deleted and the test entry was removed from the store and verif
 That automated spawn case runs against a fake claude, so it asserts the store entry and the launch command and nothing more; the live arms above are what establish that the entry actually suppresses the dialog.
 The composer-classification record below observes the same gate from the other side, where an untrusted worktree left Claude, Grok, and Muse unverified because the guard reads a first-launch trust dialog as an unreadable composer.
 
+## Secondmate trimmed context
+
+Verified 2026-09-26 on pi 0.87.1, codex-cli 0.156.1, and Claude Code 2.1.283.
+A secondmate home is a full firstmate checkout, so each harness would otherwise discover the full `AGENTS.md` from the home root.
+`bin/fm-secondmate-context.sh write` generates a trimmed `AGENTS.override.md` there, and the live guard checks that each installed harness loads that copy instead, with a control arm proving the full contract loads without it.
+Pi is checked through its own installed context-file loader and Codex through `codex debug prompt-input`, so neither spends tokens; Claude submits one prompt against the flag shape `bin/fm-spawn.sh` gives a Claude secondmate.
+Claude Code 2.1.283 reads `AGENTS.md` natively as well as through the `CLAUDE.md` import, so both files must be excluded, and it does not discover `AGENTS.override.md` on its own.
+
+```sh
+FM_LIVE_SECONDMATE_CONTEXT_CLAUDE=1 bash tests/fm-secondmate-context-live-e2e.test.sh
+```
+
+```
+# pi 0.87.1: loads AGENTS.override.md in place of AGENTS.md
+# codex-cli 0.156.1: loads AGENTS.override.md in place of AGENTS.md
+# claude 2.1.283 (Claude Code): excludes CLAUDE.md and AGENTS.md and loads the appended trimmed context
+ok - every checked harness loads the trimmed secondmate context in place of the full contract (3 checked)
+```
+
+Measured through Pi's own loader on a fixture home, the secondmate's `project_context` section drops from 86,782 to 56,882 characters, about 21.7K to 14.2K estimated tokens per turn.
+omp, opencode, grok, kimi, and cursor were not verified to load the file in place of `AGENTS.md`, so a secondmate on one of them has any generated copy removed and keeps loading the full contract.
+
 ## Codex hook trust
 
 Verified 2026-09-16 on codex-cli 0.151.0, macOS arm64, in a fresh linked worktree of this repository.
