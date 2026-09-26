@@ -6,6 +6,7 @@ description: >-
 user-invocable: false
 metadata:
   internal: true
+  secondmate: omit
 ---
 
 # decision-hold-lifecycle (renamed)

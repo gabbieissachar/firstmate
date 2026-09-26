@@ -222,8 +222,10 @@
 #   configured host for a remote home. Skipped syncs warn and launch unchanged.
 #   Every secondmate launch on pi, pi-signed, codex, or claude then regenerates
 #   the home's trimmed always-loaded context, AGENTS.override.md, from the
-#   home's own AGENTS.md (bin/fm-secondmate-context.sh owns the format); any
-#   other harness has a stale generated copy removed and loads AGENTS.md as-is.
+#   home's own AGENTS.md, and hides the skills marked secondmate: omit from its
+#   skills list (bin/fm-secondmate-context.sh owns both formats); any other
+#   harness has stale generated copies removed and loads AGENTS.md and every
+#   skill as-is.
 #   A ship/scout <project-dir> outside the "projects/*" convention is otherwise
 #   taken as a literal path. When the spawning FM_HOME is itself a validated
 #   secondmate home (docs/configuration.md's .fm-secondmate-home marker) and
@@ -344,6 +346,10 @@
 #                  the home's CLAUDE.md and AGENTS.md, or empty without a generated context
 #     __CLAUDESMCONTEXT__ claude secondmate only: --append-system-prompt-file naming the
 #                  generated AGENTS.override.md, or empty without one
+#     __CLAUDESMSKILLS__ claude secondmate only: the skillOverrides settings entry
+#                  hiding secondmate-omitted skills from the model, or empty
+#     __CODEXSMSKILLS__ codex secondmate only: a -c skills.config override disabling
+#                  secondmate-omitted skills, or empty
 #     __PIBIN__    quoted concrete Pi-family executable path resolved from PATH
 #     __PITUIMODE__ optional --tui-mode regular when that executable advertises it
 #     __PIRESUME__ optional relaunch-only `--session <reference>` that keeps a
@@ -1985,10 +1991,11 @@ launch_template() {
   # and AGENTS.md from Claude's memory discovery (Claude reads AGENTS.md
   # natively, not only through the CLAUDE.md import) and append the generated
   # AGENTS.override.md as the system prompt instead; otherwise both are empty
-  # and the secondmate loads the full contract as before.
+  # and the secondmate loads the full contract as before. __CLAUDESMSKILLS__
+  # rides in the same --settings under the same condition.
   claude)
     if [ "$kind" = secondmate ]; then
-      printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude __CLAUDEPERMFLAG__ --settings '\''{"feedbackDrafts":"off","attribution":{"commit":"","pr":"","sessionUrl":false}__CLAUDESMEXCLUDES__}'\'' __CLAUDESMCONTEXT__'
+      printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude __CLAUDEPERMFLAG__ --settings '\''{"feedbackDrafts":"off","attribution":{"commit":"","pr":"","sessionUrl":false}__CLAUDESMEXCLUDES____CLAUDESMSKILLS__}'\'' __CLAUDESMCONTEXT__'
     else
       printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude __CLAUDEPERMFLAG__ --settings '\''{"feedbackDrafts":"off","attribution":{"commit":"","pr":"","sessionUrl":false}}'\'' '
     fi
@@ -2026,7 +2033,7 @@ launch_template() {
   # secondmate launch deliberately keeps hooks on.
   codex)
     if [ "$kind" = secondmate ]; then
-      printf '%s' 'codex __MODELFLAG____EFFORTFLAG__--ask-for-approval on-request --sandbox workspace-write "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+      printf '%s' 'codex __MODELFLAG____EFFORTFLAG____CODEXSMSKILLS__--ask-for-approval on-request --sandbox workspace-write "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
     else
       printf '%s' 'codex __MODELFLAG____EFFORTFLAG__--ask-for-approval on-request --sandbox workspace-write --disable hooks -c "notify=[\"bash\",\"-c\",\"touch __TURNEND__\"]" "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
     fi
@@ -4965,8 +4972,15 @@ fi
 # place of the full contract (Pi and Codex discover AGENTS.override.md natively;
 # Claude is pointed at it below), and remove a stale generated copy for any
 # other harness. A failure is non-fatal and leaves the full contract loading.
+# With the trimmed context in place, the skills marked secondmate: omit leave
+# the skills list too: Pi reads the .fdignore that write maintains, Claude gets
+# skillOverrides "user-invocable-only" (hidden from the model, /name kept), and
+# Codex gets a skills.config override disabling each one. That -c replaces any
+# skills.config list in the operator's own config.toml for this launch only.
 CLAUDE_SM_EXCLUDES=
 CLAUDE_SM_CONTEXT=
+CLAUDE_SM_SKILLS=
+CODEX_SM_SKILLS=
 if [ "$KIND" = secondmate ]; then
   case "$HARNESS" in
   pi | pi-signed | codex | claude)
@@ -4974,9 +4988,21 @@ if [ "$KIND" = secondmate ]; then
       case "$PROJ_ABS" in
       *[\'\"\\]* | *[[:cntrl:]]*) ;;
       *)
+        sm_claude_skills=
+        sm_codex_skills=
+        while IFS= read -r sm_skill; do
+          case "$sm_skill" in
+          '' | *[!a-z0-9-]*) continue ;;
+          esac
+          sm_claude_skills="$sm_claude_skills${sm_claude_skills:+,}\"$sm_skill\":\"user-invocable-only\""
+          sm_codex_skills="$sm_codex_skills${sm_codex_skills:+,}{path=\"$PROJ_ABS/.agents/skills/$sm_skill/SKILL.md\",enabled=false}"
+        done < <("$SCRIPT_DIR/fm-secondmate-context.sh" skills "$PROJ_ABS" 2>/dev/null)
         if [ "$HARNESS" = claude ]; then
           CLAUDE_SM_EXCLUDES=",\"claudeMdExcludes\":[\"$PROJ_ABS/CLAUDE.md\",\"$PROJ_ABS/AGENTS.md\"]"
           CLAUDE_SM_CONTEXT="--append-system-prompt-file $(shell_quote "$sm_context") "
+          [ -z "$sm_claude_skills" ] || CLAUDE_SM_SKILLS=",\"skillOverrides\":{$sm_claude_skills}"
+        elif [ "$HARNESS" = codex ] && [ -n "$sm_codex_skills" ]; then
+          CODEX_SM_SKILLS="-c $(shell_quote "skills.config=[$sm_codex_skills]") "
         fi
         ;;
       esac
@@ -5014,6 +5040,8 @@ LAUNCH=${LAUNCH//__PIRESUME__/$RESUME_ARGS}
 LAUNCH=${LAUNCH//__CLAUDEPERMFLAG__/$CLAUDE_PERM_FLAG}
 LAUNCH=${LAUNCH//__CLAUDESMEXCLUDES__/$CLAUDE_SM_EXCLUDES}
 LAUNCH=${LAUNCH//__CLAUDESMCONTEXT__/$CLAUDE_SM_CONTEXT}
+LAUNCH=${LAUNCH//__CLAUDESMSKILLS__/$CLAUDE_SM_SKILLS}
+LAUNCH=${LAUNCH//__CODEXSMSKILLS__/$CODEX_SM_SKILLS}
 if [ "$HARNESS" = rovo ]; then
   ROVOCONFIGOVERRIDE=$(rovo_config_override_flag "$EFFORT" "$DATA" "$STATE" "$ID") || {
     echo "error: could not resolve this task's home paths for rovo's allowedExternalPaths grant" >&2

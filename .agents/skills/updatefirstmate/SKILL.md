@@ -7,6 +7,7 @@ description: >-
 user-invocable: true
 metadata:
   internal: true
+  secondmate: omit
 ---
 
 # updatefirstmate

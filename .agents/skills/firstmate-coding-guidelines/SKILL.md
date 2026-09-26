@@ -63,6 +63,7 @@ If an addition needs more than a few lines of conditional detail (detail that ma
 A skill's cost is paid only by the sessions that actually load it.
 When in doubt, write the fact into the skill or doc first by patching that owner's existing language, and add only the one-line trigger to `AGENTS.md`.
 A secondmate loads a trimmed copy of `AGENTS.md` with its `secondmate-omit` blocks replaced by pointers ([`bin/fm-secondmate-context.sh`](../../../bin/fm-secondmate-context.sh) owns the format), so wrap new primary-only material in such a block and never wrap a rule a secondmate acts under.
+The same file owns the skills trim: give a new primary-only skill `secondmate: omit` under its frontmatter `metadata:`, and never mark a skill a secondmate loads.
 
 ## Trigger hygiene
 

@@ -14,3 +14,4 @@ config/
 
 .tools/
 /AGENTS.override.md
+/.agents/skills/.fdignore

@@ -639,6 +639,30 @@ ok - every checked harness loads the trimmed secondmate context in place of the 
 Measured through Pi's own loader on a fixture home, the secondmate's `project_context` section drops from 86,782 to 56,882 characters, about 21.7K to 14.2K estimated tokens per turn.
 omp, opencode, grok, kimi, and cursor were not verified to load the file in place of `AGENTS.md`, so a secondmate on one of them has any generated copy removed and keeps loading the full contract.
 
+## Secondmate skills trim
+
+Verified 2026-09-26 on pi 0.87.1, codex-cli 0.156.1, and Claude Code 2.1.283.
+The same live guard checks that each installed harness hides the skills marked `secondmate: omit` from a secondmate's skills list and keeps the rest, with a control arm listing them without the trim.
+Pi skips skill directories listed in an ignore file inside a skills root (`.gitignore`, `.ignore`, or `.fdignore`); the generated file is `.fdignore` because ripgrep also reads `.ignore`.
+Pi is checked through its own resource loader with the project trusted and an empty `HOME`, and Codex through `codex debug prompt-input` with the `-c skills.config` override `bin/fm-spawn.sh` passes, so neither spends tokens.
+Claude submits one prompt with the `skillOverrides` entries `bin/fm-spawn.sh` passes, whose `user-invocable-only` value hides a skill from the model while keeping its `/name` command.
+The Codex override replaces any `skills.config` list in the operator's own `config.toml` for that launch.
+
+```sh
+FM_LIVE_SECONDMATE_CONTEXT_CLAUDE=1 bash tests/fm-secondmate-context-live-e2e.test.sh
+```
+
+```
+# pi 0.87.1: without the trim, skills-section-chars=15725
+# pi 0.87.1: hides secondmate-omitted skills, skills-section-chars=11804
+# codex-cli 0.156.1: hides secondmate-omitted skills under the skills.config override
+# claude 2.1.283 (Claude Code): hides secondmate-omitted skills under skillOverrides
+ok - every checked harness loads the trimmed secondmate context and skills list in place of the full ones (3 checked)
+```
+
+Pi's skills section drops from 15,725 to 11,804 characters on the fixture home, about 3.9K to 3.0K estimated tokens per turn; location paths make the exact size depend on the home path.
+A harness not verified for the trimmed context keeps every skill, and a stale generated `.fdignore` is removed with the context.
+
 ## Codex hook trust
 
 Verified 2026-09-16 on codex-cli 0.151.0, macOS arm64, in a fresh linked worktree of this repository.

@@ -974,6 +974,15 @@ seed_secondmate_with_contract() {
   make_seeded_secondmate_home "$SM" "$id"
   SM=$(cd "$SM" && pwd -P)
   cp "$ROOT/AGENTS.md" "$SM/AGENTS.md"
+  # A real home carries the tracked .gitignore, which ignores the generated files.
+  cp "$ROOT/.gitignore" "$SM/.gitignore"
+  mkdir -p "$SM/.agents"
+  cp -R "$ROOT/.agents/skills" "$SM/.agents/skills"
+}
+
+# The single-quoted --settings JSON of a claude launch line.
+claude_settings_json() {
+  printf '%s\n' "$1" | sed -n "s/.* --settings '\\({[^']*}\\)'.*/\\1/p" | head -1
 }
 
 test_pi_secondmate_launch_regenerates_the_trimmed_context() {
@@ -990,11 +999,13 @@ test_pi_secondmate_launch_regenerates_the_trimmed_context() {
   cmp -s <("$ROOT/bin/fm-secondmate-context.sh" render "$SM/AGENTS.md") "$SM/AGENTS.override.md" ||
     fail "pi secondmate launch did not regenerate AGENTS.override.md from the home's contract"
   cmp -s "$ROOT/AGENTS.md" "$SM/AGENTS.md" || fail "secondmate launch rewrote the supervisor contract"
-  pass "a pi secondmate launch regenerates the trimmed context Pi loads in place of AGENTS.md"
+  assert_grep '/afk/' "$SM/.agents/skills/.fdignore" "pi secondmate launch did not hide a primary-only skill from Pi"
+  assert_no_grep '/stow/' "$SM/.agents/skills/.fdignore" "pi secondmate launch hid a skill the secondmate uses"
+  pass "a pi secondmate launch regenerates the trimmed context and skills trim Pi loads"
 }
 
 test_claude_secondmate_launch_swaps_in_the_trimmed_context() {
-  local rec id out status launch
+  local rec id out status launch settings
   id=profile-claude-secondmate-context-z31
   rec=$(make_spawn_case profile-claude-secondmate-context claude "$id")
   read_case_record "$rec"
@@ -1005,8 +1016,13 @@ test_claude_secondmate_launch_swaps_in_the_trimmed_context() {
   expect_code 0 "$status" "claude secondmate spawn should succeed"$'\n'"$out"
   assert_present "$SM/AGENTS.override.md" "claude secondmate launch did not generate the trimmed context"
   launch=$(cat "$LAUNCH_LOG")
-  assert_contains "$launch" "\"sessionUrl\":false},\"claudeMdExcludes\":[\"$SM/CLAUDE.md\",\"$SM/AGENTS.md\"]}'" \
+  assert_contains "$launch" "\"sessionUrl\":false},\"claudeMdExcludes\":[\"$SM/CLAUDE.md\",\"$SM/AGENTS.md\"]," \
     "claude secondmate launch still discovers the full contract through CLAUDE.md or AGENTS.md"
+  settings=$(claude_settings_json "$launch")
+  assert_equals "user-invocable-only" "$(jq -r '.skillOverrides.afk' <<<"$settings")" \
+    "claude secondmate launch did not hide a primary-only skill from the model"
+  assert_equals "null" "$(jq -r '.skillOverrides.stow' <<<"$settings")" \
+    "claude secondmate launch hid a skill the secondmate uses"
   assert_contains "$launch" "--append-system-prompt-file '$SM/AGENTS.override.md' " \
     "claude secondmate launch did not load the trimmed context"
   assert_attribution_policy "$launch" "claude secondmate with trimmed context"
@@ -1030,8 +1046,27 @@ test_claude_secondmate_without_omit_markers_loads_the_full_contract() {
   launch=$(cat "$LAUNCH_LOG")
   assert_not_contains "$launch" "claudeMdExcludes" "an unmarked contract still excluded the full contract"
   assert_not_contains "$launch" "--append-system-prompt-file" "an unmarked contract still appended a context file"
+  assert_not_contains "$launch" "skillOverrides" "an unmarked contract still trimmed the skills list"
   assert_attribution_policy "$launch" "claude secondmate without trimmed context"
   pass "a claude secondmate whose contract marks nothing keeps loading the full contract"
+}
+
+test_codex_secondmate_launch_disables_primary_only_skills() {
+  local rec id out status launch
+  id=profile-codex-secondmate-skills-z34
+  rec=$(make_spawn_case profile-codex-secondmate-skills codex "$id")
+  read_case_record "$rec"
+  seed_secondmate_with_contract "$id" codex
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$SM" --secondmate)
+  status=$?
+  expect_code 0 "$status" "codex secondmate spawn should succeed"$'\n'"$out"
+  launch=$(cat "$LAUNCH_LOG")
+  assert_contains "$launch" "-c 'skills.config=[" "codex secondmate launch did not trim its skills list"
+  assert_contains "$launch" "{path=\"$SM/.agents/skills/afk/SKILL.md\",enabled=false}" \
+    "codex secondmate launch did not disable a primary-only skill"
+  assert_not_contains "$launch" "skills/stow/SKILL.md" "codex secondmate launch disabled a skill the secondmate uses"
+  pass "a codex secondmate launch disables the primary-only skills"
 }
 
 test_unverified_secondmate_harness_removes_a_generated_context() {
@@ -1041,11 +1076,13 @@ test_unverified_secondmate_harness_removes_a_generated_context() {
   read_case_record "$rec"
   seed_secondmate_with_contract "$id" opencode
   "$ROOT/bin/fm-secondmate-context.sh" write "$SM" >/dev/null || fail "could not seed a generated context"
+  assert_present "$SM/.agents/skills/.fdignore" "could not seed a generated skills trim"
 
   out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$SM" --secondmate)
   status=$?
   expect_code 0 "$status" "opencode secondmate spawn should succeed"$'\n'"$out"
   assert_absent "$SM/AGENTS.override.md" "a harness not verified to load the trimmed context kept a stale copy"
+  assert_absent "$SM/.agents/skills/.fdignore" "a harness not verified for the skills trim kept a stale copy"
   pass "a secondmate on a harness not verified for the trimmed context loads AGENTS.md as-is"
 }
 
@@ -1731,6 +1768,7 @@ test_pi_signed_persistent_secondmate_uses_pi_extensions_and_identity
 test_pi_secondmate_launch_regenerates_the_trimmed_context
 test_claude_secondmate_launch_swaps_in_the_trimmed_context
 test_claude_secondmate_without_omit_markers_loads_the_full_contract
+test_codex_secondmate_launch_disables_primary_only_skills
 test_unverified_secondmate_harness_removes_a_generated_context
 test_batch_forwards_shared_profile_flags
 test_claude_forwards_firstmate_config_dir_when_set

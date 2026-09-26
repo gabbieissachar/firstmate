@@ -10,6 +10,7 @@ description: >-
 user-invocable: false
 metadata:
   internal: true
+  secondmate: omit
 ---
 
 # fmx-respond

@@ -708,6 +708,7 @@ An existing linked-worktree home that predates this rule advances through its ma
 A local standalone-clone home cannot receive a primary-local commit through that no-fetch sync, so it receives the rule through `/updatefirstmate`'s origin refresh instead.
 Every secondmate launch on Pi, Codex, or Claude also regenerates a gitignored root `AGENTS.override.md`: the home's own `AGENTS.md` with its `secondmate-omit` blocks replaced by one-line pointers, which that harness loads as the secondmate's always-loaded context in place of the full supervisor contract.
 `AGENTS.md` stays the only owner of every rule; [`bin/fm-secondmate-context.sh`](../bin/fm-secondmate-context.sh) owns the marker format and file lifecycle, and [`bin/fm-spawn.sh`](../bin/fm-spawn.sh)'s header owns which launches use it.
+The same launches hide every skill whose `SKILL.md` frontmatter metadata carries `secondmate: omit` from the secondmate's skills list, while each file stays readable on disk: Pi through a gitignored generated `.agents/skills/.fdignore`, and Codex and Claude through launch flags.
 
 ## Harness support
 

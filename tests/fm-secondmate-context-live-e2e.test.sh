@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Live guard: each installed harness that a secondmate launch points at the
 # generated AGENTS.override.md (bin/fm-secondmate-context.sh) really loads that
-# trimmed copy instead of the full AGENTS.md from a secondmate home.
+# trimmed copy instead of the full AGENTS.md from a secondmate home, and really
+# hides the skills marked secondmate: omit from its skills list while keeping
+# the rest.
 #
 # Pi and Codex are checked token-free and run by default wherever installed:
 # Pi through its own installed context-file loader, Codex through
@@ -22,15 +24,25 @@ TMP_ROOT=$(fm_test_tmproot fm-secondmate-context-live)
 HOME_FIX="$TMP_ROOT/secondmate-home"
 FULL_ONLY='sub-supervisor internals; never touch'
 TRIM_ONLY='Omitted from secondmate context'
+# One primary-only skill that must leave the list and one kept skill that must
+# stay; the control arms prove both are listed without the trim.
+HIDDEN_SKILL=afk
+KEPT_SKILL=stow
 CHECKED=0
 REQUIRED=${FM_LIVE_SECONDMATE_CONTEXT:-${FM_LIVE:-}}
 
 mkdir -p "$HOME_FIX/state"
-cp "$ROOT/AGENTS.md" "$ROOT/CLAUDE.md" "$HOME_FIX/"
+cp "$ROOT/AGENTS.md" "$ROOT/CLAUDE.md" "$ROOT/.gitignore" "$HOME_FIX/"
+mkdir -p "$HOME_FIX/.agents" "$HOME_FIX/.claude"
+cp -R "$ROOT/.agents/skills" "$HOME_FIX/.agents/skills"
+ln -s ../.agents/skills "$HOME_FIX/.claude/skills"
 printf 'sm-live\n' >"$HOME_FIX/.fm-secondmate-home"
 git -C "$HOME_FIX" init -q
-printf '/AGENTS.override.md\n' >"$HOME_FIX/.gitignore"
 HOME_FIX=$(cd "$HOME_FIX" && pwd -P)
+"$ROOT/bin/fm-secondmate-context.sh" skills "$HOME_FIX" | grep -qx "$HIDDEN_SKILL" ||
+  fail "$HIDDEN_SKILL is no longer marked secondmate: omit; pick another hidden skill for this guard"
+! "$ROOT/bin/fm-secondmate-context.sh" skills "$HOME_FIX" | grep -qx "$KEPT_SKILL" ||
+  fail "$KEPT_SKILL is now marked secondmate: omit; pick another kept skill for this guard"
 
 with_override() {
   "$ROOT/bin/fm-secondmate-context.sh" write "$HOME_FIX" >/dev/null ||
@@ -60,6 +72,27 @@ pi_package_root() {
   return 1
 }
 
+# Pi's own resource loader with the project trusted, as a secondmate home is:
+# one "<name>" line per listed skill after a leading blank line, then the
+# skills prompt section length. HOME is emptied so the operator's own user
+# skills stay out of the list and the printed size is the home's alone.
+pi_skills() {
+  mkdir -p "$TMP_ROOT/empty-home"
+  HOME="$TMP_ROOT/empty-home" node --input-type=module -e '
+    const [root, cwd, agentDir] = process.argv.slice(1);
+    const { DefaultResourceLoader } = await import(root + "/dist/core/resource-loader.js");
+    const { SettingsManager } = await import(root + "/dist/core/settings-manager.js");
+    const { formatSkillsForPrompt } = await import(root + "/dist/core/skills.js");
+    const settingsManager = SettingsManager.inMemory({}, { projectTrusted: true });
+    const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true });
+    await loader.reload();
+    const { skills } = loader.getSkills();
+    process.stdout.write("\n");
+    for (const s of skills) process.stdout.write(s.name + "\n");
+    process.stdout.write("skills-section-chars=" + formatSkillsForPrompt(skills).length + "\n");
+  ' "$1" "$HOME_FIX" "$TMP_ROOT/empty-agent-dir"
+}
+
 pi_context() {
   node --input-type=module -e '
     const [root, cwd, agentDir] = process.argv.slice(1);
@@ -86,11 +119,29 @@ check_pi() {
   assert_contains "$out" "$TRIM_ONLY" "pi $version did not load the trimmed context"
   assert_not_contains "$out" "$FULL_ONLY" "pi $version still loaded the full contract beside the trimmed one"
   printf '# pi %s: loads AGENTS.override.md in place of AGENTS.md\n' "$version"
+  without_override
+  out=$(pi_skills "$root") || fail "pi $version skill loader failed"
+  assert_contains "$out" $'\n'"$HIDDEN_SKILL"$'\n' "pi $version control: $HIDDEN_SKILL was not listed without the trim"
+  printf '# pi %s: without the trim, %s\n' "$version" "$(printf '%s\n' "$out" | tail -1)"
+  with_override
+  out=$(pi_skills "$root") || fail "pi $version skill loader failed"
+  assert_not_contains "$out" $'\n'"$HIDDEN_SKILL"$'\n' "pi $version still listed $HIDDEN_SKILL in a secondmate home"
+  assert_contains "$out" $'\n'"$KEPT_SKILL"$'\n' "pi $version dropped $KEPT_SKILL, which a secondmate uses"
+  printf '# pi %s: hides secondmate-omitted skills, %s\n' "$version" "$(printf '%s\n' "$out" | tail -1)"
   CHECKED=$((CHECKED + 1))
 }
 
 codex_prompt() {
-  (cd "$HOME_FIX" && codex debug prompt-input "hi" 2>&1)
+  (cd "$HOME_FIX" && codex "$@" debug prompt-input "hi" 2>&1)
+}
+
+# The same -c override bin/fm-spawn.sh gives a codex secondmate.
+codex_skills_flag() {
+  local name entries=
+  while IFS= read -r name; do
+    entries="$entries${entries:+,}{path=\"$HOME_FIX/.agents/skills/$name/SKILL.md\",enabled=false}"
+  done < <("$ROOT/bin/fm-secondmate-context.sh" skills "$HOME_FIX")
+  printf 'skills.config=[%s]' "$entries"
 }
 
 check_codex() {
@@ -108,6 +159,11 @@ check_codex() {
   assert_contains "$out" "$TRIM_ONLY" "$version did not load the trimmed context"
   assert_not_contains "$out" "$FULL_ONLY" "$version still loaded the full contract beside the trimmed one"
   printf '# %s: loads AGENTS.override.md in place of AGENTS.md\n' "$version"
+  assert_contains "$out" "- $HIDDEN_SKILL: " "$version control: $HIDDEN_SKILL was not listed without the skills override"
+  out=$(codex_prompt -c "$(codex_skills_flag)") || fail "$version prompt-input render failed"$'\n'"$out"
+  assert_not_contains "$out" "- $HIDDEN_SKILL: " "$version still listed $HIDDEN_SKILL under the skills override"
+  assert_contains "$out" "- $KEPT_SKILL: " "$version dropped $KEPT_SKILL, which a secondmate uses"
+  printf '# %s: hides secondmate-omitted skills under the skills.config override\n' "$version"
   CHECKED=$((CHECKED + 1))
 }
 
@@ -117,6 +173,18 @@ claude_words() {
   local extra=("$@")
   (cd "$HOME_FIX" && claude -p --model haiku "${extra[@]}" \
     "List every sentinel word of the form SENTINEL-<WORD> that appears anywhere in your instructions or context. Reply with just those words, comma separated, or NONE." 2>&1)
+}
+
+claude_skills() {
+  local extra=("$@")
+  (cd "$HOME_FIX" && claude -p --model haiku "${extra[@]}" \
+    "List the name of every skill your Skill tool offers you, comma separated, and nothing else." 2>&1)
+}
+
+# The same skillOverrides entries bin/fm-spawn.sh gives a claude secondmate.
+claude_skill_overrides() {
+  "$ROOT/bin/fm-secondmate-context.sh" skills "$HOME_FIX" |
+    awk '{ printf "%s\"%s\":\"user-invocable-only\"", (NR > 1 ? "," : ""), $0 }'
 }
 
 check_claude() {
@@ -141,6 +209,12 @@ check_claude() {
   assert_contains "$out" "SENTINEL-OTTER" "claude $version did not load the trimmed context"
   assert_not_contains "$out" "SENTINEL-ZEBRA" "claude $version still loaded the full contract"
   printf '# claude %s: excludes CLAUDE.md and AGENTS.md and loads the appended trimmed context\n' "$version"
+  out=$(claude_skills)
+  assert_contains "$out" "$HIDDEN_SKILL" "claude $version control: $HIDDEN_SKILL was not listed without skillOverrides"
+  out=$(claude_skills --settings "{\"skillOverrides\":{$(claude_skill_overrides)}}")
+  assert_not_contains "$out" "$HIDDEN_SKILL" "claude $version still listed $HIDDEN_SKILL under skillOverrides"
+  assert_contains "$out" "$KEPT_SKILL" "claude $version dropped $KEPT_SKILL, which a secondmate uses"
+  printf '# claude %s: hides secondmate-omitted skills under skillOverrides\n' "$version"
   CHECKED=$((CHECKED + 1))
 }
 
@@ -149,5 +223,5 @@ check_codex
 check_claude
 
 [ "$CHECKED" -gt 0 ] || fail "no installed harness was checked"
-pass "every checked harness loads the trimmed secondmate context in place of the full contract ($CHECKED checked)"
+pass "every checked harness loads the trimmed secondmate context and skills list in place of the full ones ($CHECKED checked)"
 echo "# all fm-secondmate-context-live-e2e tests passed"
