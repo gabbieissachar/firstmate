@@ -1611,6 +1611,8 @@ terminal_evidence_json() {  # <parent-task-json> <event-note> <evidence-contradi
       '{provenance:"parent-direct-report-terminal",trust:"untrusted-supplement",captured:false,observed_at:$observed,freshness:"unknown",reason:"task generation changed during snapshot",lines:0,bytes:0,event_note_seen:false,contradiction:false}'
     return 0
   fi
+  # The evidence record promises the latest bounded terminal tail, so an event
+  # line immediately above the viewport remains available for corroboration.
   # shellcheck disable=SC2016 # Positional parameters expand inside the child bash, not here.
   out=$(fm_run_timed "$FM_SNAPSHOT_TERMINAL_TIMEOUT" bash -c \
     '. "$1"; fm_backend_capture "$2" "$3" "$4" "$5" | LC_ALL=C head -c "$6"; rc=${PIPESTATUS[0]}; [ "$rc" -eq 141 ] && rc=0; exit "$rc"' \

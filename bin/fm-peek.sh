@@ -43,4 +43,6 @@ T=$(fm_backend_resolve_selector "$RAW_TARGET" "$STATE")
 BACKEND=$(fm_backend_of_selector "$RAW_TARGET" "$T" "$STATE")
 EXPECTED_LABEL=$(fm_backend_expected_label_of_selector "$RAW_TARGET" "$STATE")
 
+# The operator explicitly asks for a bounded terminal tail, which may include
+# rows just above the live viewport.
 fm_backend_capture "$BACKEND" "$T" "$N" "$EXPECTED_LABEL"

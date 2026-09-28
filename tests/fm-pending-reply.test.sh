@@ -590,7 +590,7 @@ test_undelivered_records_are_scan_immutable() {
     fm_pending_reply_tick_one "$state" "$corr" busy "$sm_home" \
       || fail "undelivered direct tick should be inert"
     fm_backend_busy_state() { fail "undelivered watcher tick must not probe the backend"; }
-    fm_backend_capture() { fail "undelivered watcher tick must not capture the backend"; }
+    fm_backend_current_capture() { fail "undelivered watcher tick must not capture the backend"; }
     fm_pending_reply_tick "$state" || fail "undelivered watcher tick should succeed"
     after=$(cat "$rec")
     [ "$after" = "$before" ] || fail "scan paths must not mutate an undelivered record"
@@ -956,7 +956,7 @@ test_unknown_backend_state_uses_capture_fallback() {
       fm_write_secondmate_meta "$state/hibit.meta" "$sm_home" "session:fm-hibit" alpha pi
       [ "$backend" = tmux ] || printf 'backend=%s\n' "$backend" >> "$state/hibit.meta"
       fm_backend_busy_state() { printf 'unknown'; }
-      fm_backend_capture() { printf '%s' "$FM_PENDING_TEST_CAPTURE"; }
+      fm_backend_current_capture() { printf '%s' "$FM_PENDING_TEST_CAPTURE"; }
       # Invoked indirectly through FM_PENDING_REPLY_SEND_HOOK.
       # shellcheck disable=SC2329
       recovery_hook() { :; }
@@ -1000,7 +1000,7 @@ test_kimi_capture_fallback_uses_recorded_harness() (
   fm_pending_reply_mark_delivered "$state" "$corr"
   fm_write_secondmate_meta "$state/hibit.meta" "$sm_home" "session:fm-hibit" alpha kimi
   fm_backend_busy_state() { printf 'unknown'; }
-  fm_backend_capture() { printf '%s' "$FM_PENDING_KIMI_CAPTURE"; }
+  fm_backend_current_capture() { printf '%s' "$FM_PENDING_KIMI_CAPTURE"; }
   export FM_PENDING_KIMI_CAPTURE=' 🌑 · Tip: ask Kimi to schedule tasks, e.g. "remind me at 5pm"'
 
   [ "$(fm_pending_reply_backend_observation tmux session:fm-hibit fm-hibit codex)" = fallback-idle ] \
@@ -1054,7 +1054,7 @@ test_tick_skips_terminal_and_reuses_target_observation() {
       printf 'busy'
     }
     # shellcheck disable=SC2329
-    fm_backend_capture() { fail "native busy observations should not capture"; }
+    fm_backend_current_capture() { fail "native busy observations should not capture"; }
     # shellcheck disable=SC2329
     fm_pending_reply_find_resolve_line() {
       local status_file=$1 corr=$2 line

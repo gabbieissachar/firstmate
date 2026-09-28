@@ -1012,7 +1012,7 @@ fm_busy_launch_prompt_parked() {  # <harness>
 # caller has already established as present. Prints "<verdict> <source>":
 # busy|idle|unknown plus the producing source (see header). Never probes
 # process state. <tail40> is optional pre-captured plain output: the grok,
-# rovo, and agy arms capture it themselves through fm_backend_capture when it
+# rovo, and agy arms capture it themselves through fm_backend_current_capture when it
 # is absent (or report unknown capture-failed if that is unavailable too),
 # while the launch-prompt backstop below has no capture fallback of its own -
 # without a supplied tail40 it is skipped entirely and a record still pinned
@@ -1105,8 +1105,8 @@ fm_busy_classify() {  # <backend> <target> <harness> <id> <state-dir> [tail40]
       ;;
     grok*)
       if [ -z "$tail40" ]; then
-        if command -v fm_backend_capture >/dev/null 2>&1; then
-          tail40=$(fm_backend_capture "$backend" "$target" 40 2>/dev/null) || {
+        if command -v fm_backend_current_capture >/dev/null 2>&1; then
+          tail40=$(fm_backend_current_capture "$backend" "$target" 40 2>/dev/null) || {
             printf 'unknown capture-failed'
             return 0
           }
@@ -1124,8 +1124,8 @@ fm_busy_classify() {  # <backend> <target> <harness> <id> <state-dir> [tail40]
       ;;
     rovo*)
       if [ -z "$tail40" ]; then
-        if command -v fm_backend_capture >/dev/null 2>&1; then
-          tail40=$(fm_backend_capture "$backend" "$target" 40 2>/dev/null) || {
+        if command -v fm_backend_current_capture >/dev/null 2>&1; then
+          tail40=$(fm_backend_current_capture "$backend" "$target" 40 2>/dev/null) || {
             printf 'unknown capture-failed'
             return 0
           }
@@ -1146,8 +1146,8 @@ fm_busy_classify() {  # <backend> <target> <harness> <id> <state-dir> [tail40]
       ;;
     agy)
       if [ -z "$tail40" ]; then
-        if command -v fm_backend_capture >/dev/null 2>&1; then
-          tail40=$(fm_backend_capture "$backend" "$target" 40 2>/dev/null) || {
+        if command -v fm_backend_current_capture >/dev/null 2>&1; then
+          tail40=$(fm_backend_current_capture "$backend" "$target" 40 2>/dev/null) || {
             printf 'unknown capture-failed'
             return 0
           }

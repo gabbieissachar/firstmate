@@ -3731,6 +3731,27 @@ test_capture_works_around_small_lines_bug() {
   pass "fm_backend_herdr_capture: works around the verified small-N '--lines' bug by over-fetching and trimming locally"
 }
 
+test_visible_captures_avoid_the_scrollback_floor() {
+  local dir log resp fb plain ansi
+  dir="$TMP_ROOT/visible-capture"; mkdir -p "$dir/responses"; log="$dir/log"; resp="$dir/responses"; : > "$log"
+  printf 'plain visible row\n' > "$resp/1.out"
+  printf '\033[2mdim visible row\033[0m\n' > "$resp/2.out"
+  fb=$(make_herdr_fakebin "$dir")
+  plain=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" \
+    bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_visible_capture default:w1:p2' "$ROOT" )
+  ansi=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" \
+    bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_visible_capture_ansi default:w1:p2' "$ROOT" )
+  [ "$plain" = 'plain visible row' ] || fail "visible capture returned '$plain'"
+  [ "$ansi" = $'\033[2mdim visible row\033[0m' ] || fail "visible ANSI capture lost styling"
+  assert_contains "$(cat "$log")" $'pane\x1fread\x1fw1:p2\x1f--source\x1fvisible' \
+    "visible capture did not use the viewport source"
+  assert_contains "$(cat "$log")" $'pane\x1fread\x1fw1:p2\x1f--source\x1fvisible\x1f--format\x1fansi' \
+    "visible ANSI capture did not preserve the viewport source and format"
+  assert_not_contains "$(cat "$log")" $'\x1f--lines\x1f' \
+    "visible captures must not request the scrollback line floor"
+  pass "fm_backend_herdr_visible_capture: plain and ANSI live-screen reads avoid the scrollback floor"
+}
+
 test_capture_preserves_pane_read_failure() {
   local dir log resp fb out status
   dir="$TMP_ROOT/capture-fail"; mkdir -p "$dir/responses"; log="$dir/log"; resp="$dir/responses"; : > "$log"
@@ -5811,6 +5832,7 @@ test_parse_target
 test_normalize_key
 test_capture_calls_pane_read
 test_capture_works_around_small_lines_bug
+test_visible_captures_avoid_the_scrollback_floor
 test_capture_preserves_pane_read_failure
 test_send_key_normalizes_and_targets_pane
 test_kill_is_best_effort

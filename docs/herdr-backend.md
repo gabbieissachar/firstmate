@@ -601,8 +601,8 @@ A missed native transition falls through to the composer verdict rather than rep
 ### Capture size
 
 `pane read --lines N` can return empty output when N is below the viewport height.
-The capture owner requests at least 200 lines from Herdr and trims locally to the caller's bound.
-This generous floor is required for small composer and peek reads.
+Explicit scrollback captures request at least 200 lines from Herdr and trim locally to the caller's bound.
+Composer, busy, stale, and other live-screen reads use `pane read --source visible` instead, so they need no line count or fetch floor.
 
 ### Native idle state
 

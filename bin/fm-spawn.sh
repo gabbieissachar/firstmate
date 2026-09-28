@@ -3852,6 +3852,8 @@ spawn_send_key() { # <target> <key>
   esac
 }
 
+# Kimi's delivery proof retains bounded scrollback because the just-sent brief
+# pointer can leave the viewport while its initial response renders.
 kimi_capture() {
   fm_backend_capture "$BACKEND" "$T" 120 "$W" 2>/dev/null || true
 }
@@ -4010,6 +4012,8 @@ kimi_spawn_fail() { # <detail>
 # composer-emptiness half through the shared classifier (fm_backend_composer_state)
 # like kimi. The banner and context-usage greps are launch-progress signals, not
 # composer shapes.
+# Rovo's delivery proof retains bounded scrollback because the pointer echo can
+# leave the viewport before the context-use fallback appears.
 rovo_capture() {
   fm_backend_capture "$BACKEND" "$T" 120 "$W" 2>/dev/null || true
 }
@@ -4108,7 +4112,7 @@ AGY_TRUST_DIALOG='Do you trust the contents of this project?'
 AGY_TRUST_ANSWERED=0
 
 agy_capture() {
-  fm_backend_capture "$BACKEND" "$T" 120 "$W" 2>/dev/null || true
+  fm_backend_current_capture "$BACKEND" "$T" 120 "$W" 2>/dev/null || true
 }
 
 agy_pane_shows_trust_dialog() {  # <plain-pane-capture>

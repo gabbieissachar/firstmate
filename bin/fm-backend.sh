@@ -792,6 +792,21 @@ fm_backend_visible_capture() {  # <backend> <target> [expected-label]
   "fm_backend_${backend}_visible_capture" "$@"
 }
 
+# fm_backend_current_capture: reads the pane's current screen when the backend
+# can prove a viewport-only primitive. Backends without that primitive preserve
+# the established bounded-recent behavior. A failed visible read never falls
+# back to history: callers asking about the current screen must not mistake an
+# old frame for live content.
+fm_backend_current_capture() {  # <backend> <target> <lines> [expected-label]
+  local backend=$1
+  shift
+  if fm_backend_visible_capture_supported "$backend"; then
+    fm_backend_visible_capture "$backend" "$1" "${3:-}"
+  else
+    fm_backend_capture "$backend" "$@"
+  fi
+}
+
 # fm_backend_send_key: one backend-supported named special key.
 fm_backend_send_key() {  # <backend> <target> <key> [expected-label]
   local backend=$1

@@ -187,6 +187,38 @@ reap() {
   [ "$rc" -ne 124 ] || fail "watcher pid $1 did not exit within 10s of TERM"
 }
 
+make_herdr_capture_volume_fake() {  # <fakebin>
+  local fakebin=$1
+  cat > "$fakebin/herdr" <<'SH'
+#!/usr/bin/env bash
+set -u
+case "${1:-}:${2:-}" in
+  status:--json)
+    printf '{"client":{"version":"0.7.1","protocol":14},"server":{"running":true}}\n'
+    ;;
+  agent:get)
+    printf '{"result":{"agent":{"agent":"claude","agent_status":"idle"}}}\n'
+    ;;
+  pane:read)
+    printf '%s\n' "$*" >> "${HERDR_CAPTURE_LOG:?}"
+    printf 'visible screen for %s\n' "${3:-unknown}"
+    ;;
+esac
+SH
+  chmod +x "$fakebin/herdr"
+}
+
+wait_for_herdr_capture_reads() {  # <log> <count> [limit-ticks]
+  local log=$1 wanted=$2 limit=${3:-100} seen i=0
+  while [ "$i" -lt "$limit" ]; do
+    seen=$(grep -c '^pane read ' "$log" 2>/dev/null || true)
+    [ "$seen" -ge "$wanted" ] && return 0
+    sleep 0.1
+    i=$((i + 1))
+  done
+  return 1
+}
+
 # --- pure classifier predicates (fm-classify-lib.sh) ------------------------
 
 size_of() { LC_ALL=C wc -c < "$1" | tr -d '[:space:]'; }
@@ -2283,6 +2315,54 @@ test_terminal_stale_surfaced() {
   FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || fail "drain after the terminal stale failed"
   grep "$(printf '\tstale\t')" "$drain_out" | grep -F "$window" >/dev/null || fail "terminal stale was not queued"
   pass "a stale pane sitting on a terminal status is surfaced (queue + exit)"
+}
+
+test_herdr_stale_cycle_uses_viewports_instead_of_scrollback_floor() {
+  local dir state fakebin out log pid before_reads before_lines after_reads after_lines i sig
+  dir=$(make_case herdr-capture-volume); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"; log="$dir/herdr-read.log"; : > "$log"
+  make_herdr_capture_volume_fake "$fakebin"
+
+  # This is the stale loop's former bounded-recent call shape: three 40-row
+  # requests against Herdr's 200-row floor. Keep it beside the real watcher
+  # cycle below so the fake records comparable before/after command volume.
+  PATH="$fakebin:$PATH" HERDR_CAPTURE_LOG="$log" bash -c '
+    . "$1/bin/fm-backend.sh"
+    for pane in w1:p1 w1:p2 w1:p3; do
+      fm_backend_capture herdr "fixture:$pane" 40 "fm-volume-$pane" >/dev/null || exit 1
+    done
+  ' _ "$ROOT" || fail "the former Herdr stale-capture shape failed against the fake CLI"
+  before_reads=$(grep -c '^pane read ' "$log" 2>/dev/null || true)
+  before_lines=$(awk '{ for (i = 1; i <= NF; i++) if ($i == "--lines") total += $(i + 1) } END { print total + 0 }' "$log")
+  [ "$before_reads" = 3 ] || fail "former stale-capture shape made $before_reads reads, expected 3"
+  [ "$before_lines" = 600 ] || fail "former stale-capture shape requested $before_lines lines, expected 600"
+
+  : > "$log"
+  for i in 1 2 3; do
+    printf 'window=fixture:w1:p%s\nbackend=herdr\nharness=claude\nkind=ship\nworktree=%s\n' "$i" "$dir/worktree" > "$state/volume-$i.meta"
+    printf 'working: waiting for the next poll\n' > "$state/volume-$i.status"
+    sig=$(seen_sig "$state/volume-$i.status")
+    printf '%s' "$sig" > "$state/.seen-volume-${i}_status"
+  done
+  mkdir -p "$dir/worktree"
+
+  PATH="$fakebin:$PATH" HERDR_CAPTURE_LOG="$log" FM_STATE_OVERRIDE="$state" \
+    FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_SECONDMATE_LIVENESS_SECS=99999999 \
+    "$WATCH" > "$out" &
+  pid=$!
+  if ! wait_for_herdr_capture_reads "$log" 3; then
+    reap "$pid"
+    fail "the Herdr watcher stale cycle did not read all three panes: $(cat "$log")"
+  fi
+  reap "$pid"
+  after_reads=$(grep -c '^pane read ' "$log" 2>/dev/null || true)
+  after_lines=$(awk '{ for (i = 1; i <= NF; i++) if ($i == "--lines") total += $(i + 1) } END { print total + 0 }' "$log")
+  [ "$after_reads" = 3 ] || fail "one Herdr watcher stale cycle made $after_reads reads, expected 3"
+  [ "$after_lines" = 0 ] || fail "the viewport stale cycle requested $after_lines scrollback lines"
+  [ "$(grep -c -- '--source visible' "$log" 2>/dev/null || true)" = 3 ] \
+    || fail "the watcher stale cycle did not use exactly three viewport reads: $(cat "$log")"
+  pass "one three-pane Herdr stale cycle keeps 3 reads while requests fall from 600 scrollback lines to 0"
 }
 
 # --- stale pane, STALE terminal status overridden by an active run: absorbed ---
@@ -6386,6 +6466,7 @@ test_routine_appends_after_a_classified_event_stay_absorbed
 test_unreadable_status_reports_once_per_file_state
 test_permission_recovery_surfaces_preserved_status
 test_terminal_stale_surfaced
+test_herdr_stale_cycle_uses_viewports_instead_of_scrollback_floor
 test_stale_terminal_status_overridden_by_active_run
 test_nonterminal_stale_provably_working_absorbed_then_escalated
 test_wedge_escalation_marks_demand_deep_inspection_after_threshold
