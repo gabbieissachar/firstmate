@@ -3866,6 +3866,10 @@ test_composer_state_bare_prompt_is_empty() {
   out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" \
     bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_composer_state default:w1:p2' "$ROOT" )
   [ "$out" = empty ] || fail "a bare prompt glyph should read as empty, got '$out'"
+  assert_contains "$(cat "$log")" $'pane\x1fread\x1fw1:p2\x1f--source\x1fvisible\x1f--format\x1fansi' \
+    "composer state did not use the visible ANSI pane read"
+  assert_not_contains "$(cat "$log")" $'\x1f--lines\x1f' \
+    "composer state must not request the scrollback line floor"
   pass "fm_backend_herdr_composer_state: a bare '❯' composer row reads empty"
 }
 
@@ -4616,11 +4620,15 @@ test_rendered_busy_state_reads_the_cursor_busy_token() {
   [ "$idle_out" = idle ] || fail "an idle cursor pane renders no busy token and must read idle, got '$idle_out'"
   [ "$busy_out" = busy ] || fail "a mid-turn cursor pane renders 'ctrl+c to stop' and must read busy, got '$busy_out'"
   [ "$fail_out" = unknown ] || fail "an unreadable pane must read unknown, never idle, got '$fail_out'"
+  assert_contains "$(cat "$log")" $'pane\x1fread\x1fw1:p2\x1f--source\x1fvisible' \
+    "rendered busy state did not use the visible pane read"
+  assert_not_contains "$(cat "$log")" $'\x1f--lines\x1f' \
+    "rendered busy state must not request the scrollback line floor"
   pass "fm_backend_herdr_rendered_busy_state: busy/idle/unknown from the rendered footer, with an unreadable pane never reading idle"
 }
 
 test_send_text_submit_confirms_never_idle_native_state_via_footer_transition() {
-  local dir log resp fb out enter_count
+  local dir log resp fb out enter_count visible_reads
   dir="$TMP_ROOT/submit-cursor-footer-transition"; mkdir -p "$dir/responses"; log="$dir/log"; resp="$dir/responses"; : > "$log"
   # 1: send-text
   # 2: agent get - cursor is `blocked` even while idle, so the native
@@ -4642,6 +4650,10 @@ test_send_text_submit_confirms_never_idle_native_state_via_footer_transition() {
   [ "$out" = empty ] || fail "an idle-to-busy rendered-footer transition must confirm the submit for a harness whose native state never goes idle, got '$out'"
   enter_count=$(grep -c $'\x1f''pane'$'\x1f''send-keys'$'\x1f''w1:p2'$'\x1f''enter' "$log")
   [ "$enter_count" -eq 1 ] || fail "a confirmed submit must not send a needless extra Enter, sent $enter_count Enter(s)"
+  visible_reads=$(grep -c $'\x1f''pane'$'\x1f''read'$'\x1f''w1:p2'$'\x1f''--source'$'\x1f''visible' "$log")
+  [ "$visible_reads" -eq 3 ] || fail "submit proof should make three visible pane reads, got $visible_reads: $(cat "$log")"
+  assert_not_contains "$(cat "$log")" $'\x1f--lines\x1f' \
+    "submit proof must not request the scrollback line floor"
   pass "fm_backend_herdr_send_text_submit: a rendered-footer idle-to-busy transition confirms delivery when native agent-state never reports idle"
 }
 
