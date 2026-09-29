@@ -323,9 +323,10 @@ test_lock_single_winner_under_concurrency() {
       . "$1"
       if fm_lock_try_acquire "$2"; then
         printf "%s\n" "$$" >> "$3"
-        # Stay alive so the held lock names a live pid for the whole window;
-        # otherwise a late contender could legitimately reclaim a dead-pid lock.
-        sleep 1
+        # Stay alive while the last contender starts on a loaded host;
+        # otherwise it could legitimately reclaim a dead-pid lock after a
+        # one-second synthetic holder has already exited.
+        sleep 10
       fi
     ' _ "$LIB" "$lockdir" "$marker" &
     pids="$pids $!"
