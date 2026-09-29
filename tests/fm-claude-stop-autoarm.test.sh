@@ -85,7 +85,7 @@ make_crewmate_worktree_dir() {
 run_autoarm() {
   local dir=$1 payload=${2:-'{"session_id":"sess-autoarm","stop_hook_active":false}'} rc=0
   printf '%s\n' "$payload" \
-    | FM_HOME="$dir" FM_WATCH_HANDLING_SUCCESSOR= FM_WATCH_PREDECESSOR_ARM_PID= "$FAKE_CLAUDE" -c '
+    | FM_HOME="$dir" FM_WATCH_HANDLING_SUCCESSOR='' FM_WATCH_PREDECESSOR_ARM_PID='' "$FAKE_CLAUDE" -c '
         printf "%s\n" "$$" > "$FM_HOME/state/.lock"
         "$FM_HOME/bin/fm-claude-stop-autoarm.sh"
       ' 2>&1 || rc=$?
@@ -243,7 +243,7 @@ RUN_AUTOARM_BG_PID=
 run_autoarm_bg() {
   local dir=$1 out=$2
   printf '%s\n' '{"session_id":"sess-autoarm","stop_hook_active":false}' \
-    | FM_HOME="$dir" FM_WATCH_HANDLING_SUCCESSOR= FM_WATCH_PREDECESSOR_ARM_PID= "$FAKE_CLAUDE" -c '
+    | FM_HOME="$dir" FM_WATCH_HANDLING_SUCCESSOR='' FM_WATCH_PREDECESSOR_ARM_PID='' "$FAKE_CLAUDE" -c '
         printf "%s\n" "$$" > "$FM_HOME/state/.lock"
         "$FM_HOME/bin/fm-claude-stop-autoarm.sh"
       ' > "$out" 2>&1 &
