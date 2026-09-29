@@ -744,15 +744,13 @@ test_watch_restart_rejects_reused_pid() {
   PATH="$fakebin:$PATH" FM_HOME="$dir" FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH_ARM" --restart > "$out" &
   pid=$!
   i=0
-  # A restarted watcher can take the complete load-scaled confirmation budget
-  # before it publishes the recovery wake. The test remains finite at the
-  # production 120-second cap plus polling overhead.
-  while [ "$i" -lt "$ARM_FAIL_EXIT_POLLS" ] && is_live_non_zombie "$pid"; do
+  while [ "$i" -lt 80 ] && is_live_non_zombie "$pid"; do
     sleep 0.1
     i=$((i + 1))
   done
   if is_live_non_zombie "$pid"; then
     failure="restart did not surface recovery after replacing a reused-pid lock"
+    kill -TERM "$pid" 2>/dev/null || true
   fi
   wait "$pid" 2>/dev/null || true
   if ! grep -F 'check: rearm-resurface' "$out" >/dev/null; then
