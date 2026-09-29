@@ -729,7 +729,7 @@ test_lock_paused_mid_acquire_claim_fails_during_steal() {
 }
 
 test_watch_restart_rejects_reused_pid() {
-  local dir state fakebin out live pid i
+  local dir state fakebin out live pid i failure=
   dir=$(make_case restart-reused-pid)
   state="$dir/state"
   fakebin="$dir/fakebin"
@@ -751,14 +751,19 @@ test_watch_restart_rejects_reused_pid() {
     sleep 0.1
     i=$((i + 1))
   done
-  is_live_non_zombie "$pid" \
-    && fail "restart did not surface recovery after replacing a reused-pid lock"
+  if is_live_non_zombie "$pid"; then
+    failure="restart did not surface recovery after replacing a reused-pid lock"
+  fi
   wait "$pid" 2>/dev/null || true
-  grep -F 'check: rearm-resurface' "$out" >/dev/null \
-    || fail "restart replaced reused-pid lock without surfacing recovery: $(cat "$out")"
-  is_live_non_zombie "$live" || fail "restart killed a reused unrelated pid"
+  if ! grep -F 'check: rearm-resurface' "$out" >/dev/null; then
+    failure="restart replaced reused-pid lock without surfacing recovery: $(cat "$out")"
+  fi
+  if ! is_live_non_zombie "$live"; then
+    failure="restart killed a reused unrelated pid"
+  fi
   kill "$live" 2>/dev/null || true
   wait "$live" 2>/dev/null || true
+  [ -z "$failure" ] || fail "$failure"
   pass "watch restart preserves recovery without signaling a reused pid"
 }
 
