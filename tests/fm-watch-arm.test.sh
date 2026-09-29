@@ -80,6 +80,69 @@ start_attached_arm() {  # <state> <fakebin> <arm-out> <confirm-timeout>
     || fail "arm did not attach to the live watcher: $(cat "$armout")"
 }
 
+# Install the real arm and liveness library into a temporary home, with only its
+# watcher replaced. The fake publishes a valid lock and beacon after a controlled
+# slow start, so this tests the arm's process-level confirmation boundary rather
+# than a helper's implementation details.
+install_slow_beacon_arm() {  # <home>
+  local home=$1
+  mkdir -p "$home/bin"
+  cp "$ROOT/bin/fm-watch-arm.sh" "$ROOT/bin/fm-wake-lib.sh" "$home/bin/"
+  cat > "$home/bin/fm-watch.sh" <<'SH'
+#!/usr/bin/env bash
+set -u
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$SCRIPT_DIR/fm-wake-lib.sh"
+sleep "${FM_FAKE_BEACON_DELAY:-12}"
+mkdir -p "$STATE/.watch.lock"
+printf '%s\n' "$$" > "$STATE/.watch.lock/pid"
+printf '%s\n' "$FM_HOME" > "$STATE/.watch.lock/fm-home"
+printf '%s\n' "$SCRIPT_DIR/fm-watch.sh" > "$STATE/.watch.lock/watcher-path"
+fm_pid_identity "$$" > "$STATE/.watch.lock/pid-identity"
+touch "$STATE/.last-watcher-beat"
+while :; do sleep 1; done
+SH
+  chmod +x "$home/bin/fm-watch-arm.sh" "$home/bin/fm-watch.sh"
+  printf '%s\n' "$home/bin/fm-watch-arm.sh"
+}
+
+test_load_scaled_confirmation_waits_for_slow_beacon() {
+  local dir home state fakebin arm armout armpid started i
+  dir=$(make_case load-scaled-slow-beacon)
+  home="$dir/home"
+  state="$dir/state"
+  fakebin="$dir/fakebin"
+  armout="$dir/arm.out"
+  arm=$(install_slow_beacon_arm "$home")
+  cat > "$fakebin/uptime" <<'SH'
+#!/usr/bin/env bash
+printf 'load averages: %s 0.00 0.00\n' "${FM_FAKE_UPTIME_LOAD:-0}"
+SH
+  chmod +x "$fakebin/uptime"
+
+  # The legacy 10-second macOS default would kill this child before it reaches
+  # its 12-second beacon. A moderate synthetic load adds confirmation patience
+  # without relying on an extreme-load threshold.
+  started=$(date +%s)
+  PATH="$fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$state" \
+    FM_FAKE_UPTIME_LOAD=15 FM_FAKE_BEACON_DELAY=12 "$arm" > "$armout" 2>&1 &
+  armpid=$!
+  i=0
+  while [ "$i" -lt 350 ]; do
+    grep -q '^watcher: started pid=' "$armout" 2>/dev/null && break
+    is_live_non_zombie "$armpid" || break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  grep -q '^watcher: started pid=' "$armout" \
+    || fail "load-scaled arm did not confirm the delayed watcher: $(cat "$armout")"
+  [ $(( $(date +%s) - started )) -ge 12 ] \
+    || fail "slow watcher reached confirmation before its controlled beacon delay"
+  kill -TERM "$armpid" 2>/dev/null || true
+  wait "$armpid" 2>/dev/null || true
+  pass "watch-arm: moderate load extends confirmation past a slow initial beacon"
+}
+
 sha256_file() {  # <path>
   if command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$1" | awk '{print $1}'
@@ -1090,6 +1153,7 @@ test_reaper_stops_a_tracked_watcher() {
 
 test_attached_arm_reports_the_delivered_wake
 test_attached_arm_reports_the_delivered_wake_after_drain
+test_load_scaled_confirmation_waits_for_slow_beacon
 test_arm_refuses_an_unusable_launch_confirm_window
 test_arm_refuses_a_disposable_validation_checkout
 test_watcher_exits_when_its_state_directory_is_removed

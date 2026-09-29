@@ -22,6 +22,18 @@ ln -s /bin/bash "$FAKEBIN/claude"
 FAKE_CLAUDE="$FAKEBIN/claude"
 export FAKE_CLAUDE
 
+# A test selects a deterministic observed load through FM_FAKE_UPTIME_LOAD;
+# every other case preserves the host's real uptime output.
+cat > "$FAKEBIN/uptime" <<'SH'
+#!/usr/bin/env bash
+if [ -n "${FM_FAKE_UPTIME_LOAD:-}" ]; then
+  printf 'load averages: %s 0.00 0.00\n' "$FM_FAKE_UPTIME_LOAD"
+else
+  exec /usr/bin/uptime "$@"
+fi
+SH
+chmod +x "$FAKEBIN/uptime"
+
 # Copy the hook and its sourced dependencies into a fixture checkout.
 install_autoarm_scripts() {
   local dir=$1
@@ -97,6 +109,7 @@ if [ -n "${FM_WATCH_PREDECESSOR_ARM_PID:-}" ]; then
     printf 'watcher: FAILED - no live watcher with a fresh beacon\n'
     exit 1
   fi
+  sleep "${FM_FAKE_SUCCESSOR_DELAY:-0}"
   printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
   while [ -e "$FM_HOME/state/successor-park" ]; do sleep 0.05; done
   exit 0
@@ -545,6 +558,24 @@ test_unconfirmed_handling_successor_still_rewakes() {
   assert_contains "$out" "watcher: FAILED - no live watcher with a fresh beacon" "the rewake must carry the successor's own failure line"
   [ "$(wc -l < "$dir/state/successor-ran" | tr -d ' ')" -eq 1 ] || fail "the failed successor must not be retried inside the rewake path"
   pass "auto-arm: an unconfirmed handling successor is reported in the rewake instead of blocking it"
+}
+
+test_load_scaled_successor_wait_matches_the_arm() {
+  local dir out status
+  dir=$(make_primary_dir "$TMP_ROOT/load-scaled-successor")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" actionable
+
+  # The legacy arm default expires before this delayed successor can report, and
+  # its unrelated 30-second observer budget could then contradict that failure.
+  # A moderate observed load gives the arm and its observer the same 25-second
+  # budget, so the original actionable wake is handed over with coverage intact.
+  out=$(FM_FAKE_UPTIME_LOAD=15 FM_FAKE_SUCCESSOR_DELAY=12 run_autoarm "$dir" 2>/dev/null); status=$?
+  expect_code 2 "$status" "a delayed but confirmed successor must still rewake"
+  assert_not_contains "$out" "did not confirm a live watcher" "the shared load-scaled successor budget reported a false uncovered turn"
+  [ "$(wc -l < "$dir/state/successor-ran" | tr -d ' ')" -eq 1 ] \
+    || fail "the delayed successor was not started exactly once"
+  pass "auto-arm: the successor observer shares the arm's load-scaled confirmation budget"
 }
 
 test_failed_close_rewakes_with_failure_banner() {
@@ -1562,6 +1593,7 @@ test_actionable_close_rewakes_with_reason
 test_actionable_close_with_live_successor_rewakes_once
 test_attached_cycle_end_starts_handling_successor
 test_unconfirmed_handling_successor_still_rewakes
+test_load_scaled_successor_wait_matches_the_arm
 test_failed_close_rewakes_with_failure_banner
 test_failed_cycles_notify_once_and_keep_retrying
 test_failure_notice_marker_write_refuses_delivery_and_retries

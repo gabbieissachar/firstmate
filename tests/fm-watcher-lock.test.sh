@@ -15,10 +15,9 @@ LIB="$ROOT/bin/fm-wake-lib.sh"
 
 # An arm only reports its typed failure after wait_for_healthy_successor has
 # spent the whole confirmation budget, so cases that wait for that failure must
-# outlast the largest production default (30s on MSYS, 10s elsewhere - see
-# ARM_CONFIRM_DEFAULT in bin/fm-watch-arm.sh). This is a ceiling spent only when
+# outlast the 120-second load-scaled production maximum. This is a ceiling spent only when
 # an arm genuinely fails to exit; a passing case returns as soon as it does.
-ARM_FAIL_EXIT_POLLS=400
+ARM_FAIL_EXIT_POLLS=1300
 
 TMP_ROOT=$(fm_test_tmproot fm-watcher-lock-tests)
 
@@ -1194,6 +1193,8 @@ test_arm_waits_for_peer_beacon_after_child_stands_down() {
   done
   grep -qF "watcher: attached pid=$peer" "$armout" || fail "arm did not wait for and attach to the peer watcher: $(cat "$armout")"
   ! grep -qF 'watcher: FAILED' "$armout" || fail "arm falsely reported FAILED during peer startup race"
+  grep -q "reason=attached.*successor=attached:$peer" "$state/.watch-cycle-exits.log" \
+    || fail "healthy child stand-down was not classified as attached: $(cat "$state/.watch-cycle-exits.log")"
   is_live_non_zombie "$armpid" || fail "arm exited while the peer was still healthy"
   # After the peer dies without a successor, the attached arm must fail loudly.
   kill "$peer" 2>/dev/null || true

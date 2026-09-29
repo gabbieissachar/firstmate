@@ -128,6 +128,43 @@ fm_poll_derived_grace() {
   printf '%s\n' "$derived"
 }
 
+# fm_arm_confirm_timeout
+#
+# The watcher arm needs more startup patience as this host's run queue grows.
+# A fixed short window turned a merely delayed initial beacon into an arm failure
+# on busy macOS hosts, which then spent the bounded auto-arm attempts thrashing.
+# An explicit positive FM_ARM_CONFIRM_TIMEOUT remains an operator override.
+# Otherwise start from the platform's normal cold-start budget, add the rounded-up
+# one-minute load average, and cap the result at 120 seconds. The cap keeps a
+# genuinely dead watcher loud within two default Claude attempts while no load
+# value acts as a cliff that changes the outcome from healthy to failed.
+fm_arm_confirm_timeout() {
+  local configured=${FM_ARM_CONFIRM_TIMEOUT:-} base=10 max=120 line load=0 whole fraction timeout
+  case "$configured" in
+    *[!0-9]*|0) configured= ;;
+  esac
+  if [ -n "$configured" ]; then
+    printf '%s\n' "$configured"
+    return 0
+  fi
+  case "${OSTYPE:-}" in
+    msys*|mingw*|cygwin*) base=30 ;;
+  esac
+  line=$(LC_ALL=C uptime 2>/dev/null || true)
+  if [[ $line =~ load[[:space:]]averages?:[[:space:]]*([0-9]+([.][0-9]+)?) ]]; then
+    load=${BASH_REMATCH[1]}
+    whole=${load%%.*}
+    fraction=${load#*.}
+    if [ "$fraction" != "$load" ] && [[ $fraction =~ [1-9] ]]; then
+      whole=$((whole + 1))
+    fi
+    load=$whole
+  fi
+  timeout=$((base + load))
+  [ "$timeout" -le "$max" ] || timeout=$max
+  printf '%s\n' "$timeout"
+}
+
 # fm_watcher_lock_unheld <state>
 # True when the watcher lock or its symlinked owner directory is absent, or when
 # the existing lock records no pid at all. Any non-empty pid remains held here;
