@@ -85,7 +85,7 @@ make_crewmate_worktree_dir() {
 run_autoarm() {
   local dir=$1 payload=${2:-'{"session_id":"sess-autoarm","stop_hook_active":false}'} rc=0
   printf '%s\n' "$payload" \
-    | FM_HOME="$dir" "$FAKE_CLAUDE" -c '
+    | FM_HOME="$dir" FM_WATCH_HANDLING_SUCCESSOR= FM_WATCH_PREDECESSOR_ARM_PID= "$FAKE_CLAUDE" -c '
         printf "%s\n" "$$" > "$FM_HOME/state/.lock"
         "$FM_HOME/bin/fm-claude-stop-autoarm.sh"
       ' 2>&1 || rc=$?
@@ -243,7 +243,7 @@ RUN_AUTOARM_BG_PID=
 run_autoarm_bg() {
   local dir=$1 out=$2
   printf '%s\n' '{"session_id":"sess-autoarm","stop_hook_active":false}' \
-    | FM_HOME="$dir" "$FAKE_CLAUDE" -c '
+    | FM_HOME="$dir" FM_WATCH_HANDLING_SUCCESSOR= FM_WATCH_PREDECESSOR_ARM_PID= "$FAKE_CLAUDE" -c '
         printf "%s\n" "$$" > "$FM_HOME/state/.lock"
         "$FM_HOME/bin/fm-claude-stop-autoarm.sh"
       ' > "$out" 2>&1 &
@@ -564,12 +564,11 @@ test_load_scaled_successor_wait_matches_the_arm() {
   local dir out status
   dir=$(make_primary_dir "$TMP_ROOT/load-scaled-successor")
   : > "$dir/state/task.meta"
-  write_arm_fixture "$dir" actionable
+  write_arm_fixture "$dir" attached-delivered
 
-  # The legacy arm default expires before this delayed successor can report, and
-  # its unrelated 30-second observer budget could then contradict that failure.
   # A moderate observed load gives the arm and its observer the same 25-second
-  # budget, so the original actionable wake is handed over with coverage intact.
+  # budget, so the attached cycle's actionable close is handed over with
+  # coverage intact.
   out=$(FM_FAKE_UPTIME_LOAD=15 FM_FAKE_SUCCESSOR_DELAY=12 run_autoarm "$dir" 2>/dev/null); status=$?
   expect_code 2 "$status" "a delayed but confirmed successor must still rewake"
   assert_not_contains "$out" "did not confirm a live watcher" "the shared load-scaled successor budget reported a false uncovered turn"
