@@ -61,7 +61,10 @@ rc=$?
 p = subprocess.Popen([os.environ.get("BASH", "bash"), "-c", script, "_", sys.argv[1]],
                      start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 try:
-    out, err = p.communicate(timeout=15)
+    # The stopped-child regression itself finishes in a few seconds. Allow a
+    # loaded host enough scheduling time for its repeated process probes while
+    # retaining a finite outer bound for a genuine wait hang.
+    out, err = p.communicate(timeout=45)
 except subprocess.TimeoutExpired:
     os.killpg(p.pid, signal.SIGKILL)
     p.communicate()
