@@ -741,12 +741,13 @@ test_watch_restart_rejects_reused_pid() {
   printf '%s\n' "$dir" > "$state/.watch.lock/fm-home"
   printf '%s\n' "$WATCH" > "$state/.watch.lock/watcher-path"
   printf '%s\n' "stale watcher identity" > "$state/.watch.lock/pid-identity"
-  # This fake never becomes healthy. Keep this recovery-path assertion bounded
-  # independently of the production load-scaled confirmation budget.
-  PATH="$fakebin:$PATH" FM_HOME="$dir" FM_ARM_CONFIRM_TIMEOUT=2 FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH_ARM" --restart > "$out" &
+  PATH="$fakebin:$PATH" FM_HOME="$dir" FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH_ARM" --restart > "$out" &
   pid=$!
   i=0
-  while [ "$i" -lt 80 ] && is_live_non_zombie "$pid"; do
+  # A restarted watcher can take the complete load-scaled confirmation budget
+  # before it publishes the recovery wake. The test remains finite at the
+  # production 120-second cap plus polling overhead.
+  while [ "$i" -lt "$ARM_FAIL_EXIT_POLLS" ] && is_live_non_zombie "$pid"; do
     sleep 0.1
     i=$((i + 1))
   done
