@@ -22,7 +22,7 @@ fm_live_gate default-on FM_LIVE_SECONDMATE_CONTEXT
 
 TMP_ROOT=$(fm_test_tmproot fm-secondmate-context-live)
 HOME_FIX="$TMP_ROOT/secondmate-home"
-FULL_ONLY='sub-supervisor internals; never touch'
+FULL_ONLY='- teardown -> cleanup.'
 TRIM_ONLY='Omitted from secondmate context'
 # One primary-only skill that must leave the list and one kept skill that must
 # stay; the control arms prove both are listed without the trim.

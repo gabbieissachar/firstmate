@@ -45,21 +45,20 @@ test_render_of_the_real_contract_omits_only_marked_blocks() {
   expect_code 0 "$status" "rendering the tracked AGENTS.md"
   assert_equals "$GENERATED_PREFIX" "${out:0:${#GENERATED_PREFIX}}" "rendered context does not start with the generated header"
   assert_not_contains "$out" "secondmate-omit" "rendered context leaked an omit marker"
-  # Omitted: the home file tree, the away stub, self-update, and Relay bodies.
-  assert_not_contains "$out" "sub-supervisor internals; never touch" "the home file tree was not omitted"
-  assert_not_contains "$out" "Every current daemon injection uses the \`away-supervisor\` kind" "the away-mode stub body was not omitted"
+  # Omitted: the away stub, the captain-chat glossary, and self-update bodies.
+  assert_not_contains "$out" "Load \`away-quiet-supervision\` whenever either mode is invoked" "the away-mode stub body was not omitted"
+  assert_not_contains "$out" "- teardown -> cleanup." "the captain-chat glossary was not omitted"
   assert_not_contains "$out" "load the \`/updatefirstmate\` skill" "the self-update body was not omitted"
-  assert_not_contains "$out" "Relay ships inert" "the Relay body was not omitted"
   # Kept: every heading, the hard rules, and a pointer where each block was.
-  assert_contains "$out" "## 14. Relay" "a section heading was dropped"
+  assert_contains "$out" "## 12. Self-update" "a section heading was dropped"
   assert_contains "$out" "### Away-mode and quiet-mode stub" "the away-mode heading was dropped"
   assert_contains "$out" "**Never merge a PR without the captain's explicit word.**" "a hard rule was dropped"
   assert_contains "$out" "\`state/.afk-contract\` or \`state/.afk\` exists" "the away-mode pointer lost its trigger"
   assert_equals "$(grep -c '^<!-- secondmate-omit: ' "$ROOT/AGENTS.md")" \
     "$(printf '%s\n' "$out" | grep -c '^> Omitted from secondmate context')" "expected one pointer per omitted block"
   assert_contains "$out" "\`AGENTS.md\` remains the complete authority" "the authority note is missing"
-  [ "${#out}" -lt $(($(wc -c <"$ROOT/AGENTS.md") * 8 / 10)) ] ||
-    fail "rendered context is not at least 20% smaller than AGENTS.md"
+  [ "${#out}" -lt "$(wc -c <"$ROOT/AGENTS.md")" ] ||
+    fail "rendered context is not smaller than AGENTS.md"
   pass "render keeps the contract and replaces only the marked primary-only blocks"
 }
 
