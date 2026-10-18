@@ -6,8 +6,8 @@
 # with what it needs.
 #
 # Usage: fm-rollover.sh tick
-#        fm-rollover.sh check <id>
-#        fm-rollover.sh roll <id>
+#        fm-rollover.sh check <id>|--primary
+#        fm-rollover.sh roll <id>|--primary
 #        fm-rollover.sh gate <id> --corr <corr-id> --handoff <path>
 #
 # tick   One pass over this home's sessions; bin/fm-watch.sh runs it detached
@@ -40,11 +40,11 @@
 #        read immediately: bin/fm-control.sh relaunch interrupts a busy agent,
 #        so never-mid-turn is this caller's job.
 #
-# Scope: Claude second mates, crewmates, and scouts of this home. This home's
-# own session (the primary, rollover step D, or a secondmate home's own
-# session, which its parent rolls), other harnesses (Pi and Codex are
-# deferred), and remote second mates (their busy-state and gauge records are
-# not readable here) are skipped with a logged reason.
+# Scope: Claude second mates, crewmates, and scouts of this home, and the
+# primary (below). A secondmate home's own session (its parent rolls it),
+# other harnesses (Pi and Codex are deferred), and remote second mates (their
+# busy-state and gauge records are not readable here) are skipped with a
+# logged reason. The id `primary` names the primary and is reserved.
 #
 # Eligibility, every item of which must hold:
 #   - the session's context is at or above `threshold` percent of its own
@@ -145,10 +145,36 @@
 # Its notice tells firstmate to hand it to stuck-crewmate-recovery and tell the
 # captain. Every other refusal leaves the agent running and says why.
 #
+# The primary (rollover step D): this home's own session, when this is not a
+# secondmate home, rolls by /clear in place through its own control plane,
+# bin/fm-primary-control.sh, whose header owns its record, identity checks,
+# quiet state, the governor charter's five compaction checks, and the clear.
+# It is judged only once registered there, and only under its own switch pair:
+# any config/rollover-primary-off stops it, and only a regular
+# config/rollover-primary-live makes it live (config/rollover-live never
+# covers it); config/rollover-off stops it too. Nothing in firstmate creates
+# config/rollover-primary-live. Its tunables are config/rollover lines for the
+# session id `primary`. Eligibility is the context and pacing checks above
+# plus `fm-primary-control.sh status`. A roll records the attempt, names the
+# pointer document in state/.pending-handoff (line 1, read by the digest, and
+# a `session=<old id>` line 2), and queues the request as a check: wake, so the
+# Stop-hook rewake delivers it at a turn boundary. It waits up to
+# FM_ROLLOVER_PRIMARY_ANSWER_WAIT for the primary's own answer (no answer: no
+# clear, and the notice tells firstmate to tell the captain, because the
+# primary has no supervisor of its own to recover it), then retries
+# `fm-primary-control.sh clear` while it reads not quiet yet, up to
+# FM_ROLLOVER_IDLE_WAIT. The pointer document goes in the one absolute
+# directory config/rollover-primary-handoff-dir names, default data/handoffs.
+# The successor is the same process under a new session id: the roll waits up
+# to FM_ROLLOVER_VERIFY_WAIT for that id in state/.lock-session with
+# state/.lock unchanged, rebinds the record, and removes the marker. An
+# unconfirmed successor keeps the marker until a later pass sees a new id.
+#
 # Environment knobs (seconds):
 #   FM_ROLLOVER_IDLE_WAIT    gate's wait for the ready answer and quiet state (600)
 #   FM_ROLLOVER_VERIFY_WAIT  wait for the successor's helm and its answer (1200)
 #   FM_ROLLOVER_ANSWER_WAIT  a worker's wait for its first correlated answer (900)
+#   FM_ROLLOVER_PRIMARY_ANSWER_WAIT  the primary's wait for its answer (1800)
 #   FM_ROLLOVER_POLL         poll interval for every wait (5)
 #   FM_SECONDMATE_PERSIST_WAIT bounds a second mate's answer (fm-secondmate-restart.sh)
 set -u
@@ -183,11 +209,14 @@ esac
 IDLE_WAIT=${FM_ROLLOVER_IDLE_WAIT:-600}
 VERIFY_WAIT=${FM_ROLLOVER_VERIFY_WAIT:-1200}
 ANSWER_WAIT=${FM_ROLLOVER_ANSWER_WAIT:-900}
+PRIMARY_ANSWER_WAIT=${FM_ROLLOVER_PRIMARY_ANSWER_WAIT:-1800}
 POLL=${FM_ROLLOVER_POLL:-5}
 case "$IDLE_WAIT" in ''|*[!0-9]*) IDLE_WAIT=600 ;; esac
 case "$VERIFY_WAIT" in ''|*[!0-9]*) VERIFY_WAIT=1200 ;; esac
 case "$ANSWER_WAIT" in ''|*[!0-9]*) ANSWER_WAIT=900 ;; esac
+case "$PRIMARY_ANSWER_WAIT" in ''|*[!0-9]*) PRIMARY_ANSWER_WAIT=1800 ;; esac
 case "$POLL" in ''|*[!0-9]*|0) POLL=5 ;; esac
+PCTL="$SCRIPT_DIR/fm-primary-control.sh"
 
 now() { date +%s; }
 
@@ -409,6 +438,9 @@ rv() { RV_CODE=$1; RV_DETAIL=$2; }
 judge_scope() {  # <id>
   local id=$1 meta="$STATE/$1.meta" kind harness wt
   RV_KIND='' RV_HOME='' RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY=''
+  if [ "$id" = primary ]; then
+    rv skip "the id primary is reserved for this home's own session"; return 1
+  fi
   if [ ! -f "$meta" ] || [ -L "$meta" ]; then
     rv skip "no task record for $id in this home"; return 1
   fi
@@ -447,11 +479,14 @@ judge_scope() {  # <id>
 }
 
 # The session the gauge reads for <id>: a second mate's from its home's
-# .lock-session, a worker's from its newest gauge record (fm-ctx-gauge.sh task).
+# .lock-session, the primary's from this home's, and a worker's from its newest
+# gauge record (fm-ctx-gauge.sh task).
 session_of() {  # <id>
   local sid
   if [ "$RV_KIND" = secondmate ]; then
     sid=$(sed -n '1p' "$RV_HOME/state/.lock-session" 2>/dev/null)
+  elif [ "$RV_KIND" = primary ]; then
+    sid=$(sed -n '1p' "$STATE/.lock-session" 2>/dev/null)
   else
     sid=$("$SCRIPT_DIR/fm-ctx-gauge.sh" task "$STATE" "$1" 2>/dev/null | jq -r '.session_id // empty' 2>/dev/null)
   fi
@@ -461,16 +496,15 @@ session_of() {  # <id>
 
 judge_context() {  # <id>
   local id=$1 threshold floor ctx src pct
-  if [ "$RV_KIND" = secondmate ]; then
-    threshold=$(conf_get threshold "$id" 35)
-  else
-    threshold=$(conf_get threshold "$id" 30)
-  fi
+  case "$RV_KIND" in
+    secondmate|primary) threshold=$(conf_get threshold "$id" 35) ;;
+    *) threshold=$(conf_get threshold "$id" 30) ;;
+  esac
   floor=$(conf_get floor "$id" 87000)
   if ! RV_SID=$(session_of "$id"); then
     RV_SID=
-    if [ "$RV_KIND" = secondmate ]; then
-      rv ineligible "its session id is unknown (no <home>/state/.lock-session)"
+    if [ "$RV_KIND" = secondmate ] || [ "$RV_KIND" = primary ]; then
+      rv ineligible "its session id is unknown (no state/.lock-session)"
     else
       rv ineligible "no gauge record names its session, so its context is unknown"
     fi
@@ -609,9 +643,97 @@ judge() {  # <id>
   return 0
 }
 
+# --- the primary -----------------------------------------------------------------
+
+primary_off() {
+  [ -e "$CONFIG/rollover-primary-off" ] || [ -L "$CONFIG/rollover-primary-off" ]
+}
+
+primary_live() {
+  [ -f "$CONFIG/rollover-primary-live" ] && [ ! -L "$CONFIG/rollover-primary-live" ]
+}
+
+# The directory for the primary's pointer documents: the one absolute,
+# existing directory config/rollover-primary-handoff-dir names, or
+# data/handoffs when that file is absent. Nonzero for a file naming no such
+# directory.
+primary_handoff_dir() {
+  local f="$CONFIG/rollover-primary-handoff-dir" d
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+    printf '%s' "$FM_HOME/data/handoffs"
+    return 0
+  fi
+  d=$(sed -e '/^[[:space:]]*#/d' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$f" 2>/dev/null | sed -n '/./{p;q;}')
+  case "$d" in /*) ;; *) return 1 ;; esac
+  [ -d "$d" ] || return 1
+  printf '%s' "$d"
+}
+
+# judge_primary fills RV_* for the primary as judge does for a mate.
+judge_primary() {
+  local out rc
+  RV_KIND=primary RV_HOME=$FM_HOME RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY=''
+  if [ ! -e "$STATE/.primary-control" ] && [ ! -L "$STATE/.primary-control" ]; then
+    rv skip "the primary is not registered for rollover; run bin/fm-primary-control.sh register from its own session"
+    return 1
+  fi
+  primary_handoff_dir >/dev/null \
+    || { rv ineligible "config/rollover-primary-handoff-dir names no existing absolute directory"; return 1; }
+  judge_context primary || return 1
+  judge_pacing primary || return 1
+  out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" "$PCTL" status 2>&1)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    out=$(printf '%s\n' "$out" | sed -n '/./{p;q;}')
+    rv ineligible "${out#*: }"
+    return 1
+  fi
+  rv eligible "context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), idle, nothing in flight"
+}
+
+# A roll whose successor was not confirmed leaves state/.pending-handoff for
+# the successor's digest. Once a new session holds the lock, its session start
+# has printed it, so the marker goes. Only a primary marker carries line 2.
+primary_marker_cleanup() {
+  local m="$STATE/.pending-handoff" old cur
+  [ -f "$m" ] && [ ! -L "$m" ] || return 0
+  old=$(sed -n 's/^session=//p' "$m" | sed -n '1p')
+  [ -n "$old" ] || return 0
+  roll_running && return 0
+  cur=$(sed -n '1p' "$STATE/.lock-session" 2>/dev/null)
+  [ -n "$cur" ] && [ "$cur" != "$old" ] || return 0
+  rm -f "$m"
+  rlog primary "session $cur took the helm after a clear; removed the pending-handoff marker"
+}
+
+# One pass for the primary; 0 only when it started a live roll.
+tick_primary() {
+  primary_marker_cleanup
+  if primary_off; then
+    rlog_verdict primary off "config/rollover-primary-off is present, so the primary is not rolled"
+    return 1
+  fi
+  judge_primary
+  if [ "$RV_CODE" != eligible ]; then
+    rlog_verdict primary "$RV_CODE" "$RV_DETAIL"
+    return 1
+  fi
+  if ! primary_live; then
+    rlog_verdict primary dry-run "would roll: $RV_DETAIL; it would be asked through the wake queue for its pointer document and the whole stow, and /clear typed into its pane after its own answer and the five compaction checks; nothing was sent or typed"
+    return 1
+  fi
+  if roll_running; then
+    rlog_verdict primary waiting "eligible, but another roll in this home is under way"
+    return 1
+  fi
+  rlog_verdict primary rolling "starting a live roll: $RV_DETAIL"
+  start_roll --primary
+  return 0
+}
+
 # --- tick ----------------------------------------------------------------------
 
-start_roll() {  # <id>
+start_roll() {  # <id>|--primary
   local monitor_was_on=0
   case $- in *m*) monitor_was_on=1 ;; esac
   # Its own process group and nohup, so the roll outlives this pass and the
@@ -636,12 +758,10 @@ cmd_tick() {
   fi
   rlog_verdict home on "$(live_summary)"
   own=$(sed -n '1p' "$STATE/.lock-session" 2>/dev/null)
-  if [ -n "$own" ]; then
-    if [ -f "$FM_HOME/.fm-secondmate-home" ]; then
-      rlog_verdict self skip "this secondmate home's own session is rolled by its parent home"
-    else
-      rlog_verdict self skip "the primary session is rolled by hand until rollover step D"
-    fi
+  if [ -f "$FM_HOME/.fm-secondmate-home" ]; then
+    [ -z "$own" ] || rlog_verdict self skip "this secondmate home's own session is rolled by its parent home"
+  elif tick_primary; then
+    started=1
   fi
   for meta in "$STATE"/*.meta; do
     [ -f "$meta" ] || continue
@@ -673,8 +793,21 @@ cmd_tick() {
   return 0
 }
 
-cmd_check() {  # <id>
+cmd_check() {  # <id>|--primary
   local id=${1:-}
+  if [ "$id" = --primary ]; then
+    if off_switch; then echo "off: config/rollover-off is present"; exit 1; fi
+    if primary_off; then echo "off: config/rollover-primary-off is present"; exit 1; fi
+    conf_load || { echo "config-error: $CONF_ERR"; exit 1; }
+    judge_primary
+    if [ "$RV_CODE" = eligible ] && ! primary_live; then
+      printf 'eligible: %s (dry-run: config/rollover-primary-live is absent)\n' "$RV_DETAIL"
+    else
+      printf '%s: %s\n' "$RV_CODE" "$RV_DETAIL"
+    fi
+    [ "$RV_CODE" = eligible ]
+    exit
+  fi
   case "$id" in ''|*[!A-Za-z0-9._-]*) echo "error: check needs a task id" >&2; exit 2 ;; esac
   if off_switch; then echo "off: config/rollover-off is present"; exit 1; fi
   conf_load || { echo "config-error: $CONF_ERR"; exit 1; }
@@ -1030,8 +1163,9 @@ roll_worker() {  # <id>
   verify_worker "$id" "$old_sid" "$ROLL_DOC" "$restart_at"
 }
 
-cmd_roll() {  # <id>
+cmd_roll() {  # <id>|--primary
   local id=${1:-} reason new_tokens old_sid pct tokens window
+  [ "$id" != --primary ] || cmd_roll_primary
   case "$id" in ''|*[!A-Za-z0-9._-]*) echo "error: roll needs a task id" >&2; exit 2 ;; esac
   roll_lock_take || { rlog "$id" "roll not started: another roll in this home is under way"; exit 0; }
   trap roll_lock_release EXIT
@@ -1078,6 +1212,165 @@ cmd_roll() {  # <id>
   rm -f "$RDIR/$id.verdict"
   fm_wake_append check "rollover-$id-$ROLL_START" "$(one_line "$reason")" \
     || rlog "$id" "the captain notice could not be queued: $reason"
+}
+
+# The successor of a /clear is the same process under a new session id. Wait
+# for that id in state/.lock-session with state/.lock still naming the
+# registered process, then rebind the record to it. Fills VERIFY,
+# VERIFY_DETAIL, and NEW_SID.
+verify_primary() {  # <old-sid> <registered-pid>
+  local deadline sid lockpid out
+  deadline=$(( $(now) + VERIFY_WAIT ))
+  VERIFY=fail NEW_SID=''
+  while :; do
+    sid=$(sed -n '1p' "$STATE/.lock-session" 2>/dev/null)
+    lockpid=$(cat "$STATE/.lock" 2>/dev/null || true)
+    case "$sid" in ''|*[!A-Za-z0-9_-]*) sid= ;; esac
+    if [ -n "$sid" ] && [ "$sid" != "$1" ]; then
+      if [ "$lockpid" != "$2" ]; then
+        VERIFY_DETAIL="process ${lockpid:-none}, not the registered $2, holds the lock after the clear"
+        return
+      fi
+      NEW_SID=$sid
+      break
+    fi
+    [ "$(now)" -lt "$deadline" ] || {
+      VERIFY_DETAIL="no new session took the helm within ${VERIFY_WAIT}s; state/.pending-handoff stays for the successor's session start"
+      return
+    }
+    sleep "$POLL"
+  done
+  if ! out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" "$PCTL" rebind 2>&1); then
+    VERIFY_DETAIL="session $NEW_SID took the helm, but the record could not be rebound to it: $(one_line "$out")"
+    return
+  fi
+  VERIFY=pass
+  VERIFY_DETAIL="session $NEW_SID took the helm in the same process, and the record now names it"
+}
+
+cmd_roll_primary() {
+  local id=primary hdir stamp handoff marker tmp start corr wake out rc verb outcome detail reason
+  local old_sid pct tokens window regpid deadline new_tokens
+  roll_lock_take || { rlog "$id" "roll not started: another roll in this home is under way"; exit 0; }
+  trap roll_lock_release EXIT
+  if off_switch; then rlog "$id" "roll not started: config/rollover-off is present"; exit 0; fi
+  if primary_off; then rlog "$id" "roll not started: config/rollover-primary-off is present"; exit 0; fi
+  conf_load || { rlog "$id" "roll not started: $CONF_ERR"; exit 1; }
+  if ! primary_live; then rlog "$id" "roll not started: config/rollover-primary-live is absent (dry-run)"; exit 0; fi
+  judge_primary
+  [ "$RV_CODE" = eligible ] || { rlog "$id" "roll not started: $RV_DETAIL"; exit 0; }
+  old_sid=$RV_SID pct=$RV_PCT tokens=$RV_TOKENS window=$RV_WINDOW
+  regpid=$(fm_meta_get "$STATE/.primary-control" lock_pid)
+  hdir=$(primary_handoff_dir) || { rlog "$id" "roll not started: config/rollover-primary-handoff-dir names no existing absolute directory"; exit 1; }
+  # Only firstmate's own default directory is created; a configured one must
+  # already exist.
+  [ -d "$hdir" ] || mkdir -p "$hdir" || { rlog "$id" "roll not started: cannot create $hdir"; exit 1; }
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  handoff="$hdir/firstmate-rollover-$stamp.md"
+  marker="$STATE/.pending-handoff"
+  corr="p$(date +%s)$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  record_attempt "$id" || { rlog "$id" "roll not started: its attempt ledger is unwritable"; exit 1; }
+  # Published by rename before the request, as for a mate: the digest prints
+  # line 1 only once the document exists, and line 2 lets a later pass remove
+  # the marker once a new session holds the lock.
+  if ! tmp=$(mktemp "$STATE/.pending-handoff.XXXXXX") \
+    || ! printf '%s\nsession=%s\n' "$handoff" "$old_sid" > "$tmp" || ! mv -f "$tmp" "$marker"; then
+    rm -f "${tmp:-}"
+    rlog "$id" "roll not started: cannot write $marker"
+    exit 1
+  fi
+  start=$(now)
+  if ! wake=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    "$PCTL" request --corr "$corr" --handoff "$handoff" --percent "$pct" 2>&1); then
+    rm -f "$marker"
+    rlog "$id" "roll not started: the request could not be recorded: $(one_line "$wake")"
+    exit 1
+  fi
+  if ! fm_wake_append check "rollover-primary-request-$corr" "$(one_line "$wake")"; then
+    rm -f "$marker"
+    rlog "$id" "roll not started: the request wake could not be queued"
+    exit 1
+  fi
+  rlog "$id" "roll started at ${pct}% ($tokens of $window tokens, session $old_sid): request $corr queued for its pointer document at $handoff and the whole stow"
+  outcome='' detail=''
+  deadline=$(( $(now) + PRIMARY_ANSWER_WAIT ))
+  while :; do
+    if off_switch || primary_off; then outcome=held detail="an off switch appeared before the clear"; break; fi
+    if [ "$(fm_meta_get "$RDIR/.primary.answer" corr)" = "$corr" ]; then
+      verb=$(fm_meta_get "$RDIR/.primary.answer" verb)
+      case "$verb" in
+        done) break ;;
+        *) outcome=held detail="it answered $verb: $(fm_meta_get "$RDIR/.primary.answer" note)"; break ;;
+      esac
+    fi
+    if [ "$(now)" -ge "$deadline" ]; then
+      outcome=unanswered detail="no answer to request $corr within ${PRIMARY_ANSWER_WAIT}s"
+      break
+    fi
+    sleep "$POLL"
+  done
+  if [ -z "$outcome" ]; then
+    rlog "$id" "answered done; waiting for the five compaction checks and a quiet pane before the clear"
+    deadline=$(( $(now) + IDLE_WAIT ))
+    while :; do
+      out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+        "$PCTL" clear --corr "$corr" --handoff "$handoff" 2>&1)
+      rc=$?
+      out=$(printf '%s\n' "$out" | sed -n '/./{p;q;}')
+      case "$rc" in
+        0) outcome=cleared detail=$out; break ;;
+        3)
+          if [ "$(now)" -ge "$deadline" ]; then
+            outcome=held detail="after its answer, ${out#*: } (waited ${IDLE_WAIT}s)"
+            break
+          fi
+          sleep "$POLL"
+          ;;
+        4) outcome=failed detail=$out; break ;;
+        *) outcome=held detail=$out; break ;;
+      esac
+    done
+  fi
+  VERIFY=skipped VERIFY_DETAIL='' NEW_SID=''
+  case "$outcome" in
+    cleared)
+      rlog "$id" "cleared; waiting for the successor to take the helm"
+      verify_primary "$old_sid" "$regpid"
+      if [ "$VERIFY" = pass ]; then
+        rm -f "$marker"
+        reason="check: rollover primary cleared at ${pct}% of its context ($tokens of $window tokens) and its successor took the helm - give the captain a one-line notice"
+      else
+        reason="check: rollover primary cleared at ${pct}% of its context, but its successor is not confirmed - if this session has not run its session start, run it, read the pointer document state/.pending-handoff names, and tell the captain"
+      fi
+      ;;
+    unanswered)
+      rm -f "$marker"
+      reason="check: rollover primary not cleared: it did not answer the pointer-document request in time - tell the captain, because no other session can recover the primary"
+      ;;
+    held)
+      rm -f "$marker"
+      reason="check: rollover primary not cleared: held before the clear, with the session left as it was - the reason is the last state/rollover/audit.log record; give the captain a one-line notice"
+      ;;
+    *)
+      # The clear may have landed unconfirmed: a new session in the same
+      # process still takes the helm and is rebound, and the marker stays
+      # for it otherwise.
+      outcome=failed
+      verify_primary "$old_sid" "$regpid"
+      [ "$VERIFY" != pass ] || rm -f "$marker"
+      reason="check: rollover primary: /clear was typed but its submit was not confirmed - inspect the primary's pane, read the last state/rollover/audit.log record, and tell the captain"
+      ;;
+  esac
+  new_tokens=-
+  [ -z "$NEW_SID" ] || new_tokens=$("$SCRIPT_DIR/fm-ctx-gauge.sh" session "$STATE" "$NEW_SID" 2>/dev/null | jq -r '.input_tokens // "-"' 2>/dev/null)
+  printf 'ts=%s id=%s outcome=%s verify=%s pct=%s tokens=%s window=%s old_session=%s new_session=%s new_tokens=%s secs=%s handoff=%s detail=%s\n' \
+    "$(now)" "$id" "$outcome" "$VERIFY" "$pct" "$tokens" "$window" "$old_sid" "${NEW_SID:--}" "${new_tokens:--}" \
+    "$(( $(now) - start ))" "$handoff" "$(one_line "${VERIFY_DETAIL:-$detail}")" >> "$RDIR/audit.log"
+  rlog "$id" "roll ended: $outcome, successor check $VERIFY: $(one_line "${VERIFY_DETAIL:-$detail}")"
+  rm -f "$RDIR/$id.verdict"
+  fm_wake_append check "rollover-$id-$start" "$(one_line "$reason")" \
+    || rlog "$id" "the captain notice could not be queued: $reason"
+  exit 0
 }
 
 cmd=$1

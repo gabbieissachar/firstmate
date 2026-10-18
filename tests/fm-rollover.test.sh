@@ -355,7 +355,7 @@ test_tick_scope_switches_and_dry_run() {
   log=$(cat "$dir/home/state/rollover/log")
   assert_contains "$log" "home on: " "the pass should log its mode"
   assert_contains "$log" "dry-run: config/rollover-live is absent" "the default must be dry-run"
-  assert_contains "$log" "self skip: the primary session is rolled by hand until rollover step D" "the primary must be skipped by name"
+  assert_contains "$log" "primary skip: the primary is not registered for rollover" "an unregistered primary must be skipped by name"
   assert_contains "$log" "c9 ineligible: its record names no existing worktree" "a crewmate must be judged by the worker rules"
   assert_contains "$log" "sm2 skip: only Claude sessions roll for now; 'pi' is deferred" "a Pi mate must be skipped by name"
   assert_contains "$log" "sm1 dry-run: would roll: context 40%" "an eligible mate must be logged with what a roll would do"

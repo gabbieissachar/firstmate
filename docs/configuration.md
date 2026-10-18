@@ -807,7 +807,7 @@ The skill text owns the marker spelling, the tick order, and the reinforcement r
 
 When a Claude second mate's, crewmate's, or scout's context passes a threshold of its own window, the watcher can ask it to persist what it holds only in conversation, restart it, and check its successor.
 `bin/fm-watch.sh` runs one detached `bin/fm-rollover.sh tick` pass every `FM_ROLLOVER_SECS`, and that script's header owns the eligibility list, the requests, the successor checks, and the record formats.
-Only local Claude sessions roll today; this home's own session, other harnesses, and remote second mates are skipped with a logged reason.
+Local Claude sessions roll, and so does this home's own Claude session once it is registered, under its own switches ("The primary session" below); other harnesses and remote second mates are skipped with a logged reason.
 
 ### Dry-run, live rolling, and the off switch
 
@@ -850,6 +850,20 @@ The optional local, gitignored `config/rollover` file holds one tunable per line
 An attempt is any roll that sent its request, restarted or not, because writing everything down is the cost.
 Blank lines and lines starting with `#` are skipped, and any other malformed line stops every roll until it is fixed.
 None of the four files is inherited by secondmate homes.
+
+### The primary session
+
+The primary, the captain's own Claude session in a home that is not a secondmate home, rolls in place: it is asked for its pointer document and the whole `/stow` through the wake queue, so the request lands at a turn boundary, and after its own answer firstmate types `/clear` into its pane.
+`bin/fm-primary-control.sh` is its control plane, and its header owns the record, the pane-identity checks, the quiet-state checks, the governor charter's five compaction checks, and the clear itself.
+The primary is judged only after it runs `bin/fm-primary-control.sh register` from its own Claude session in a Herdr pane, and its Claude settings need the entries `bin/fm-primary-control.sh wiring` prints: its busy-state hooks, the context gauge, and a session-start entry so the successor's digest names the pointer document on its first line.
+It has its own switch pair, because typing into the captain's own pane has the highest blast radius.
+Any `config/rollover-primary-off` stops every primary roll, and so does `config/rollover-off`.
+Only a regular `config/rollover-primary-live` makes the primary live; neither `config/rollover-live` nor `config/rollover-crew-live` covers it, and firstmate never creates `config/rollover-primary-live`.
+Without it a pass only logs what it would do, and `bin/fm-rollover.sh check --primary` prints the verdict.
+The optional `config/rollover-primary-handoff-dir` names one absolute, existing directory for the primary's pointer documents; without it they go to `data/handoffs/`.
+Its tunables are `config/rollover` lines for the session id `primary`, which is reserved.
+A primary that never answers is not cleared, and the notice asks firstmate to tell the captain.
+None of these files is inherited by secondmate homes.
 
 ## Secondmate routes (data/secondmates.md)
 
