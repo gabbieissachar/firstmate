@@ -6,7 +6,8 @@
 # strictly formatted positive decimal value followed by one newline.  The
 # locked primary bootstrap owns first materialization.  This library owns safe
 # parsing, default publication, and the portable prompt-memory estimate used by
-# bin/fm-startup-memory-budget.sh and the internal /stow skill.
+# bin/fm-startup-memory-budget.sh and the internal /stow skill, plus the
+# header-only data/learnings.md every secondmate seed path publishes.
 
 FM_STARTUP_MEMORY_BUDGET_FILE="startup-memory-budget"
 FM_STARTUP_MEMORY_BUDGET_DEFAULT="7500"
@@ -15,6 +16,7 @@ FM_STARTUP_MEMORY_BUDGET_VALUE=""
 FM_STARTUP_MEMORY_MEASURE_BYTES=""
 FM_STARTUP_MEMORY_MEASURE_TOKENS=""
 FM_STARTUP_MEMORY_MEASURE_PRESENCE=""
+FM_STARTUP_MEMORY_SEED_RESULT=""
 
 fm_startup_memory_budget_fail() {
   FM_STARTUP_MEMORY_BUDGET_ERROR=$1
@@ -221,4 +223,55 @@ fm_startup_memory_decimal_le() {
   fi
   [ "$left" = "$right" ] && return 0
   [[ "$left" < "$right" ]]
+}
+
+# fm_startup_memory_seed_learnings <data-dir> <secondmate-id>
+# Gives a seeded secondmate home its own data/learnings.md without inventing
+# content: when the file is absent it publishes only the stow scheme pointer and
+# a title, so the home's own sessions and its /stow pass curate real entries
+# into it against that home's budget.  An existing ordinary file is the home's
+# memory and is never read, rewritten, or replaced.  Sets
+# FM_STARTUP_MEMORY_SEED_RESULT to "created" or "kept"; a symlinked or
+# non-regular artifact, or an unsafe data directory, is an error.
+# shellcheck disable=SC2034 # Public seed result consumed by the caller after sourcing.
+fm_startup_memory_seed_learnings() {
+  local data_dir=$1 id=$2 path tmp
+  FM_STARTUP_MEMORY_SEED_RESULT=""
+  if [ -L "$data_dir" ] || [ ! -d "$data_dir" ]; then
+    fm_startup_memory_budget_fail "data directory is not an ordinary directory: $data_dir"
+    return 1
+  fi
+  path="$data_dir/learnings.md"
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    if [ -L "$path" ] || [ ! -f "$path" ]; then
+      fm_startup_memory_budget_fail "memory file is not an ordinary regular file: $path"
+      return 1
+    fi
+    FM_STARTUP_MEMORY_SEED_RESULT=kept
+    return 0
+  fi
+
+  tmp=$(umask 077; mktemp "$data_dir/.learnings.md.XXXXXX" 2>/dev/null) || {
+    fm_startup_memory_budget_fail "could not create learnings temporary file"
+    return 1
+  }
+  if ! printf '<!-- memory tiers: see the stow skill -->\n\n# Learnings (%s home)\n' "$id" > "$tmp"; then
+    rm -f "$tmp"
+    fm_startup_memory_budget_fail "could not write learnings file"
+    return 1
+  fi
+  # link(2) gives no-clobber publication, as for the budget default above.
+  if ln "$tmp" "$path" 2>/dev/null; then
+    rm -f "$tmp"
+    FM_STARTUP_MEMORY_SEED_RESULT=created
+    return 0
+  fi
+  rm -f "$tmp"
+  # A concurrent writer won the name: keep its file only if it is ordinary.
+  if [ -f "$path" ] && [ ! -L "$path" ]; then
+    FM_STARTUP_MEMORY_SEED_RESULT=kept
+    return 0
+  fi
+  fm_startup_memory_budget_fail "could not publish learnings file: $path"
+  return 1
 }

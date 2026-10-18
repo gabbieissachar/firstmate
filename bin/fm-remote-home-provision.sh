@@ -12,7 +12,9 @@
 # directory beside the absent home and installed by rename once complete, so
 # cleanup of the public home cannot remove a live clone's destination. Project
 # origins are cloned on this host, the project registry and charter are
-# published, the durable .fm-secondmate-parent record names this home's route to its parent as
+# published, a home with no data/learnings.md gets the header-only one
+# bin/fm-startup-memory-budget-lib.sh publishes (an existing file is never
+# touched), the durable .fm-secondmate-parent record names this home's route to its parent as
 # "remote" - read by bin/fm-teardown.sh's cleanup gate so a delegated public
 # reply promise, which the subsystem can only carry on the parent's own
 # filesystem, is never mistaken for one this child could hold - and the
@@ -28,6 +30,8 @@ MAX_MANIFEST_BYTES=1048576
 
 # shellcheck source=bin/fm-project-origin-lib.sh
 . "$SCRIPT_DIR/fm-project-origin-lib.sh"
+# shellcheck source=bin/fm-startup-memory-budget-lib.sh
+. "$SCRIPT_DIR/fm-startup-memory-budget-lib.sh"
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
 
@@ -49,6 +53,7 @@ safe_id() { case "$1" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac; }
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/fm-remote-provision.XXXXXX") || die "cannot create provisioning state"
 CREATED_HOME=0
 CREATED_BACKLOG=0
+CREATED_LEARNINGS=0
 EXISTING_HOME=0
 PUBLISHED=0
 PROVISION_LOCK=
@@ -87,6 +92,7 @@ rollback() {
       restore_owned_file .fm-secondmate-home || true
       restore_owned_file .fm-secondmate-parent || true
       [ "$CREATED_BACKLOG" -eq 0 ] || rm -f -- "$FM_HOME/data/backlog.md"
+      [ "$CREATED_LEARNINGS" -eq 0 ] || rm -f -- "$FM_HOME/data/learnings.md"
     fi
   fi
   release_provision_lock
@@ -216,6 +222,9 @@ else
   printf '## In flight\n\n## Queued\n\n## Done\n' > "$FM_HOME/data/backlog.md"
   CREATED_BACKLOG=1
 fi
+fm_startup_memory_seed_learnings "$FM_HOME/data" "$ID" \
+  || die "cannot seed remote learnings - $FM_STARTUP_MEMORY_BUDGET_ERROR"
+[ "$FM_STARTUP_MEMORY_SEED_RESULT" != created ] || CREATED_LEARNINGS=1
 
 PROJECT_REG="$TMP/projects.md"
 : > "$PROJECT_REG"

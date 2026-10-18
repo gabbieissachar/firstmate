@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Behavioral coverage for the visible startup-memory budget, its safe parser,
-# accounting command, primary-to-secondmate convergence, and exact reread bytes.
+# accounting command, primary-to-secondmate convergence, exact reread bytes, and
+# the header-only data/learnings.md both secondmate seed paths publish.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -326,9 +327,129 @@ test_primary_budget_converges_with_exact_reread_and_safe_failures() {
   pass "budget propagation converges through config push with exact rereads, absence, and safe rejection"
 }
 
+# A minimal Firstmate checkout is enough for both seed paths to accept an
+# existing home without cloning the whole repository.
+make_minimal_home() {
+  mkdir -p "$1/bin"
+  printf '%s\n' '# Firstmate test home' > "$1/AGENTS.md"
+}
+
+# A fake mv that refuses only the parent-binding publication, so a seed fails
+# after it has written data/learnings.md and must roll that write back.
+make_failing_parent_mv() {
+  local fakebin
+  fakebin=$(fm_fakebin "$1")
+  cat > "$fakebin/mv" <<'SH'
+#!/usr/bin/env bash
+case "${!#}" in
+  */.fm-secondmate-parent) exit 1 ;;
+esac
+exec "$FM_TEST_REAL_MV" "$@"
+SH
+  chmod +x "$fakebin/mv"
+  printf '%s\n' "$fakebin"
+}
+
+seed_local() {  # <primary-home> <secondmate-home> [extra env...]
+  local home=$1 sub=$2
+  shift 2
+  env "$@" FM_HOME="$home" FM_SECONDMATE_CHARTER='memory seeding charter' \
+    FM_SECONDMATE_SCOPE='memory seeding scope' "$ROOT/bin/fm-home-seed.sh" mem "$sub" --no-projects
+}
+
+test_local_seed_publishes_header_only_learnings_within_budget() {
+  local world="$TMP_ROOT/local-seed" home sub expected out curated fakebin rc outside
+  home="$world/primary"
+  sub="$world/mem-home"
+  mkdir -p "$home/data" "$home/state" "$home/projects"
+  make_minimal_home "$sub"
+
+  seed_local "$home" "$sub" >/dev/null || fail "project-less seed failed"
+  expected=$(printf '%s\n\n%s' '<!-- memory tiers: see the stow skill -->' '# Learnings (mem home)')
+  [ "$(<"$sub/data/learnings.md")" = "$expected" ] \
+    || fail "seed did not publish the header-only learnings file: $(<"$sub/data/learnings.md")"
+
+  # Inheritance delivers the budget and shared preferences at launch; account
+  # for the seeded home exactly as its own /stow pass will.
+  printf '7500\n' > "$sub/config/startup-memory-budget"
+  printf 'shared preference\n' > "$sub/data/captain-shared.md"
+  out=$(FM_HOME="$sub" "$BUDGET" report)
+  assert_contains "$out" 'role=secondmate' "seeded home was not accounted as a secondmate"
+  assert_contains "$out" 'file=data/learnings.md bytes=66 estimated_tokens=22 status=present' \
+    "seeded learnings file was not accounted as a small present file"
+  assert_contains "$out" 'budget_status=within-budget' "seeded home started over budget"
+
+  curated=$(printf '%s\n- A real home-local learning. <!--a:2026-10-19-->\n' "$expected")
+  printf '%s\n' "$curated" > "$sub/data/learnings.md"
+  seed_local "$home" "$sub" >/dev/null || fail "re-seeding the registered home failed"
+  [ "$(<"$sub/data/learnings.md")" = "$curated" ] || fail "re-seed rewrote an existing learnings file"
+
+  rm -f "$sub/data/learnings.md"
+  cp "$home/data/secondmates.md" "$world/secondmates.before"
+  fakebin=$(make_failing_parent_mv "$world/fail-mv")
+  set +e
+  seed_local "$home" "$sub" "PATH=$fakebin:$PATH" "FM_TEST_REAL_MV=$(command -v mv)" >/dev/null 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "seed succeeded although parent-binding publication failed"
+  assert_absent "$sub/data/learnings.md" "failed seed left the learnings file it created"
+  cmp -s "$home/data/secondmates.md" "$world/secondmates.before" || fail "failed seed changed the registry"
+
+  outside="$world/outside-learnings"
+  printf 'outside\n' > "$outside"
+  ln -s "$outside" "$sub/data/learnings.md"
+  set +e
+  out=$(seed_local "$home" "$sub" 2>&1)
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "seed accepted a symlinked learnings file"
+  assert_contains "$out" 'secondmate leaf file must not be a symlink' "symlinked learnings refusal was not specific"
+  [ "$(<"$outside")" = outside ] || fail "symlinked learnings refusal changed its target"
+  pass "local seed publishes a header-only learnings file within budget, keeps an existing one, and rolls back"
+}
+
+provision_remote() {  # <home> <manifest> [extra env...]
+  local home=$1 manifest=$2
+  shift 2
+  env "$@" FM_HOME="$home" "$ROOT/bin/fm-remote-home-provision.sh" < "$manifest"
+}
+
+test_remote_provision_publishes_header_only_learnings() {
+  local world home manifest expected curated fakebin rc
+  mkdir -p "$TMP_ROOT/remote-seed"
+  world=$(cd "$TMP_ROOT/remote-seed" && pwd -P)
+  home="$world/remote-home"
+  manifest="$world/provision.manifest"
+  make_minimal_home "$home"
+  printf 'schema=fm-remote-home-provision.v1\nid_b64=%s\ncharter_b64=%s\nproject_count=0\n' \
+    "$(printf remote-mem | base64 | tr -d '\n')" \
+    "$(printf 'Remote memory seeding charter.\n' | base64 | tr -d '\n')" > "$manifest"
+
+  fakebin=$(make_failing_parent_mv "$world/fail-mv")
+  set +e
+  provision_remote "$home" "$manifest" "PATH=$fakebin:$PATH" "FM_TEST_REAL_MV=$(command -v mv)" >/dev/null 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "remote provisioning succeeded although parent-binding publication failed"
+  assert_absent "$home/data/learnings.md" "failed remote provisioning left the learnings file it created"
+
+  provision_remote "$home" "$manifest" >/dev/null || fail "remote provisioning failed"
+  expected=$(printf '%s\n\n%s' '<!-- memory tiers: see the stow skill -->' '# Learnings (remote-mem home)')
+  [ "$(<"$home/data/learnings.md")" = "$expected" ] \
+    || fail "remote provisioning did not publish the header-only learnings file"
+
+  curated=$(printf '%s\n- A real remote learning. <!--a:2026-10-19-->\n' "$expected")
+  printf '%s\n' "$curated" > "$home/data/learnings.md"
+  provision_remote "$home" "$manifest" >/dev/null || fail "re-provisioning the seeded remote home failed"
+  [ "$(<"$home/data/learnings.md")" = "$curated" ] || fail "re-provisioning rewrote an existing learnings file"
+  pass "remote provisioning publishes a header-only learnings file, keeps an existing one, and rolls back"
+}
+
 test_primary_bootstrap_materializes_visible_default
 test_safe_parser_rejects_ambiguous_and_unsafe_values
 test_budget_accounting_reports_all_three_files_and_safe_failure
 test_primary_budget_converges_with_exact_reread_and_safe_failures
+test_local_seed_publishes_header_only_learnings_within_budget
+test_remote_provision_publishes_header_only_learnings
 
 echo '# all fm-startup-memory-budget tests passed'
