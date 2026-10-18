@@ -14,7 +14,7 @@ A zero-token bash watcher (`bin/fm-watch.sh`) sleeps on the fleet, classifies de
 Actionable wakes include captain-relevant status signals, no-verb signals without positive evidence that their crew is still executing, authenticated check output such as PR merge polling or a Relay mention, stale panes whose crew is not provably working whether their status log looks terminal or non-terminal, provably-working stale panes that persist past `FM_STALE_ESCALATE_SECS` with no wait their own worker declared, no backlog captain hold on their task, no writes to their own task worktree, and - in a home that armed `config/wedge-defer-parked-gate` - no validation gate of their own awaiting an unanswered supervisor decision, declared external waits and attended captain-held transfers that remain declared past `FM_PAUSE_RESURFACE_SECS`, and heartbeat backstop hits.
 For an ordinary crew task, a wait is read from both of its records: the status line a worker declared, and the backlog hold `bin/fm-captain-hold.sh` recorded once firstmate handed the work to the captain.
 So a delivered ordinary crew task whose last line stays a `done` PR-ready line bounds repeated alarms from new pane hashes to the `FM_PAUSE_RESURFACE_SECS` cadence for the length of the captain's decision.
-The first hash still alarms, each new hash inside that window is absorbed, and a new hash after the window re-surfaces the hold; a terminal pane hash that never changes stays inert after its first alarm exactly as it did before this bound.
+The first hash still alarms, each new hash inside that window is absorbed, and a new hash after the window rechecks the hold through the [parked-wait wake gate](#parked-wait-wake-gate); a terminal pane hash that never changes stays inert after its first alarm exactly as it did before this bound.
 The throttle is scoped to both the current captain-call lifecycle and the status-log state, so releasing and re-holding the same task without a status append starts a fresh window whose first new hash alarms.
 A secondmate reaches the stale path only for a wait declared in its status line, so a hold recorded only in the backlog while its last line is `working:` or `done:` is outside this guard.
 Reaching that case would require consulting the backlog for windows the secondmate gate deliberately skips, putting backlog reads on the ordinary poll hot path this design preserves.
@@ -103,6 +103,7 @@ Live or inconclusive liveness remains fail-open at that initial surface, so a wo
 Its later sights are still held to that same bounded cadence rather than re-alarming on every pane-hash change, because the throttle is keyed to the declaration and not to the pane an idle parked worker keeps ticking.
 The pause path still never reads a secondmate's endpoint liveness - dead-or-missing recovery belongs to the dedicated liveness tick above - and a mate is admitted to that same cadence only to serve a status-declared wait's bounded re-surface, so a forgotten `paused:` declaration, or an attended `captain-held` declaration, cannot rot invisibly.
 Its initial normal-mode status signal still surfaces through the no-verb path, while a daemon-backed away posture self-handles that routine signal and owns later external-wait rechecks.
+For a parked wait those rechecks wake the supervisor only on a change or the backstop tick ([Parked-wait wake gate](#parked-wait-wake-gate)).
 Fresh stale panes use the same current-state read before trusting the status log, so an active run or a proven busy worker outranks an old captain-relevant status-log line left behind before validation.
 No-change heartbeats are also benign.
 Separately from heartbeat backoff and wedge handling, the watcher poll runs `bin/fm-inactive-reconcile.sh` on its own bounded cadence, while locked session start sends the same bounded local scan through `bin/fm-startup-network.sh`'s deferred worker so current-state reads never block the digest.
@@ -112,7 +113,7 @@ A secondmate home's terminal child ledger lines, PR registrations, captain holds
 Absorbed wakes advance their suppression markers, log to `state/.watch-triage.log`, and keep the watcher blocking without a queue record or LLM turn.
 Each `fm-wake-drain.sh` presentation runs the same liveness guard as the supervision scripts, so a lapsed watcher chain surfaces even on a turn that only handles queued wakes.
 Routine watcher polling, supervision no-ops, elapsed waiting time, and absorbed benign wakes stay silent.
-A declared external wait or an attended verified captain-held transfer trades that silence for one bounded recheck per pause window, naming the dependency or decision owner; while the away-posture record exists, captain-held work waits without rechecks and remains visible in the return brief.
+A declared external wait or an attended verified captain-held transfer trades that silence for one bounded recheck per pause window, naming the dependency or decision owner, which wakes the supervisor for a parked wait only on a change or the backstop tick ([Parked-wait wake gate](#parked-wait-wake-gate)); while the away-posture record exists, captain-held work waits without rechecks and remains visible in the return brief.
 Crew status files are append-only wake-event logs, not current-state fields.
 Because of that, a per-wake read of only the latest line can bury an earlier still-open `needs-decision`/`blocked` under later unrelated appends; `fm-wake-drain.sh` prints a separate, fleet-wide OPEN DECISIONS section on every presentation (including the empty-queue path session-start relies on), built through `fm-classify-lib.sh`'s cursor-backed incremental scan using the authoritative `status_open_decisions` fold semantics so the buried decision keeps surfacing until that fold closes it while each presentation folds only new status-log appends.
 The drain coordinates that fold and its annotations through a locked fleet-wide snapshot whose `.status-presentation-cursor` manifest records each status file's identity plus independent annotation and outcome-backstop byte offsets.
@@ -155,6 +156,27 @@ The branch handles those rows, stores the outcome durably, and merges it back in
 A captain-facing outcome persists as one exact, sequence-keyed visible transcript entry and then opens one sequence-keyed processing turn on main, which only main's sequence-bound acknowledgement closes.
 [docs/pi-supervision-branch.md](pi-supervision-branch.md) owns row eligibility, dispatch architecture, deterministic outcome delivery, and processing re-presentation, while the generated [Pi supervision protocol](supervision-protocols/pi.md) owns MAIN's merged-event handling and acknowledgement duty.
 For the supervision host that runs the same branch contract beside a non-Pi primary (by default on Claude), away and on Claude and Cursor also attended, see [supervision-host.md](supervision-host.md).
+
+### Parked-wait wake gate
+
+A parked wait is one only a person or an outside party can end: a `paused:` line that names no `until` time, a verified `captain-held` transfer, or an ordinary crew task held for the captain in the backlog.
+It is surfaced once, exactly as before, and its later rechecks still run on the `FM_PAUSE_RESURFACE_SECS` cadence, but each recheck is model-free: the watcher reads the wait's fingerprint and wakes the supervisor only when it differs from the fingerprint the last wake carried.
+The fingerprint is the change set:
+
+- the task's status-log signature, so any new status line is a change, including a replacement declaration, a `resolved` line, and a secondmate's correlated reply; a new line also opens a new re-surface scope and wakes at once, as before;
+- the task's backlog captain hold, read through `bin/fm-captain-hold.sh open --identity`, so placing, releasing, re-holding, or answering it is a change;
+- whether the worker's agent is still in its endpoint, by the recovery-grade `fm_backend_agent_state` proof (`dead` or `missing` against `alive`);
+- the crew's current-state word from `bin/fm-crew-state.sh`.
+
+Anything that already clears the pause bookkeeping, such as a busy pane or a line that stops declaring a wait, drops the gate's record too, so the next recheck is a first sight again.
+A component that cannot be read on one recheck is not a change and keeps its last known value, so an unreadable backlog or an ambiguous liveness read cannot turn every recheck back into a wake.
+A secondmate's agent and current state are never read on this path, so only its status log and backlog hold are compared.
+The backstop keeps an unchanged parked wait from going silent forever: it is surfaced again on the first tick of `FM_PARKED_BACKSTOP_SECS` (whole multiples since the Unix epoch, 00:00 UTC for the 24-hour default) that falls at least half a backstop after its last wake, so the gap runs from 12 to 36 hours at the default.
+Every parked wait due on one tick queues its own row, and the watcher wakes once after the window scan, so a home's backstop rechecks share one supervisor turn.
+A woken recheck says why inside its reason, as `parked recheck: changed since last surfaced: <changes>` or `parked recheck: backstop, unchanged since last surfaced <N>s ago`.
+A wait that names its own clearing time, a lane with work provably in flight, a supervisor-owed gate, a worktree-write deferral, and every wake while `state/.afk` exists keep the unchanged schedule.
+A window whose pane capture fails, such as a destroyed endpoint, never reaches the stale path, so it is not rechecked here at all, before or after this gate.
+`config/parked-wake-gate-off` restores the unchanged cadence for every wait ([configuration.md](configuration.md#parked-wait-wake-gate-configparked-wake-gate-off)).
 
 ### Registered secondmate current state
 

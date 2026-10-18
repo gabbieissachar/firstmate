@@ -16,6 +16,9 @@
 # beyond FM_PAUSE_RESURFACE_SECS cannot extend the ordinary recheck cadence, and
 # while an away record (state/.afk-contract, never quiet mode's) exists an
 # item held for the captain is never rechecked at all, in either posture.
+# For a parked wait each recheck on that cadence is model-free and wakes only on
+# a change or the shared backstop tick (parked_wake_gate below);
+# config/parked-wake-gate-off restores the plain cadence.
 # While state/.afk exists, the daemon owns triage and this watcher queues and exits
 # on every wake. Printed reason lines:
 #   signal: <file>...      status/turn-end signals, surfaced when a listed status
@@ -29,7 +32,11 @@
 #                          external-wait pause or verified captain-held transfer is
 #                          absorbed instead with its own long re-surface cadence,
 #                          never as a wedge, and that recheck reason names which
-#                          human the wait is on. Only when neither absorb class
+#                          human the wait is on; a parked recheck the gate let
+#                          through ends its parenthetical with "parked recheck:"
+#                          and the change or the backstop that woke it, and every
+#                          parked wait due on one backstop tick shares one wake.
+#                          Only when neither absorb class
 #                          applies does the log's latest recognized status event decide:
 #                          terminal (captain-relevant) or non-terminal (no verb),
 #                          both surfaced at once. A provably-working stale past the
@@ -388,11 +395,23 @@ case "$SECONDMATE_LIVENESS_WINDOW_SECS" in ''|*[!0-9]*|0) SECONDMATE_LIVENESS_WI
 # and is then held to that same cadence; a secondmate earns the cadence on its
 # declaration alone, because its endpoint liveness is deliberately never read
 # (pause_state_class owns that split).
-# These cases re-surface once for a recheck every PAUSE_RESURFACE_SECS - far
-# longer than the wedge threshold, but finite so a forgotten wait cannot rot
-# invisibly - except an item held for the captain while the away-posture record
-# exists, which is never rechecked (away_record_present below).
+# These cases are rechecked once every PAUSE_RESURFACE_SECS - far longer than
+# the wedge threshold, but finite so a forgotten wait cannot rot invisibly -
+# except an item held for the captain while the away-posture record exists,
+# which is never rechecked (away_record_present below). For a parked wait the
+# recheck itself is model-free and wakes only on a change or the shared
+# PARKED_BACKSTOP_SECS tick (parked_wake_gate below).
 PAUSE_RESURFACE_SECS=${FM_PAUSE_RESURFACE_SECS:-$FM_PAUSE_RESURFACE_SECS_DEFAULT}
+# The backstop that keeps an unchanged parked wait from going silent forever.
+# Its ticks are whole multiples of this many seconds since the Unix epoch, so
+# every parked wait in the home falls due on the same tick and they share one
+# wake; the 24-hour default ticks at 00:00 UTC.
+PARKED_BACKSTOP_SECS=${FM_PARKED_BACKSTOP_SECS:-}
+case "$PARKED_BACKSTOP_SECS" in
+  ''|*[!0-9]*) PARKED_BACKSTOP_SECS=86400 ;;
+  *) PARKED_BACKSTOP_SECS=$((10#$PARKED_BACKSTOP_SECS)) ;;
+esac
+[ "$PARKED_BACKSTOP_SECS" -gt 0 ] || PARKED_BACKSTOP_SECS=86400
 # A declared wait that names WHEN it clears (`paused: ... until <UTC ISO 8601>`,
 # status_paused_until in fm-classify-lib.sh) is condition-aware: it is not
 # rechecked before that time, and it is rechecked once as soon as that time
@@ -1184,16 +1203,259 @@ FM_WEDGE_GUARD_DEFER_MAX=${FM_WEDGE_GUARD_DEFER_MAX:-3}
 # <min-age> replaces the cadence as the absorb-age gate for one call (0 lets a
 # declared `until` time that has just passed re-surface at once), while the
 # throttle keeps the cadence between repeats.
-resurface_absorbed() {  # <window> <throttle-marker> <age> <reason> [scope] [min-age]
+# An optional <parked-task> marks the wait as parked: parked_wake_gate below then
+# decides whether a due recheck wakes, and returns 1 when the wake was queued
+# for the end-of-poll shared wake instead of being delivered here.
+resurface_absorbed() {  # <window> <throttle-marker> <age> <reason> [scope] [min-age] [parked-task]
   local win=$1 throttle=$2 age=$3 reason=$4 scope=${5-} min_age=${6:-$PAUSE_RESURFACE_SECS}
+  local parked=${7-} due=1 gate=0 key=''
   if [ -z "$scope" ] || [ ! -e "$throttle" ] \
     || [ "$(cat "$throttle" 2>/dev/null || true)" = "$scope" ]; then
-    [ "$age" -ge "$min_age" ] || return 0
-    [ "$(age_of "$throttle")" -ge "$PAUSE_RESURFACE_SECS" ] || return 0   # 999999 when no prior re-surface
+    if [ "$age" -lt "$min_age" ] \
+      || [ "$(age_of "$throttle")" -lt "$PAUSE_RESURFACE_SECS" ]; then   # 999999 when no prior re-surface
+      due=0
+    fi
+  fi
+  [ -z "$parked" ] || parked_gate_on || parked=
+  if [ -n "$parked" ]; then
+    key=$(window_key "$win")
+    parked_wake_gate "$win" "$parked" "$key" "$due"
+    gate=$?
+    if [ "$gate" -eq 1 ]; then
+      # Model-free recheck found nothing new: hold the cadence as a wake would.
+      [ "$due" -eq 0 ] || parked_throttle_write "$throttle" "$scope"
+      return 0
+    fi
+    reason=$(parked_reason_with_note "$reason")
+  elif [ "$due" -eq 0 ]; then
+    return 0
   fi
   fm_wake_append stale "$win" "$reason" || exit 1
-  if [ -n "$scope" ]; then printf '%s' "$scope" > "$throttle"; else date +%s > "$throttle"; fi
+  parked_throttle_write "$throttle" "$scope"
+  [ -z "$parked" ] || parked_record_surfaced "$key" "$parked" "$win"
+  if [ "$gate" -eq 2 ]; then
+    parked_defer_wake "$reason"
+    return 1
+  fi
   wake "$reason"
+}
+
+parked_throttle_write() {  # <throttle-marker> [scope]
+  if [ -n "${2-}" ]; then printf '%s' "$2" > "$1"; else date +%s > "$1"; fi
+}
+
+# --- Parked-wait wake gate ---------------------------------------------------
+# docs/architecture.md "Parked-wait wake gate" owns the contract: which waits
+# are parked, the change set, the backstop, and what stays outside the gate.
+# Here: a parked wait's PAUSE_RESURFACE_SECS recheck still runs on its caller's
+# throttle, but parked_wake_gate decides it model-free from a per-window record,
+# state/.parked-surfaced-<key>, holding the fingerprint the last wake carried:
+# the status-log signature, the backlog hold identity, the agent's presence,
+# the current-state word, and the wake's epoch. A `?` component could not be
+# read and is never a change; `-` is one a secondmate never exposes here. The
+# record is written only after a wake's row is durably queued, and
+# clear_pause_state drops it with the rest of the pause bookkeeping. A wake
+# due on the backstop tick is queued where it is found and delivered once
+# after the window scan (parked_defer_wake), so every wait due on one tick
+# shares one wake.
+PARKED_WAKE_NOTE=
+PARKED_DEFERRED_REASON=
+PARKED_OBS_FOR=
+PARKED_OBS_HOLD=
+PARKED_OBS_AGENT=
+PARKED_OBS_CREW=
+PARKED_REC_SIG=
+PARKED_REC_HOLD=
+PARKED_REC_AGENT=
+PARKED_REC_CREW=
+PARKED_REC_EPOCH=
+
+parked_gate_on() {
+  [ ! -e "$CONFIG/parked-wake-gate-off" ] && ! afk_present
+}
+
+# 0 when <status-line> declares a parked wait (see the gate header above).
+parked_wait_line() {  # <status-line>
+  status_is_captain_held "$1" && return 0
+  status_is_paused "$1" && ! status_paused_until "$1" >/dev/null
+}
+
+# One field of the record: a value that cannot hold the record's own
+# delimiter or a line break.
+parked_field() {  # <value>
+  local v=$1
+  v=${v//$'\037'/}
+  v=${v//$'\n'/ }
+  printf '%s' "$v"
+}
+
+parked_status_sig() {  # <task>
+  parked_field "$(fm_wake_signal_sig "$STATE/$1.status" || true)"
+}
+
+# Read <key>'s record into PARKED_REC_*; 1 when it is absent or malformed.
+parked_record_read() {  # <key>
+  local f version extra
+  f="$STATE/.parked-surfaced-$1"
+  PARKED_REC_SIG=''
+  PARKED_REC_HOLD=''
+  PARKED_REC_AGENT=''
+  PARKED_REC_CREW=''
+  PARKED_REC_EPOCH=''
+  [ -f "$f" ] || return 1
+  IFS=$'\037' read -r version PARKED_REC_SIG PARKED_REC_HOLD PARKED_REC_AGENT \
+    PARKED_REC_CREW PARKED_REC_EPOCH extra < "$f" || return 1
+  [ "$version" = v1 ] && [ -z "$extra" ] || return 1
+  case "$PARKED_REC_EPOCH" in ''|*[!0-9]*) return 1 ;; esac
+  [ -n "$PARKED_REC_HOLD" ] && [ -n "$PARKED_REC_AGENT" ] && [ -n "$PARKED_REC_CREW" ]
+}
+
+parked_record_write() {  # <key> <sig> <hold> <agent> <crew> <epoch>
+  local f tmp
+  f="$STATE/.parked-surfaced-$1"
+  tmp="$f.tmp.$$"
+  if printf 'v1\037%s\037%s\037%s\037%s\037%s\n' "$2" "$3" "$4" "$5" "$6" > "$tmp" \
+    && mv -f "$tmp" "$f"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# Observe the fingerprint components other than the status log, once per
+# recheck. A `?` is a component that could not be read this time; `-` is one
+# this kind of task never exposes here.
+parked_observe() {  # <window> <task>
+  local win=$1 task=$2 out rc
+  out=$(FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-captain-hold.sh" open "$task" --identity 2>/dev/null)
+  rc=$?
+  case "$rc" in
+    0) PARKED_OBS_HOLD="open:$(parked_field "$out")" ;;
+    1) PARKED_OBS_HOLD=none ;;
+    *) PARKED_OBS_HOLD='?' ;;
+  esac
+  PARKED_OBS_AGENT=-
+  PARKED_OBS_CREW=-
+  if [ "$(window_kind "$win")" != secondmate ]; then
+    case "$(fm_backend_agent_state "$(window_backend "$win")" "$win" 2>/dev/null || true)" in
+      alive) PARKED_OBS_AGENT=present ;;
+      dead|missing) PARKED_OBS_AGENT=gone ;;
+      *) PARKED_OBS_AGENT='?' ;;
+    esac
+    out=$("$FM_CREW_STATE_BIN" "$task" 2>/dev/null) || out=
+    case "$out" in
+      state:*) out=${out#state: }; PARKED_OBS_CREW=$(parked_field "${out%% *}") ;;
+      *) PARKED_OBS_CREW='?' ;;
+    esac
+    case "$PARKED_OBS_CREW" in ''|unknown) PARKED_OBS_CREW='?' ;; esac
+  fi
+  PARKED_OBS_FOR=$win
+}
+
+# The known components that differ between the record and this observation,
+# in the words a recheck reason uses; empty when nothing comparable changed.
+parked_changes() {
+  local out=''
+  if [ "$PARKED_REC_HOLD" != '?' ] && [ "$PARKED_OBS_HOLD" != '?' ] \
+    && [ "$PARKED_REC_HOLD" != "$PARKED_OBS_HOLD" ]; then
+    case "$PARKED_REC_HOLD:$PARKED_OBS_HOLD" in
+      none:*) out='captain hold placed' ;;
+      *:none) out='captain hold released or closed' ;;
+      *) out='captain hold re-held or answered' ;;
+    esac
+  fi
+  if [ "$PARKED_REC_AGENT" != '?' ] && [ "$PARKED_OBS_AGENT" != '?' ] \
+    && [ "$PARKED_REC_AGENT" != "$PARKED_OBS_AGENT" ]; then
+    case "$PARKED_OBS_AGENT" in
+      gone) out="${out:+$out, }worker agent gone" ;;
+      present) out="${out:+$out, }worker agent back" ;;
+    esac
+  fi
+  if [ "$PARKED_REC_CREW" != '?' ] && [ "$PARKED_OBS_CREW" != '?' ] \
+    && [ "$PARKED_REC_CREW" != "$PARKED_OBS_CREW" ]; then
+    out="${out:+$out, }current state $PARKED_REC_CREW -> $PARKED_OBS_CREW"
+  fi
+  printf '%s' "$out"
+}
+
+# The epoch of the first backstop tick at least half a backstop after <epoch>.
+parked_backstop_tick() {  # <epoch>
+  printf '%s' $(( ( ($1 + PARKED_BACKSTOP_SECS / 2) / PARKED_BACKSTOP_SECS + 1) * PARKED_BACKSTOP_SECS ))
+}
+
+# Decide one parked wait's recheck. <due> is 1 when the unchanged cadence would
+# wake now and 0 when it would not. Returns 0 to wake now, 2 to wake with the
+# other parked waits due this poll, and 1 to stay quiet. Sets PARKED_WAKE_NOTE
+# to the reason clause naming why a recheck woke. Cheap unless a recheck is
+# due: with no due recheck and no due tick it reads only the record.
+parked_wake_gate() {  # <window> <task> <key> <due>
+  local win=$1 task=$2 key=$3 due=$4 now tick changes
+  PARKED_WAKE_NOTE=
+  PARKED_OBS_FOR=
+  if ! parked_record_read "$key" || [ "$PARKED_REC_SIG" != "$(parked_status_sig "$task")" ]; then
+    # First sight of this wait in its current state: the unchanged schedule decides.
+    [ "$due" -eq 1 ] && return 0
+    return 1
+  fi
+  now=$(date +%s)
+  tick=$(parked_backstop_tick "$PARKED_REC_EPOCH")
+  if [ "$due" -eq 0 ] && [ "$now" -lt "$tick" ]; then
+    return 1
+  fi
+  parked_observe "$win" "$task"
+  changes=$(parked_changes)
+  if [ -n "$changes" ]; then
+    PARKED_WAKE_NOTE="changed since last surfaced: $changes"
+    [ "$now" -lt "$tick" ] && return 0
+    return 2
+  fi
+  if [ "$now" -ge "$tick" ]; then
+    PARKED_WAKE_NOTE="backstop, unchanged since last surfaced $(( now - PARKED_REC_EPOCH ))s ago"
+    return 2
+  fi
+  # Learn any component the record could not read before, so the next recheck
+  # can compare it; the record's age stays the age of the last wake.
+  parked_record_write "$key" "$PARKED_REC_SIG" \
+    "$(parked_merge "$PARKED_OBS_HOLD" "$PARKED_REC_HOLD")" \
+    "$(parked_merge "$PARKED_OBS_AGENT" "$PARKED_REC_AGENT")" \
+    "$(parked_merge "$PARKED_OBS_CREW" "$PARKED_REC_CREW")" "$PARKED_REC_EPOCH" || true
+  triage_log "absorbed parked recheck (unchanged since last surfaced $(( now - PARKED_REC_EPOCH ))s ago, backstop in $(( tick - now ))s): $win"
+  return 1
+}
+
+parked_merge() {  # <observed> <previous>
+  if [ "$1" != '?' ] || [ -z "$2" ]; then printf '%s' "$1"; else printf '%s' "$2"; fi
+}
+
+# Record what a parked wake just delivered. Called only after the wake's row is
+# in the durable queue, for the reason stale_wait_record gives: a record written
+# ahead of a failed append would let the retry be absorbed as already seen.
+parked_record_surfaced() {  # <key> <task> <window>
+  local key=$1 task=$2 win=$3 hold agent crew
+  [ "$PARKED_OBS_FOR" = "$win" ] || parked_observe "$win" "$task"
+  hold=$PARKED_OBS_HOLD agent=$PARKED_OBS_AGENT crew=$PARKED_OBS_CREW
+  if parked_record_read "$key"; then
+    hold=$(parked_merge "$hold" "$PARKED_REC_HOLD")
+    agent=$(parked_merge "$agent" "$PARKED_REC_AGENT")
+    crew=$(parked_merge "$crew" "$PARKED_REC_CREW")
+  fi
+  parked_record_write "$key" "$(parked_status_sig "$task")" "$hold" "$agent" "$crew" "$(date +%s)" \
+    || triage_log "parked recheck record unwritable; the next recheck is a first sight: $win"
+}
+
+# Name why a gated recheck woke inside the reason's parenthetical.
+parked_reason_with_note() {  # <reason>
+  [ -n "$PARKED_WAKE_NOTE" ] || { printf '%s' "$1"; return 0; }
+  case "$1" in
+    *\)) printf '%s; parked recheck: %s)' "${1%)}" "$PARKED_WAKE_NOTE" ;;
+    *) printf '%s (parked recheck: %s)' "$1" "$PARKED_WAKE_NOTE" ;;
+  esac
+}
+
+# Hold a queued backstop wake for the one wake after the window scan.
+parked_defer_wake() {  # <reason>
+  [ -n "$PARKED_DEFERRED_REASON" ] || PARKED_DEFERRED_REASON=$1
+  triage_log "queued parked recheck for this poll's shared wake: $1"
 }
 
 # Defer ONE wedge escalation for a pane that went quiet while its own task
@@ -1721,7 +1983,8 @@ busy_turn_over_age() {  # <task>
 # dead-agent captain-held transfer, and re-surface it once every
 # PAUSE_RESURFACE_SECS for a recheck so it cannot rot invisibly. Called on any
 # stale poll once pause_state_class permits the bounded cadence, so it must be
-# cheap: it NEVER re-reads crew state. The re-surface age is anchored on the
+# cheap: it never re-reads crew state on an ordinary poll, only in a parked
+# wait's due recheck (parked_wake_gate). The re-surface age is anchored on the
 # status file mtime, not a per-hash marker, so a churny idle pane (a ticking
 # clock, a token counter) cannot keep resetting the cadence the way a hash-tied
 # timer would. The bounded re-surface itself is the shared resurface_absorbed
@@ -1734,7 +1997,7 @@ busy_turn_over_age() {  # <task>
 # wording; a caller that reached the bounded cadence off pause tracking alone, with
 # no declaring verb left on the log, keeps the external-wait wording it always had.
 handle_paused_stale() {  # <window> <task> <hash>
-  local win=$1 task=$2 h=$3 key statusf mtime age detail reason declaration last until now min_age
+  local win=$1 task=$2 h=$3 key statusf mtime age detail reason declaration last until now min_age parked
   key=$(window_key "$win")
   printf '%s' "$h" > "$STATE/.stale-$key"
   : > "$STATE/.paused-$key"
@@ -1774,7 +2037,10 @@ handle_paused_stale() {  # <window> <task> <hash>
     detail="paused, awaiting external"
     reason="paused ${age}s, awaiting external - declared pause, rechecked on a long cadence not a wedge; confirm the wait still holds"
   fi
-  resurface_absorbed "$win" "$STATE/.paused-resurfaced-$key" "$age" "stale: $win ($reason)" "$declaration" "$min_age"
+  parked=
+  parked_wait_line "$last" && parked=$task
+  resurface_absorbed "$win" "$STATE/.paused-resurfaced-$key" "$age" "stale: $win ($reason)" \
+    "$declaration" "$min_age" "$parked" || return 0
   triage_log "absorbed stale ($detail, age ${age}s): $win"
 }
 
@@ -1849,7 +2115,8 @@ busy_turn_bound_check() {  # <window> <task> <hash> <since-file> <escalation-fil
 
 clear_pause_state() {  # <window-key>
   local key=$1
-  rm -f "$STATE/.paused-$key" "$STATE/.paused-rechecked-$key" "$STATE/.paused-resurfaced-$key"
+  rm -f "$STATE/.paused-$key" "$STATE/.paused-rechecked-$key" "$STATE/.paused-resurfaced-$key" \
+    "$STATE/.parked-surfaced-$key"
 }
 
 # The hash-scoped half of clear_pause_tracking: the stale suppressor, its wedge
@@ -2075,9 +2342,11 @@ captain_call_stale_bound() {  # <window-key> <task>
 # read after that wake was already appended, bounds nothing.
 # Both records of an ordinary crew wait bound it (see task_captain_call_open
 # above): the status line the worker declared, and the backlog hold firstmate
-# recorded once the captain took the work in hand.
+# recorded once the captain took the work in hand. A parked wait's due
+# recheck then wakes only through parked_wake_gate.
 surface_nonterminal_stale() {  # <window> <hash> [dialog-name]
   local win=$1 h=$2 dialog=${3-} key task last declared=1 bounded=1 throttled=1 until now reason=''
+  local parked='' gate=0
   key=$(window_key "$win")
   task=$(window_to_task "$win" "$STATE")
   last=$(status_declared_wait_line "$STATE/$task.status")
@@ -2095,6 +2364,7 @@ surface_nonterminal_stale() {  # <window> <hash> [dialog-name]
         stale_wait_throttled "$key" "$STALE_WAIT_DECLARATION" && throttled=0
       fi
     else
+      parked=$task
       stale_wait_throttled "$key" "$STALE_WAIT_DECLARATION" && throttled=0
     fi
   elif status_is_captain_held "$last"; then
@@ -2104,18 +2374,35 @@ surface_nonterminal_stale() {  # <window> <hash> [dialog-name]
     if captain_held_silenced "$last"; then
       throttled=0
     else
+      parked=$task
       stale_wait_throttled "$key" "$STALE_WAIT_DECLARATION" && throttled=0
     fi
   elif captain_call_stale_bound "$key" "$task"; then
     bounded=0
     throttled=0
+    away_record_present || parked=$task
   elif [ -n "$STALE_WAIT_DECLARATION" ]; then
     bounded=0
+    parked=$task
+  fi
+  PARKED_WAKE_NOTE=
+  [ -z "$parked" ] || parked_gate_on || parked=
+  if [ -n "$parked" ]; then
+    parked_wake_gate "$win" "$task" "$key" "$throttled"
+    gate=$?
+    if [ "$gate" -eq 1 ]; then
+      # Model-free recheck found nothing new: hold the cadence as a wake would.
+      [ "$throttled" -eq 0 ] || stale_wait_record "$key"
+      throttled=0
+    else
+      throttled=1
+    fi
   fi
   if [ "$throttled" -ne 0 ]; then
-    reason=$(stale_reason_naming_dialog "stale: $win" "$dialog")
+    reason=$(parked_reason_with_note "$(stale_reason_naming_dialog "stale: $win" "$dialog")")
     fm_wake_append stale "$win" "$reason" || exit 1
     stale_wait_record "$key"
+    [ -z "$parked" ] || parked_record_surfaced "$key" "$task" "$win"
   fi
   printf '%s' "$h" > "$STATE/.stale-$key"
   rm -f "$STATE/.stale-since-$key"
@@ -2136,6 +2423,10 @@ surface_nonterminal_stale() {  # <window> <hash> [dialog-name]
   fi
   if [ "$throttled" -eq 0 ]; then
     triage_log "absorbed non-terminal stale (declared wait or open captain call already re-surfaced this window): $win"
+    return 0
+  fi
+  if [ "$gate" -eq 2 ]; then
+    parked_defer_wake "$reason"
     return 0
   fi
   wake "$reason"
@@ -3245,6 +3536,7 @@ EOF
   # stale hash is surfaced, absorbed, or timed toward escalation once (.stale-*
   # remembers the hash already classified, or the declaration a busy pane's
   # crossed turn bound already handed to the away-mode daemon).
+  PARKED_DEFERRED_REASON=
   while IFS= read -r w; do
     kind=$(window_kind "$w")
     task=$(window_to_task "$w" "$STATE")
@@ -3331,33 +3623,58 @@ EOF
               date +%s > "$ssf"
               clear_write_tracking "$key"
               triage_log "absorbed stale (provably working, overriding a stale captain-relevant status): $w"
-            elif captain_call_stale_bound "$key" "$task"; then
-              # The line is captain-relevant and stays so, but the backlog says
-              # the captain already holds this work: further NEW pane hashes with
-              # the same status-log state have nothing to add while they are
+            else
+              # The line is captain-relevant and stays so, but when the backlog
+              # says the captain already holds this work, further NEW pane hashes
+              # with the same status-log state have nothing to add while they are
               # deciding. Only that new-hash repetition is bounded - the first
               # sight already alarmed, a new hash inside the window is absorbed,
-              # and a new hash after it alarms again. A stable hash stays as inert
-              # here as it already was after a first terminal alarm.
-              printf '%s' "$h" > "$sf"
-              rm -f "$ssf"
-              clear_write_tracking "$key"
-              triage_log "absorbed stale (open captain call already surfaced for this status): $w"
-            else
-              stale_reason=$(stale_reason_naming_dialog "stale: $w" "$dialog")
-              fm_wake_append stale "$w" "$stale_reason" || exit 1
-              stale_wait_record "$key"
-              printf '%s' "$h" > "$sf"
-              rm -f "$ssf"
-              clear_write_tracking "$key"
-              stale_status="$STATE/$(window_to_task "$w" "$STATE").status"
-              stale_record=$(status_span_first_actionable_record "$stale_status" 0)
-              case $? in
-                0|1) stale_end=${stale_record%%$'\t'*}; stale_rest=${stale_record#*$'\t'}; stale_ident=${stale_rest%%$'\t'*} ;;
-                *) stale_end=''; stale_ident='' ;;
-              esac
-              mark_surfaced "$stale_status" "$stale_end" "$stale_ident"
-              wake "$stale_reason"
+              # and a new hash after it is a parked recheck (parked_wake_gate)
+              # that alarms again only on a change or the backstop tick. A stable
+              # hash stays as inert here as it already was after a first
+              # terminal alarm.
+              hold_due=1
+              captain_call_stale_bound "$key" "$task" && hold_due=0
+              hold_gate=0
+              hold_parked=0
+              PARKED_WAKE_NOTE=
+              if [ -n "$STALE_WAIT_DECLARATION" ] && ! away_record_present && parked_gate_on; then
+                hold_parked=1
+                parked_wake_gate "$w" "$task" "$key" "$hold_due"
+                hold_gate=$?
+                if [ "$hold_gate" -eq 1 ]; then
+                  [ "$hold_due" -eq 0 ] || stale_wait_record "$key"
+                  hold_due=0
+                else
+                  hold_due=1
+                fi
+              fi
+              if [ "$hold_due" -eq 0 ]; then
+                printf '%s' "$h" > "$sf"
+                rm -f "$ssf"
+                clear_write_tracking "$key"
+                triage_log "absorbed stale (open captain call already surfaced for this status): $w"
+              else
+                stale_reason=$(parked_reason_with_note "$(stale_reason_naming_dialog "stale: $w" "$dialog")")
+                fm_wake_append stale "$w" "$stale_reason" || exit 1
+                stale_wait_record "$key"
+                [ "$hold_parked" -eq 0 ] || parked_record_surfaced "$key" "$task" "$w"
+                printf '%s' "$h" > "$sf"
+                rm -f "$ssf"
+                clear_write_tracking "$key"
+                stale_status="$STATE/$(window_to_task "$w" "$STATE").status"
+                stale_record=$(status_span_first_actionable_record "$stale_status" 0)
+                case $? in
+                  0|1) stale_end=${stale_record%%$'\t'*}; stale_rest=${stale_record#*$'\t'}; stale_ident=${stale_rest%%$'\t'*} ;;
+                  *) stale_end=''; stale_ident='' ;;
+                esac
+                mark_surfaced "$stale_status" "$stale_end" "$stale_ident"
+                if [ "$hold_gate" -eq 2 ]; then
+                  parked_defer_wake "$stale_reason"
+                else
+                  wake "$stale_reason"
+                fi
+              fi
             fi
           elif [ -e "$ssf" ]; then
             # This exact hash was already overridden as provably-working (a
@@ -3468,6 +3785,12 @@ EOF
       fi
     fi
   done < <(recorded_windows)
+
+  # Every parked wait that fell due on the shared backstop tick in this scan
+  # already has its row in the durable queue; one wake carries them all.
+  if [ -n "$PARKED_DEFERRED_REASON" ]; then
+    wake "$PARKED_DEFERRED_REASON"
+  fi
 
   # Heartbeat: the watcher runs a cheap fleet-scan at a regular cadence no matter
   # what. Time-based via .last-heartbeat mtime; interval doubles per consecutive

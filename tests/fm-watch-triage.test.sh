@@ -2636,13 +2636,17 @@ test_own_work_wait_keeps_first_alert_then_long_cadence() {
     done
 
     # Both the unchanged declaration and its first alert must be older than
-    # the 240s cadence for a forgotten wait to get its bounded recheck.
+    # the 240s cadence for a forgotten wait to get its bounded recheck. That
+    # recheck wakes on the unchanged cadence only with the parked-wait gate
+    # switched off; the gated default is pinned by the parked-gate tests below.
     set_mtime "$(( $(date +%s) - 500 ))" "$state/.paused-resurfaced-$key"
+    mkdir -p "$dir/config"
+    : > "$dir/config/parked-wake-gate-off"
     PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
       FM_FAKE_TMUX_CURRENT_COMMAND=grok \
       FM_FAKE_CREW_STATE='state: paused · source: status-log · waiting for own work' \
       watch_bg "$state" "$fakebin" "$dir/long-cadence.out" env \
-        FM_STALE_ESCALATE_SECS=1 FM_PAUSE_RESURFACE_SECS=240
+        FM_STALE_ESCALATE_SECS=1 FM_PAUSE_RESURFACE_SECS=240 FM_CONFIG_OVERRIDE="$dir/config"
     pid=$!
     wait_for_exit "$pid" 100 || { reap "$pid"; fail "$wait_kind never rechecked on the long cadence"; }
     grep -F 'awaiting external' "$dir/long-cadence.out" >/dev/null || fail "$wait_kind recheck lost its pause reason"
@@ -2871,6 +2875,7 @@ parked_watch_round() {  # <state> <fakebin> <out> <capture> <window> <exit|absor
     FM_FAKE_CREW_STATE='state: paused · source: status-log · parked' \
     FM_WATCH_HANDLING_SUCCESSOR=1 \
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
+    FM_CONFIG_OVERRIDE="${state%/*}/config" \
     FM_PAUSE_RESURFACE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" >> "$out" &
   pid=$!
@@ -2971,7 +2976,11 @@ test_live_declared_wait_churn_honors_the_resurface_throttle() {
     [ "$wakes" -eq 0 ] || fail "[$name] replacement wait re-alarmed $wakes time(s) inside its own re-surface window"
 
     # End of the window: the wait must re-surface exactly once, on the same plain
-    # identity as before, so absorbing churn never becomes silence.
+    # identity as before, so absorbing churn never becomes silence. That
+    # re-surface wakes on the unchanged cadence only with the parked-wait gate
+    # switched off; the gated default is pinned by the parked-gate tests below.
+    mkdir -p "$dir/config"
+    : > "$dir/config/parked-wake-gate-off"
     set_mtime "$(( $(date +%s) - 2000 ))" "$throttle"
     printf 'parked, elapsed 5s' > "$capture_file"
     parked_watch_round "$state" "$fakebin" "$out" "$capture_file" "$window" exit \
@@ -4438,7 +4447,10 @@ test_open_captain_call_bounds_stale_churn() {
 
     # After the window ends, the next new pane hash re-surfaces held work exactly
     # once, so a forgotten call on a churning pane cannot hide behind the bound.
+    # That re-surface wakes on the unchanged cadence only with the parked-wait
+    # gate switched off; the gated default is pinned by the parked-gate tests.
     [ -e "$throttle" ] || fail "[$name] the absorbed churn recorded no re-surface cadence to elapse"
+    : > "$dir/config/parked-wake-gate-off"
     set_mtime "$(( $(date +%s) - 5000 ))" "$throttle"
     hold_watch_surface "$dir" "$out" "$capture" 'idle, elapsed 9s' \
       || fail "[$name] held work did not re-surface once its re-surface window elapsed"
@@ -7039,6 +7051,272 @@ test_paused_bg_job_until_timeout_rechecks_after_the_job_ends() {
   pass "until set to a background job's timeout rechecks the worker paused on it once the job must have ended"
 }
 
+# --- parked-wait wake gate ---------------------------------------------------
+# A parked wait - a `paused:` line naming no `until`, a `captain-held:` line, or
+# delivered work held for the captain in the backlog - is surfaced once. Its
+# later PAUSE_RESURFACE_SECS rechecks run model-free and wake only when the
+# status log, the backlog hold, the agent's presence, or the current state
+# changed, or when the shared backstop tick falls due; config/parked-wake-gate-off
+# restores the unchanged cadence. Each round below crosses the unchanged cadence
+# by backdating the re-surface throttle first, so a quiet round is the gate's
+# decision and not the cadence's.
+PARKED_GATE_WINDOW=test:fm-parked
+PARKED_GATE_KEY=test_fm-parked
+
+parked_gate_case() {  # <name> <status-line> [kind] [harness] -> dir
+  local dir state statusf
+  dir=$(make_case "$1"); state="$dir/state"; statusf="$state/parked.status"
+  mkdir -p "$dir/config" "$dir/data"
+  printf 'window=%s\nkind=%s\nharness=%s\nbackend=tmux\n' "$PARKED_GATE_WINDOW" "${3:-ship}" "${4:-grok}" \
+    > "$state/parked.meta"
+  printf '%s\n' "$2" > "$statusf"
+  # Age before the first observation: backdating later would change the status
+  # signature and read as a new declaration.
+  set_mtime "$(( $(date +%s) - 500 ))" "$statusf"
+  printf '%s' "$(seen_sig "$statusf")" > "$state/.seen-parked_status"
+  printf 'idle, parked\n' > "$dir/pane.txt"
+  printf '%s' "$(hash_text 'idle, parked')" > "$state/.hash-$PARKED_GATE_KEY"
+  printf '1\n' > "$state/.count-$PARKED_GATE_KEY"
+  printf '%s\n' "$dir"
+}
+
+# One watcher against a parked fixture, its home being the fixture so the
+# backlog and config reads stay inside it. PARKED_AGENT is the pane's foreground
+# command (zsh: the agent exited; grok or pi: it is alive), PARKED_CREW the fake
+# current state, and PARKED_WINDOWS the window list for a two-task home; extra
+# `env NAME=value` words follow the dir. The pid lands in PARKED_GATE_PID.
+PARKED_GATE_PID=
+parked_gate_launch() {  # <dir> [env NAME=value...]
+  local dir=$1
+  shift
+  PATH="$dir/fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$PARKED_GATE_WINDOW" \
+    FM_FAKE_TMUX_WINDOWS="${PARKED_WINDOWS:-}" FM_FAKE_TMUX_CAPTURE="$dir/pane.txt" \
+    FM_FAKE_TMUX_CURRENT_COMMAND="${PARKED_AGENT:-zsh}" \
+    FM_FAKE_CREW_STATE="${PARKED_CREW:-state: paused · source: status-log · parked}" \
+    FM_WATCH_HANDLING_SUCCESSOR=1 \
+    FM_HOME="$dir" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$dir/config" \
+    FM_STATE_OVERRIDE="$dir/state" FM_CREW_STATE_BIN="$dir/fakebin/fm-crew-state.sh" \
+    FM_PAUSE_RESURFACE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_SECONDMATE_LIVENESS_SECS=99999999 \
+    "$@" "$WATCH" >> "$dir/watch.out" 2>&1 &
+  PARKED_GATE_PID=$!
+}
+
+# A round that must wake and exit the cycle. The budget only bounds a failure,
+# and it is wide because watcher startup alone took over 20 s at load 50.
+parked_gate_wakes() {  # <dir> [env NAME=value...]
+  parked_gate_launch "$@"
+  wait_for_exit "$PARKED_GATE_PID" 900 || { reap "$PARKED_GATE_PID"; return 1; }
+}
+
+# A round that must stay in its poll loop: five whole cycles, long enough for a
+# churned pane to settle on a new stale hash and be classified.
+parked_gate_quiet() {  # <dir> [env NAME=value...]
+  local dir=$1 c=0
+  parked_gate_launch "$@"
+  while [ "$c" -lt 5 ]; do
+    wait_poll_cycle "$dir/state" "$PARKED_GATE_PID" 1200 || { reap "$PARKED_GATE_PID"; return 1; }
+    c=$((c + 1))
+  done
+  reap "$PARKED_GATE_PID"
+}
+
+parked_gate_rows() {  # <state> [window] -> stale rows queued for the window
+  awk -F '\t' -v w="${2:-$PARKED_GATE_WINDOW}" '$3 == "stale" && $4 == w { n++ } END { print n + 0 }' \
+    "$1/.wake-queue" 2>/dev/null || echo 0
+}
+
+# Make the unchanged cadence due: the next sighting is a recheck by the old schedule.
+parked_gate_age_throttle() {  # <state> [window-key]
+  set_mtime "$(( $(date +%s) - 500 ))" "$1/.paused-resurfaced-${2:-$PARKED_GATE_KEY}"
+}
+
+# The quiet path, on each route a parked wait takes: an exited worker's declared
+# pause, a secondmate's captain-held transfer, a live worker whose pane churns,
+# and - with tasks-axi - a delivered task held for the captain in the backlog.
+test_parked_wait_surfaces_once_then_stays_quiet() {
+  local spec name rest line kind agent dir state throttle_age
+  for spec in \
+    'exited-paused|paused: waiting for Nathan on the comment-access decision, no known ETA|ship|zsh' \
+    'mate-captain-held|captain-held [key=route]: awaiting the captain on the routing call|secondmate|zsh' \
+    'live-paused|paused: ready and waiting for Nathan questions; no known ETA|ship|grok' \
+    'held-delivery|done: PR https://example.invalid/pull/1 checks green|ship|zsh'
+  do
+    name=${spec%%|*}; rest=${spec#*|}; line=${rest%%|*}; rest=${rest#*|}
+    kind=${rest%%|*}; agent=${rest#*|}
+    dir=$(parked_gate_case "parked-quiet-$name" "$line" "$kind"); state="$dir/state"
+    if [ "$name" = held-delivery ]; then
+      command -v tasks-axi >/dev/null 2>&1 \
+        || { echo "skip: tasks-axi not found (parked gate on a backlog hold)"; continue; }
+      fm_test_tasks_toml "$dir/.tasks.toml" || fail "[$name] could not write the backlog config"
+      printf '## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
+      (cd "$dir" && tasks-axi add parked 'delivered work' --file data/backlog.md) >/dev/null 2>&1 \
+        || fail "[$name] could not add the backlog row"
+      run_hold "$dir" hold parked --reason 'awaiting the captain on the merge' \
+        || fail "[$name] could not hold the task for the captain"
+    fi
+    PARKED_AGENT=$agent parked_gate_wakes "$dir" || fail "[$name] first sight of a parked wait did not surface"
+    [ "$(parked_gate_rows "$state")" -eq 1 ] \
+      || fail "[$name] first sight queued $(parked_gate_rows "$state") rows instead of one"
+    grep -F 'parked recheck' "$state/.wake-queue" >/dev/null \
+      && fail "[$name] a first sight was labeled a parked recheck: $(cat "$state/.wake-queue")"
+    ack_stopped_cycle "$state" || fail "[$name] could not acknowledge the first sight"
+
+    # The old cadence is due and the pane churns (an idle worker's clock), but
+    # nothing in the change set moved, so the recheck stays model-free.
+    parked_gate_age_throttle "$state"
+    printf 'idle, parked (tick)\n' > "$dir/pane.txt"
+    PARKED_AGENT=$agent parked_gate_quiet "$dir" \
+      || fail "[$name] an unchanged parked wait woke on the old cadence: $(cat "$dir/watch.out")"
+    [ "$(parked_gate_rows "$state")" -eq 0 ] || fail "[$name] an unchanged parked wait queued a recheck"
+    grep -F 'absorbed parked recheck' "$state/.watch-triage.log" >/dev/null \
+      || fail "[$name] the model-free recheck left no triage line"
+    throttle_age=$(( $(date +%s) - $(file_mtime "$state/.paused-resurfaced-$PARKED_GATE_KEY") ))
+    [ "$throttle_age" -lt 240 ] \
+      || fail "[$name] the absorbed recheck did not restart the cadence, so it would repeat every poll"
+  done
+  pass "a parked wait surfaces once, then an unchanged one is rechecked model-free instead of waking"
+}
+
+# Every change in the set wakes, from the quiet state, and names itself.
+test_parked_wait_change_still_wakes() {
+  local dir state
+  # A new status line opens a new scope: it wakes at once, inside the cadence,
+  # on its plain first-sight wording.
+  dir=$(parked_gate_case parked-change-status 'paused: waiting for Nathan on the D2 scope decision')
+  state="$dir/state"
+  parked_gate_wakes "$dir" || fail "[status] first sight did not surface"
+  ack_stopped_cycle "$state" || fail "[status] could not acknowledge the first sight"
+  printf 'paused: waiting for Nathan on the D3 follow-up instead\n' >> "$state/parked.status"
+  printf '%s' "$(seen_sig "$state/parked.status")" > "$state/.seen-parked_status"
+  parked_gate_wakes "$dir" || fail "[status] a new status line on a parked wait did not wake"
+  [ "$(parked_gate_rows "$state")" -eq 1 ] || fail "[status] a new status line queued the wrong number of rows"
+  ack_stopped_cycle "$state" || fail "[status] could not acknowledge the new line"
+
+  # The worker's agent leaves its pane.
+  dir=$(parked_gate_case parked-change-agent 'paused: waiting for Nathan to come to the pane')
+  state="$dir/state"
+  PARKED_AGENT=grok parked_gate_wakes "$dir" || fail "[agent] first sight of a live parked worker did not surface"
+  ack_stopped_cycle "$state" || fail "[agent] could not acknowledge the first sight"
+  parked_gate_age_throttle "$state"
+  PARKED_AGENT=zsh parked_gate_wakes "$dir" || fail "[agent] a parked worker whose agent exited did not wake"
+  grep -F 'parked recheck: changed since last surfaced: worker agent gone' "$state/.wake-queue" >/dev/null \
+    || fail "[agent] the wake did not name the exited agent: $(cat "$state/.wake-queue")"
+  ack_stopped_cycle "$state" || fail "[agent] could not acknowledge the change"
+
+  # The crew's current state moves.
+  dir=$(parked_gate_case parked-change-state 'paused: waiting on the release window')
+  state="$dir/state"
+  parked_gate_wakes "$dir" || fail "[state] first sight did not surface"
+  ack_stopped_cycle "$state" || fail "[state] could not acknowledge the first sight"
+  parked_gate_age_throttle "$state"
+  PARKED_CREW='state: done · source: status-log · finished' parked_gate_wakes "$dir" \
+    || fail "[state] a parked wait whose current state changed did not wake"
+  grep -F 'changed since last surfaced: current state paused -> done' "$state/.wake-queue" >/dev/null \
+    || fail "[state] the wake did not name the state change: $(cat "$state/.wake-queue")"
+  ack_stopped_cycle "$state" || fail "[state] could not acknowledge the change"
+
+  # The pane goes busy and settles again: today's reset of the pause
+  # bookkeeping drops the record too, so the next recheck is a first sight.
+  dir=$(parked_gate_case parked-change-busy 'paused: waiting for Nathan to answer in the pane' ship pi)
+  state="$dir/state"
+  "$ROOT/bin/fm-busy-event.sh" arm "$state" parked --state idle --source pi-ext --event agent-end >/dev/null \
+    || fail "[busy] could not arm the idle busy record"
+  PARKED_AGENT=pi parked_gate_wakes "$dir" || fail "[busy] first sight did not surface"
+  ack_stopped_cycle "$state" || fail "[busy] could not acknowledge the first sight"
+  "$ROOT/bin/fm-busy-event.sh" apply "$state" parked busy --current-gen --source pi-ext --event agent-start \
+    || fail "[busy] could not record the busy turn"
+  PARKED_AGENT=pi parked_gate_quiet "$dir" || fail "[busy] a busy parked pane woke: $(cat "$dir/watch.out")"
+  "$ROOT/bin/fm-busy-event.sh" apply "$state" parked idle --current-gen --source pi-ext --event agent-end \
+    || fail "[busy] could not record the turn's end"
+  PARKED_AGENT=pi parked_gate_wakes "$dir" || fail "[busy] a parked wait whose pane was busy did not wake again"
+  [ "$(parked_gate_rows "$state")" -eq 1 ] || fail "[busy] the settled pane queued the wrong number of rows"
+  ack_stopped_cycle "$state" || fail "[busy] could not acknowledge the settled pane"
+
+  # The backlog hold is placed, then released.
+  if ! command -v tasks-axi >/dev/null 2>&1; then
+    echo "skip: tasks-axi not found (parked gate hold changes)"
+  else
+    dir=$(parked_gate_case parked-change-hold 'paused: waiting for Nathan to review the sketches')
+    state="$dir/state"
+    fm_test_tasks_toml "$dir/.tasks.toml" || fail "[hold] could not write the backlog config"
+    printf '## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
+    (cd "$dir" && tasks-axi add parked 'parked work' --file data/backlog.md) >/dev/null 2>&1 \
+      || fail "[hold] could not add the backlog row"
+    parked_gate_wakes "$dir" || fail "[hold] first sight did not surface"
+    ack_stopped_cycle "$state" || fail "[hold] could not acknowledge the first sight"
+    run_hold "$dir" hold parked --reason 'awaiting the captain on the sketches' \
+      || fail "[hold] could not hold the task for the captain"
+    parked_gate_age_throttle "$state"
+    parked_gate_wakes "$dir" || fail "[hold] placing a captain hold on a parked wait did not wake"
+    grep -F 'changed since last surfaced: captain hold placed' "$state/.wake-queue" >/dev/null \
+      || fail "[hold] the wake did not name the new hold: $(cat "$state/.wake-queue")"
+    ack_stopped_cycle "$state" || fail "[hold] could not acknowledge the new hold"
+    printf 'go with B2\n' > "$dir/decision.txt"
+    run_hold "$dir" answer parked --decision-file "$dir/decision.txt" --release \
+      || fail "[hold] could not record the captain's answer"
+    parked_gate_age_throttle "$state"
+    parked_gate_wakes "$dir" || fail "[hold] releasing the captain hold did not wake"
+    grep -F 'changed since last surfaced: captain hold released or closed' "$state/.wake-queue" >/dev/null \
+      || fail "[hold] the wake did not name the released hold: $(cat "$state/.wake-queue")"
+  fi
+  pass "a new status line, an exited agent, a state change, a busy pane, and a hold placed or released each still wake"
+}
+
+# The backstop: unchanged parked waits are surfaced again on the shared tick,
+# every one due on it in the same wake.
+test_parked_backstop_wakes_every_due_wait_once_together() {
+  local dir state statusf2 out_lines
+  dir=$(parked_gate_case parked-backstop 'paused: waiting for Nathan, no known ETA'); state="$dir/state"
+  printf 'window=test:fm-parked2\nkind=ship\nharness=grok\nbackend=tmux\n' > "$state/parked2.meta"
+  statusf2="$state/parked2.status"
+  printf 'captain-held [key=sketch]: awaiting the captain on the sketch pick\n' > "$statusf2"
+  set_mtime "$(( $(date +%s) - 500 ))" "$statusf2"
+  printf '%s' "$(seen_sig "$statusf2")" > "$state/.seen-parked2_status"
+  printf '%s' "$(hash_text 'idle, parked')" > "$state/.hash-test_fm-parked2"
+  printf '1\n' > "$state/.count-test_fm-parked2"
+  PARKED_WINDOWS=$(printf 'fm-parked\nfm-parked2')
+  export PARKED_WINDOWS
+
+  # Each first sight surfaces on its own, as before.
+  parked_gate_wakes "$dir" || fail "the first parked wait's first sight did not surface"
+  ack_stopped_cycle "$state" || fail "could not acknowledge the first parked wait"
+  parked_gate_wakes "$dir" || fail "the second parked wait's first sight did not surface"
+  [ "$(parked_gate_rows "$state" test:fm-parked2)" -eq 1 ] || fail "the second wake was not the second wait's first sight"
+  ack_stopped_cycle "$state" || fail "could not acknowledge the second parked wait"
+
+  # A two-second backstop ticks within three seconds of each wake.
+  sleep 4
+  : > "$dir/watch.out"
+  parked_gate_wakes "$dir" env FM_PARKED_BACKSTOP_SECS=2 \
+    || { unset PARKED_WINDOWS; fail "the backstop tick did not wake unchanged parked waits"; }
+  unset PARKED_WINDOWS
+  [ "$(parked_gate_rows "$state")" -eq 1 ] || fail "the backstop missed the first parked wait"
+  [ "$(parked_gate_rows "$state" test:fm-parked2)" -eq 1 ] || fail "the backstop missed the second parked wait"
+  [ "$(grep -c 'parked recheck: backstop, unchanged since last surfaced' "$state/.wake-queue")" -eq 2 ] \
+    || fail "the backstop rows did not name the backstop: $(cat "$state/.wake-queue")"
+  out_lines=$(grep -c '^stale: ' "$dir/watch.out")
+  [ "$out_lines" -eq 1 ] || fail "the backstop woke $out_lines times instead of once for both waits"
+  pass "the backstop tick surfaces every unchanged parked wait due on it in one wake"
+}
+
+# The off switch: config/parked-wake-gate-off restores today's cadence exactly.
+test_parked_wake_gate_off_switch_restores_the_cadence() {
+  local dir state
+  dir=$(parked_gate_case parked-gate-off 'paused: waiting for Nathan, no known ETA'); state="$dir/state"
+  : > "$dir/config/parked-wake-gate-off"
+  parked_gate_wakes "$dir" || fail "first sight did not surface with the gate off"
+  ack_stopped_cycle "$state" || fail "could not acknowledge the first sight"
+  parked_gate_age_throttle "$state"
+  parked_gate_wakes "$dir" \
+    || fail "with the gate off, an unchanged parked wait was not rechecked on the unchanged cadence"
+  [ "$(parked_gate_rows "$state")" -eq 1 ] || fail "the gate-off recheck queued the wrong number of rows"
+  grep -F 'awaiting external' "$state/.wake-queue" >/dev/null || fail "the gate-off recheck lost its pause reason"
+  grep -F 'parked recheck' "$state/.wake-queue" >/dev/null && fail "the gate-off recheck carried a gate note"
+  [ ! -e "$state/.parked-surfaced-$PARKED_GATE_KEY" ] || fail "the switched-off gate still recorded its wakes"
+  pass "config/parked-wake-gate-off restores the unchanged re-surface cadence"
+}
+
 # CI's stock macOS Bash lane sets FM_TEST_ONLY to run just the bash-3.2
 # churn-deferral regression. The rest of this file is not a 3.2 snapshot suite.
 if [ -n "${FM_TEST_ONLY:-}" ]; then
@@ -7195,6 +7473,10 @@ test_paused_until_wrong_year_is_bounded_by_the_cadence
 test_paused_until_that_passed_is_rechecked_before_the_cadence
 test_paused_bg_job_without_until_stays_silent_after_the_job_ends
 test_paused_bg_job_until_timeout_rechecks_after_the_job_ends
+test_parked_wait_surfaces_once_then_stays_quiet
+test_parked_wait_change_still_wakes
+test_parked_backstop_wakes_every_due_wait_once_together
+test_parked_wake_gate_off_switch_restores_the_cadence
 
 # The recorded Claude background-task exit picker. The footer is the last
 # non-blank row, which is what fm_composer_blocking_dialog requires.
