@@ -516,6 +516,9 @@
 # A claude secondmate gets no Stop busy hook; its home's tracked Stop guard is its
 # only Stop writer, through the .fm-busy-stop pointer in that home. A home whose
 # guard predates that pointer keeps the ordinary Stop idle hook instead.
+# Every armed claude launch, crewmate or secondmate, also carries the context gauge
+# (bin/fm-ctx-gauge.sh): a statusLine and a background Stop step that record usage
+# into this home's state/ctx.
 # Kimi uses one surgically installed Firstmate region in $HOME/.kimi-code/config.toml,
 # a firstmate-owned global hook and registry, and a gitignored per-task pointer.
 # Kimi 2.0.0 also gates a fresh worktree on an interactive folder-trust dialog.
@@ -5424,7 +5427,7 @@ BUSY_GEN=
     # interrupt: fm-control preserves the adapter-owned state, while the
     # legacy fm-send --key Escape path records idle/fm-interrupt. Stop keeps
     # the turn-ended NOTIFICATION touch for the watcher. A secondmate gets no
-    # Stop hook here: its home's tracked Stop guard (bin/fm-turnend-guard.sh)
+    # busy Stop hook here: its home's tracked Stop guard (bin/fm-turnend-guard.sh)
     # can block a Stop into a continuation that fires no UserPromptSubmit,
     # and Claude runs Stop hooks in parallel, so the guard is that mate's only
     # Stop writer, reading this gen from .fm-busy-stop. A home whose guard
@@ -5441,12 +5444,24 @@ BUSY_GEN=
     # (https://code.claude.com/docs/en/hooks) and keeps any key
     # the flag omits (https://code.claude.com/docs/en/cli-reference), so the
     # home's tracked Stop guard and its settings.local.json both stay.
+    # The same settings carry the context gauge (bin/fm-ctx-gauge.sh): a
+    # statusLine that keeps the operator's "model | ctx: N% used" display and
+    # records it, and a background Stop step that records transcript usage
+    # and background tasks, both into this home's state/ctx. Either file
+    # outranks the project and user statusLine, so a project's own statusLine
+    # cannot hide the gauge. The Stop step writes only its own record, so a
+    # secondmate gets it beside its home's tracked Stop guard.
+    gauge_cmd=$(shell_quote "$FM_ROOT/bin/fm-ctx-gauge.sh")
+    j_gauge_status=$(json_escape "$gauge_cmd statusline $(shell_quote "$STATE_REAL") 2>/dev/null")
+    j_gauge_stop=$(json_escape "$gauge_cmd stop $(shell_quote "$STATE_REAL") 2>/dev/null || true")
+    gauge_stop_hook="{\"type\":\"command\",\"command\":\"$j_gauge_stop\",\"async\":true}"
+    statusline_json="\"statusLine\":{\"type\":\"command\",\"command\":\"$j_gauge_status\"},"
     busy_cmd_prefix="$(shell_quote "$FM_ROOT/bin/fm-busy-event.sh") apply $(shell_quote "$STATE_REAL") $(shell_quote "$ID")"
     busy_suffix="--gen $(shell_quote "$BUSY_GEN") --source claude-hook"
     j_submit=$(json_escape "$busy_cmd_prefix busy $busy_suffix --event user-prompt-submit 2>/dev/null || true")
     j_stopfail=$(json_escape "$busy_cmd_prefix idle $busy_suffix --event stop-failure 2>/dev/null || true")
     j_sessionend=$(json_escape "$busy_cmd_prefix idle $busy_suffix --event session-end 2>/dev/null || true")
-    stop_entry=
+    stop_entry="\"Stop\":[{\"hooks\":[$gauge_stop_hook]}],"
     if [ "$KIND" = secondmate ] && grep -qF '.fm-busy-stop' "$WT/bin/fm-turnend-guard.sh" 2>/dev/null; then
       {
         printf 'writer=%s\n' "$FM_ROOT/bin/fm-busy-event.sh"
@@ -5461,7 +5476,7 @@ BUSY_GEN=
         stop_turnend="touch $(shell_quote "$TURNEND"); "
       fi
       j_stop=$(json_escape "${stop_turnend}$busy_cmd_prefix idle $busy_suffix --event stop 2>/dev/null || true")
-      stop_entry="\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stop\"}]}],"
+      stop_entry="\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stop\"},$gauge_stop_hook]}],"
     fi
     hooks_json="\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_submit\"}]}],${stop_entry}\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stopfail\"}]}],\"SessionEnd\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sessionend\"}]}]}"
     if [ "$KIND" = secondmate ]; then
@@ -5469,10 +5484,10 @@ BUSY_GEN=
       if [ "$KEEP_AI_TRAILERS" != 1 ]; then
         session_keys='"feedbackDrafts":"off","attribution":{"commit":"","pr":"","sessionUrl":false},'
       fi
-      printf '{%s%s%s}\n' "$session_keys" "$CLAUDE_SM_SETTINGS" "$hooks_json" >"$STATE_REAL/$ID.claude-settings.json"
+      printf '{%s%s%s%s}\n' "$session_keys" "$CLAUDE_SM_SETTINGS" "$statusline_json" "$hooks_json" >"$STATE_REAL/$ID.claude-settings.json"
     else
       mkdir -p "$WT/.claude"
-      printf '{%s}\n' "$hooks_json" >"$WT/.claude/settings.local.json"
+      printf '{%s%s}\n' "$statusline_json" "$hooks_json" >"$WT/.claude/settings.local.json"
       exclude_path '.claude/settings.local.json'
     fi
     ;;
