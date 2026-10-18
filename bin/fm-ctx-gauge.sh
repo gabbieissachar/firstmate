@@ -6,6 +6,7 @@
 # Usage: fm-ctx-gauge.sh statusline <state-dir>
 #        fm-ctx-gauge.sh stop <state-dir>
 #        fm-ctx-gauge.sh session <state-dir> <session-id>
+#        fm-ctx-gauge.sh task <state-dir> <task-id>
 #        fm-ctx-gauge.sh report [--json] [--all]
 #
 # statusline  a Claude Code statusLine command. Reads the statusLine JSON on
@@ -24,6 +25,13 @@
 #             background_tasks, and stop_ts (the Stop record's own time). It
 #             reads no transcript and no busy-state, so a periodic check can
 #             afford it; with no record every field but session_id is null.
+# task        prints the same object for a crewmate's or scout's current
+#             session, which has no state/.lock-session to name it: the
+#             session of the newest statusline record written since the task's
+#             spawn (its meta spawn_gen) from a launch directory or cwd under
+#             its meta worktree=. Only an interactive session renders a status
+#             line, so a nested non-interactive run in the same worktree never
+#             answers. With no such record every field is null.
 # report     lists this home's sessions: the primary (the session id recorded
 #             in state/.lock-session), the newest session of every task whose
 #             meta it maps to, and every unmapped session seen in the last 24
@@ -229,6 +237,39 @@ cmd_session() {  # <state-dir> <session-id>
     + {session_id: $sid, background_tasks: ($st.background_tasks // null), stop_ts: ($st.ts // null)}'
 }
 
+cmd_task() {  # <state-dir> <task-id>
+  local state=${1:-} id=${2:-} meta line wt='' real='' spawn='' sid=''
+  case "$id" in '' | *[!A-Za-z0-9._-]*) usage ;; esac
+  [ -n "$state" ] || usage
+  meta="$state/$id.meta"
+  if [ -f "$meta" ] && [ ! -L "$meta" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        worktree=*) wt=${line#*=} ;;
+        spawn_gen=*) spawn=${line#*=} ;;
+      esac
+    done <"$meta"
+  fi
+  spawn=${spawn#s}
+  spawn=${spawn%%.*}
+  case "$spawn" in '' | *[!0-9]*) spawn=0 ;; esac
+  [ -z "$wt" ] || real=$(cd -P -- "$wt" 2>/dev/null && pwd) || real=''
+  if [ -n "$wt" ] && [ -d "$state/ctx" ]; then
+    sid=$(find "$state/ctx" -maxdepth 1 -type f -name '*.json' ! -name '*.stop.json' -exec cat {} + 2>/dev/null \
+      | jq -R -r -s --arg wt "$wt" --arg real "$real" --argjson since "$spawn" \
+        --argjson small "$CTX_SMALL_WINDOW" --argjson large "$CTX_LARGE_WINDOW" "$CTX_GAUGE_JQ"'
+        [split("\n")[] | fromjson? | select(type == "object" and .source == "statusline"
+           and (.session_id | type) == "string" and (.ts // 0) >= $since)
+         | select(any(.project_dir, .cwd; under($wt) or ($real != "" and under($real))))]
+        | max_by(.ts) | .session_id // empty' 2>/dev/null)
+  fi
+  if ctx_session_ok "$sid"; then
+    cmd_session "$state" "$sid"
+  else
+    printf '%s\n' '{"source":null,"percent":null,"input_tokens":null,"window":null,"ts":null,"window_inferred":false,"session_id":null,"background_tasks":null,"stop_ts":null}'
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # report
 
@@ -314,12 +355,14 @@ ctx_metas_json() {
          home: .[5], remote: .[6], spawn: (.[7] | tonumber)})'
 }
 
-# The per-session resolution rule from the header, shared by report and
-# session: the newer of the two records wins, and a stop count is sized by the
+# The per-session resolution rule from the header, shared by report, session,
+# and task: the newer of the two records wins, and a stop count is sized by the
 # session's own statusline window or the one inferable window. Callers pass
-# $small and $large.
+# $small and $large. under($root) is the task mapping test: a directory at or
+# below a task's worktree.
 # shellcheck disable=SC2016 # a jq program: jq expands its own variables
 CTX_GAUGE_JQ='
+    def under($root): $root != null and . != null and (. == $root or startswith($root + "/"));
     def gauge($sl; $st):
       (if $sl != null and ($st == null or $sl.ts >= $st.ts) then
          {source: "statusline", percent: $sl.percent, input_tokens: $sl.input_tokens, window: $sl.window, ts: $sl.ts}
@@ -342,7 +385,6 @@ ctx_rows() {  # <metas-json> <primary-session> <now> <all>
   jq -n -c --argjson metas "$1" --argjson recs "${recs:-[]}" --arg primary "$2" \
     --argjson now "$3" --argjson all "$4" --argjson small "$CTX_SMALL_WINDOW" \
     --argjson large "$CTX_LARGE_WINDOW" --argjson recent "$CTX_UNMAPPED_WINDOW" "$CTX_GAUGE_JQ"'
-    def under($root): $root != null and . != null and (. == $root or startswith($root + "/"));
     def owner($dirs):
       [$metas[] | . as $m | select(any($dirs[]; under($m.worktree) or under($m.worktree_real)))]
       | max_by(.spawn);
@@ -512,6 +554,7 @@ case "${1:-}" in
   statusline) shift; cmd_statusline "$@"; exit 0 ;;
   stop) shift; cmd_stop "$@"; exit 0 ;;
   session) shift; cmd_session "$@" ;;
+  task) shift; cmd_task "$@" ;;
   report) shift; cmd_report "$@" ;;
   -h | --help) help_text ;;
   *) usage ;;

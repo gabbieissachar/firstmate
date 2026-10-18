@@ -11,8 +11,9 @@
 #      other decision open, with a pending reply open, under host load, before
 #      the minimum interval or past the daily cap, below its threshold, and
 #      under the restart-floor guard. A finished child does not block.
-#   2. Scope: crewmates, scouts, non-Claude mates, and this home's own session
-#      are skipped with a logged reason; the off switch and a malformed
+#   2. Scope: non-Claude mates and this home's own session are skipped with a
+#      logged reason, and a crewmate is judged by the worker rules
+#      (tests/fm-rollover-crew.test.sh); the off switch and a malformed
 #      tunables file stop every roll.
 #   3. Dry-run (no config/rollover-live) logs what it would do and sends,
 #      records, and restarts nothing.
@@ -355,7 +356,7 @@ test_tick_scope_switches_and_dry_run() {
   assert_contains "$log" "home on: " "the pass should log its mode"
   assert_contains "$log" "dry-run: config/rollover-live is absent" "the default must be dry-run"
   assert_contains "$log" "self skip: the primary session is rolled by hand until rollover step D" "the primary must be skipped by name"
-  assert_contains "$log" "c9 skip: crewmates and scouts are rolled in rollover step E" "a crewmate must be skipped by name"
+  assert_contains "$log" "c9 ineligible: its record names no existing worktree" "a crewmate must be judged by the worker rules"
   assert_contains "$log" "sm2 skip: only Claude sessions roll for now; 'pi' is deferred" "a Pi mate must be skipped by name"
   assert_contains "$log" "sm1 dry-run: would roll: context 40%" "an eligible mate must be logged with what a roll would do"
   # Dry-run restarts nothing, sends nothing, and spends no attempt.

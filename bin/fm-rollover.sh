@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# fm-rollover.sh - automatic context rollover for Claude second mates: when a
-# session's context passes its threshold, ask it to persist everything it
-# holds only in conversation, wait for its own answer, restart it, and check
-# that the successor came up with its memory and pointer document.
+# fm-rollover.sh - automatic context rollover for the Claude sessions this home
+# supervises: when a second mate's, crewmate's, or scout's context passes its
+# threshold, ask it to write down everything it holds only in conversation,
+# wait for its own answer, restart it, and check that the successor came up
+# with what it needs.
 #
 # Usage: fm-rollover.sh tick
 #        fm-rollover.sh check <id>
@@ -18,12 +19,16 @@
 #        per home at a time.
 # check  Prints one session's verdict and exits 0 only when it is eligible.
 #        Read-only.
-# roll   One session's whole rollover. It judges the session again, records
-#        the attempt, and runs bin/fm-secondmate-restart.sh --rollover, which
-#        sends the marked request, waits for the session's own correlated
-#        answer, and relaunches only after `gate` passes. It then checks the
-#        successor, writes one audit record, and queues one `check:` wake
-#        that tells firstmate to give the captain a one-line notice.
+# roll   One session's whole rollover. It judges the session again and records
+#        the attempt. A second mate then goes through
+#        bin/fm-secondmate-restart.sh --rollover, which sends the marked
+#        request, waits for the session's own correlated answer, and relaunches
+#        only after `gate` passes. A worker is asked through its steering inbox,
+#        and after its own correlated answer and the same gate read here, it is
+#        relaunched through bin/fm-control.sh <id> relaunch --note-file with
+#        the note it wrote. Either way the roll then checks the successor,
+#        writes one audit record, and queues one `check:` wake that tells
+#        firstmate to give the captain a one-line notice.
 # gate   The pre-restart gate fm-secondmate-restart.sh --rollover runs between
 #        the first correlated answer and the relaunch. The session's latest
 #        correlated line is its answer: blocked, needs-decision, or failed
@@ -35,49 +40,80 @@
 #        read immediately: bin/fm-control.sh relaunch interrupts a busy agent,
 #        so never-mid-turn is this caller's job.
 #
-# Scope: Claude second mates of this home. This home's own session (the
-# primary, rollover step D, or a secondmate home's own session, which its
-# parent rolls), crewmates and scouts (step E), other harnesses (Pi and Codex
-# are deferred), and remote second mates (their busy-state and gauge records
-# are not readable here) are skipped with a logged reason.
+# Scope: Claude second mates, crewmates, and scouts of this home. This home's
+# own session (the primary, rollover step D, or a secondmate home's own
+# session, which its parent rolls), other harnesses (Pi and Codex are
+# deferred), and remote second mates (their busy-state and gauge records are
+# not readable here) are skipped with a logged reason.
 #
 # Eligibility, every item of which must hold:
 #   - the session's context is at or above `threshold` percent of its own
-#     window, read from the gauge records (bin/fm-ctx-gauge.sh session) of
-#     the session named in <home>/state/.lock-session; unknown never passes;
+#     window, read from the gauge records (bin/fm-ctx-gauge.sh) of the session
+#     named in <home>/state/.lock-session for a second mate, or of a worker's
+#     current session (bin/fm-ctx-gauge.sh task); unknown never passes;
 #   - restart-floor guard: its input-side tokens are at least twice `floor`,
 #     so a roll at least halves its context. A fresh Claude session starts at
 #     about 72k to 87k tokens, which is 36 to 44 percent of a 200k window, so a
 #     percent alone would roll a small-window session into a loop;
 #   - at least `min-interval` seconds since its last attempt, and fewer than
 #     `daily-cap` attempts in the last 24 hours. An attempt is every roll that
-#     sent the request, restarted or not, because the stow is the cost;
+#     sent the request, restarted or not, because writing everything down is
+#     the cost;
 #   - the host's 1-minute load average is at or below `max-load`;
 #   - quiet state: trusted busy-state idle (bin/fm-busy-lib.sh; unknown or a
 #     dead endpoint is never idle), exactly 0 background tasks in its Stop
-#     record (unknown fails), no non-terminal child (every task record in its
-#     home has a done or failed latest status), no open decision on its
-#     parent status log, which also carries every captain hold it placed
-#     (bin/fm-captain-hold.sh publishes them there), and no open pending reply;
-#   - a clean home, or one whose uncommitted paths the pointer document names
-#     (the request lists them and `gate` checks them).
+#     record (unknown fails), and no open decision on its status log. A
+#     second mate's status log is its parent channel, which also carries every
+#     captain hold it placed (bin/fm-captain-hold.sh publishes them there);
+#     it also needs no non-terminal child (every task record in its home has
+#     a done or failed latest status) and no open pending reply. A worker
+#     also needs a latest status other than done or failed (its task is not
+#     over), no unhandled steering message, and, for a ship, no no-mistakes
+#     validation run under way: bin/fm-crew-state.sh reads its run-step, and
+#     any run-step state but done or failed is mid-pipeline;
+#   - a clean home or worktree, or one whose uncommitted paths the pointer
+#     document names (the request lists them and the gate checks them).
+#
+# Workers (crewmates and scouts). A worker is not a supervisor, so it is not
+# asked to run /stow, which curates a firstmate home's memory; the request
+# (worker_request below) is the worker-scoped whole write-down instead: at a
+# safe stopping point, commit what its instructions allow, write everything
+# conversation-only down (a scout into its report as well), write a pointer
+# document - its note - to data/<id>/handoffs/<UTC>.md in this home,
+# acknowledge the message, and answer with one correlated status line. The
+# ready answer is `paused`, because done on a worker's status log means its
+# task is finished; `working` declines for now. The gate then needs that
+# paused answer as the worker's latest status, a non-empty note naming every
+# uncommitted path in its worktree, for a scout a non-empty report at
+# data/<id>/report.md written since the request, and the quiet state above,
+# re-read. bin/fm-control.sh relaunch --note-file appends the note to the
+# worker's brief as a progress note, so the successor starts from its brief
+# and the note. A roll that ends without a restart after the worker answered
+# paused (held, or a relaunch refused before it stopped the agent) sends it
+# one message calling the roll off, so it does not sit waiting for a restart
+# that is not coming.
 #
 # Switches and tunables, all local to this home and never inherited
 # (docs/configuration.md "Context rollover" owns the operator contract):
 #   config/rollover-off   any presence stops every roll, including one under
 #                         way before it sends its request or restarts.
-#   config/rollover-live  a regular file enables live rolling; empty, it
-#                         covers every eligible session, and with session ids
-#                         listed one per line it covers only those. Absent
+#   config/rollover-live  a regular file enables live rolling for second
+#                         mates; empty, it covers every eligible one, and with
+#                         ids listed one per line it covers only those. Absent
 #                         means dry-run. Nothing in firstmate creates it.
+#   config/rollover-crew-live  the same switch, separately, for crewmates and
+#                         scouts. Absent means dry-run for every worker.
+#                         Nothing in firstmate creates it.
 #   config/rollover       optional tunables, one per line: `<key> <value>`, or
 #                         `<key> <session-id> <value>` for one session, which
-#                         wins. Keys: threshold (percent, 1-100, default 35),
-#                         floor (tokens, default 87000), min-interval (seconds,
-#                         default 7200), daily-cap (default 4), and max-load
-#                         (all sessions only, default 8 per CPU). Blank lines
-#                         and lines starting with # are skipped. Anything else
-#                         stops every roll until it is fixed.
+#                         wins. Keys: threshold (percent, 1-100; default 35 for
+#                         a second mate and 30 for a worker, and a line for
+#                         every session sets both), floor (tokens, default
+#                         87000), min-interval (seconds, default 7200),
+#                         daily-cap (default 4), and max-load (all sessions
+#                         only, default 8 per CPU). Blank lines and lines
+#                         starting with # are skipped. Anything else stops
+#                         every roll until it is fixed.
 #
 # Records, under state/rollover/:
 #   log            decision log: one line per verdict change and per roll step.
@@ -86,29 +122,35 @@
 #   <id>.verdict   the verdict last logged, numbers aside, so an unchanged one
 #                  stays quiet.
 #   .rolling/      the one-roll-per-home lock, holding the roller's pid.
-# In the mate's home: data/handoffs/<UTC>.md is the pointer document,
+# In a mate's home: data/handoffs/<UTC>.md is the pointer document,
 # data/handoffs/<UTC>.verify the successor's quotes, and state/.pending-handoff
 # names the pointer document while a roll is under way; bin/fm-session-start.sh
 # prints it as the digest's first line. A roll removes the marker when it ends.
+# For a worker, data/<id>/handoffs/<UTC>.md in this home is its note.
 #
-# Successor check: after the restart, the new session must take the helm (a
-# new id in <home>/state/.lock-session with its session start recorded
-# complete), then answer a marked request by writing the .verify file from its
-# session-start output alone: the pointer document path the digest named, and
-# the last non-empty line of data/learnings.md and data/captain.md (ABSENT for
-# a missing file). Memory prints last in the digest, so those lines are the
-# first thing a truncated hook output loses. Firstmate plants a distinctive
-# last line in each for a proof run.
+# Successor check, second mate: after the restart, the new session must take
+# the helm (a new id in <home>/state/.lock-session with its session start
+# recorded complete), then answer a marked request by writing the .verify file
+# from its session-start output alone: the pointer document path the digest
+# named, and the last non-empty line of data/learnings.md and data/captain.md
+# (ABSENT for a missing file). Memory prints last in the digest, so those
+# lines are the first thing a truncated hook output loses. Firstmate plants a
+# distinctive last line in each for a proof run.
+# Successor check, worker: the relaunch journal reached complete, the brief's
+# last progress note carries the note's first line, and a new session recorded
+# its context for the worktree. A worker has no session-start digest; its
+# brief, note included, is its launch prompt.
 #
 # Failure rule: a session that does not answer the request is never restarted.
 # Its notice tells firstmate to hand it to stuck-crewmate-recovery and tell the
 # captain. Every other refusal leaves the agent running and says why.
 #
 # Environment knobs (seconds):
-#   FM_ROLLOVER_IDLE_WAIT    gate's wait for the done answer and quiet state (600)
+#   FM_ROLLOVER_IDLE_WAIT    gate's wait for the ready answer and quiet state (600)
 #   FM_ROLLOVER_VERIFY_WAIT  wait for the successor's helm and its answer (1200)
-#   FM_ROLLOVER_POLL         poll interval for both waits (5)
-#   FM_SECONDMATE_PERSIST_WAIT bounds the persist answer (fm-secondmate-restart.sh)
+#   FM_ROLLOVER_ANSWER_WAIT  a worker's wait for its first correlated answer (900)
+#   FM_ROLLOVER_POLL         poll interval for every wait (5)
+#   FM_SECONDMATE_PERSIST_WAIT bounds a second mate's answer (fm-secondmate-restart.sh)
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -116,6 +158,7 @@ FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
+DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 RDIR="$STATE/rollover"
 
 usage() {
@@ -134,12 +177,16 @@ esac
 . "$SCRIPT_DIR/fm-pending-reply-lib.sh"
 # shellcheck source=bin/fm-wake-lib.sh
 . "$SCRIPT_DIR/fm-wake-lib.sh"
+# shellcheck source=bin/fm-task-inbox-lib.sh
+. "$SCRIPT_DIR/fm-task-inbox-lib.sh"
 
 IDLE_WAIT=${FM_ROLLOVER_IDLE_WAIT:-600}
 VERIFY_WAIT=${FM_ROLLOVER_VERIFY_WAIT:-1200}
+ANSWER_WAIT=${FM_ROLLOVER_ANSWER_WAIT:-900}
 POLL=${FM_ROLLOVER_POLL:-5}
 case "$IDLE_WAIT" in ''|*[!0-9]*) IDLE_WAIT=600 ;; esac
 case "$VERIFY_WAIT" in ''|*[!0-9]*) VERIFY_WAIT=1200 ;; esac
+case "$ANSWER_WAIT" in ''|*[!0-9]*) ANSWER_WAIT=900 ;; esac
 case "$POLL" in ''|*[!0-9]*|0) POLL=5 ;; esac
 
 now() { date +%s; }
@@ -176,15 +223,30 @@ rotate_log() {
   tail -n 2000 "$f" > "$f.tmp.$$" 2>/dev/null && mv -f "$f.tmp.$$" "$f"
 }
 
+# The first line of <text> that carries anything.
+first_line() {
+  printf '%s\n' "$1" | sed -n '/./{s/^error: //;p;q;}'
+}
+
 # --- switches and tunables -------------------------------------------------
 
 off_switch() {
   [ -e "$CONFIG/rollover-off" ] || [ -L "$CONFIG/rollover-off" ]
 }
 
-# 0 when config/rollover-live enables live rolling for <id>.
-live_for() {  # <id>
-  local f="$CONFIG/rollover-live" line listed=0
+# The live switch for a session of <kind>: second mates and workers each have
+# their own, so a worker proof run cannot go live for second mates or back.
+live_name() {  # <kind>
+  case "$1" in
+    secondmate) printf 'rollover-live' ;;
+    *) printf 'rollover-crew-live' ;;
+  esac
+}
+
+# 0 when the live switch for <kind> enables live rolling for <id>.
+live_for() {  # <id> <kind>
+  local f line listed=0
+  f="$CONFIG/$(live_name "$2")"
   [ -f "$f" ] && [ ! -L "$f" ] || return 1
   while IFS= read -r line || [ -n "$line" ]; do
     line=$(printf '%s' "$line" | tr -d '[:space:]')
@@ -195,15 +257,24 @@ live_for() {  # <id>
   [ "$listed" -eq 0 ]
 }
 
-live_summary() {
-  local f="$CONFIG/rollover-live" ids
-  [ -f "$f" ] && [ ! -L "$f" ] || { printf 'dry-run: config/rollover-live is absent, so nothing is sent or restarted'; return; }
+live_summary_for() {  # <kind> <noun>
+  local name f ids
+  name=$(live_name "$1")
+  f="$CONFIG/$name"
+  if [ ! -f "$f" ] || [ -L "$f" ]; then
+    printf '%s: dry-run: config/%s is absent, so nothing is sent or restarted' "$2" "$name"
+    return
+  fi
   ids=$(sed 's/[[:space:]]//g; /^$/d; /^#/d' "$f" | paste -sd ',' -)
   if [ -n "$ids" ]; then
-    printf 'live for %s; every other session is dry-run' "$ids"
+    printf '%s: live for %s; every other one is dry-run' "$2" "$ids"
   else
-    printf 'live for every eligible session'
+    printf '%s: live for every eligible one' "$2"
   fi
+}
+
+live_summary() {
+  printf '%s; %s' "$(live_summary_for secondmate 'second mates')" "$(live_summary_for ship 'crewmates and scouts')"
 }
 
 CONF_ERR=
@@ -327,22 +398,25 @@ roll_lock_release() {
 # --- judging one session --------------------------------------------------------
 
 # judge <id> fills RV_CODE (eligible, skip, or ineligible) and RV_DETAIL, and
-# for a local Claude second mate RV_HOME, RV_SID, RV_PCT, RV_TOKENS, RV_WINDOW,
-# RV_BG, and RV_DIRTY (its uncommitted paths, one per line).
-RV_CODE='' RV_DETAIL='' RV_HOME='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY=''
+# for a session in scope RV_KIND (secondmate, ship, or scout), RV_DIR (the
+# checkout whose uncommitted paths the pointer document must name: a second
+# mate's home or a worker's worktree), RV_SID, RV_PCT, RV_TOKENS, RV_WINDOW,
+# RV_BG, and RV_DIRTY (those uncommitted paths, one per line); RV_HOME is a
+# second mate's home.
+RV_CODE='' RV_DETAIL='' RV_KIND='' RV_HOME='' RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY=''
 rv() { RV_CODE=$1; RV_DETAIL=$2; }
 
 judge_scope() {  # <id>
-  local id=$1 meta="$STATE/$1.meta" kind harness
-  RV_HOME='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY=''
+  local id=$1 meta="$STATE/$1.meta" kind harness wt
+  RV_KIND='' RV_HOME='' RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY=''
   if [ ! -f "$meta" ] || [ -L "$meta" ]; then
     rv skip "no task record for $id in this home"; return 1
   fi
   kind=$(fm_meta_get "$meta" kind)
   harness=$(fm_meta_get "$meta" harness)
   case "$kind" in
-    secondmate) ;;
-    ''|ship|scout) rv skip "crewmates and scouts are rolled in rollover step E, which is not built"; return 1 ;;
+    secondmate|ship|scout) ;;
+    '') kind=ship ;;
     *) rv skip "kind '$kind' is not rolled"; return 1 ;;
   esac
   case "$harness" in
@@ -352,21 +426,56 @@ judge_scope() {  # <id>
   if [ -n "$(fm_meta_get "$meta" remote_host)" ]; then
     rv skip "a remote second mate's busy-state and gauge are not readable from this home"; return 1
   fi
-  RV_HOME=$(fm_meta_get "$meta" home)
-  if [ -z "$RV_HOME" ] || [ ! -d "$RV_HOME" ] || [ "$(cat "$RV_HOME/.fm-secondmate-home" 2>/dev/null)" != "$id" ]; then
-    rv ineligible "its record names no seeded home of its own"; return 1
+  RV_KIND=$kind
+  if [ "$kind" = secondmate ]; then
+    RV_HOME=$(fm_meta_get "$meta" home)
+    if [ -z "$RV_HOME" ] || [ ! -d "$RV_HOME" ] || [ "$(cat "$RV_HOME/.fm-secondmate-home" 2>/dev/null)" != "$id" ]; then
+      rv ineligible "its record names no seeded home of its own"; return 1
+    fi
+    RV_DIR=$RV_HOME
+    return 0
   fi
+  wt=$(fm_meta_get "$meta" worktree)
+  if [ -z "$wt" ] || [ ! -d "$wt" ]; then
+    rv ineligible "its record names no existing worktree"; return 1
+  fi
+  if [ ! -f "$DATA/$id/brief.md" ] || [ -L "$DATA/$id/brief.md" ]; then
+    rv ineligible "it has no instructions at data/$id/brief.md for a relaunch to carry its note"; return 1
+  fi
+  RV_DIR=$wt
   return 0
+}
+
+# The session the gauge reads for <id>: a second mate's from its home's
+# .lock-session, a worker's from its newest gauge record (fm-ctx-gauge.sh task).
+session_of() {  # <id>
+  local sid
+  if [ "$RV_KIND" = secondmate ]; then
+    sid=$(sed -n '1p' "$RV_HOME/state/.lock-session" 2>/dev/null)
+  else
+    sid=$("$SCRIPT_DIR/fm-ctx-gauge.sh" task "$STATE" "$1" 2>/dev/null | jq -r '.session_id // empty' 2>/dev/null)
+  fi
+  case "$sid" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+  printf '%s' "$sid"
 }
 
 judge_context() {  # <id>
   local id=$1 threshold floor ctx src pct
-  threshold=$(conf_get threshold "$id" 35)
+  if [ "$RV_KIND" = secondmate ]; then
+    threshold=$(conf_get threshold "$id" 35)
+  else
+    threshold=$(conf_get threshold "$id" 30)
+  fi
   floor=$(conf_get floor "$id" 87000)
-  RV_SID=$(sed -n '1p' "$RV_HOME/state/.lock-session" 2>/dev/null)
-  case "$RV_SID" in
-    ''|*[!A-Za-z0-9_-]*) RV_SID=; rv ineligible "its session id is unknown (no <home>/state/.lock-session)"; return 1 ;;
-  esac
+  if ! RV_SID=$(session_of "$id"); then
+    RV_SID=
+    if [ "$RV_KIND" = secondmate ]; then
+      rv ineligible "its session id is unknown (no <home>/state/.lock-session)"
+    else
+      rv ineligible "no gauge record names its session, so its context is unknown"
+    fi
+    return 1
+  fi
   ctx=$("$SCRIPT_DIR/fm-ctx-gauge.sh" session "$STATE" "$RV_SID" 2>/dev/null) || ctx=
   IFS=$'\t' read -r src pct RV_TOKENS RV_WINDOW RV_BG <<EOF
 $(printf '%s' "$ctx" | jq -r '[(.source // "-"), (.percent // "-"), (.input_tokens // "-"), (.window // "-"), (.background_tasks // "-")] | map(tostring) | @tsv' 2>/dev/null)
@@ -406,21 +515,41 @@ judge_pacing() {  # <id>
   return 0
 }
 
+# The trusted busy-state read of <id>'s agent, or nothing when it cannot be read.
+busy_of() {  # <id>
+  local meta="$STATE/$1.meta"
+  fm_busy_classify_live "$(fm_backend_of_meta "$meta")" "$(fm_backend_target_of_meta "$meta")" \
+    "$(fm_meta_get "$meta" harness)" "$1" "$STATE" 2>/dev/null
+}
+
 # The quiet-state checks, shared by tick and gate.
 judge_quiet() {  # <id>
-  local id=$1 meta="$STATE/$1.meta" busy child line verb open
-  busy=$(fm_busy_classify_live "$(fm_backend_of_meta "$meta")" "$(fm_backend_target_of_meta "$meta")" \
-    "$(fm_meta_get "$meta" harness)" "$id" "$STATE" 2>/dev/null) || busy=
+  local id=$1 busy open
+  busy=$(busy_of "$id") || busy=
   case "$busy" in
     idle\ *) ;;
     *) rv ineligible "busy-state is '${busy:-unknown}', and only a trusted idle may roll"; return 1 ;;
   esac
-  [ -n "$RV_SID" ] || RV_SID=$(sed -n '1p' "$RV_HOME/state/.lock-session" 2>/dev/null)
-  case "$RV_SID" in ''|*[!A-Za-z0-9_-]*) rv ineligible "its session id is unknown"; return 1 ;; esac
+  [ -n "$RV_SID" ] || RV_SID=$(session_of "$id") || RV_SID=
+  [ -n "$RV_SID" ] || { rv ineligible "its session id is unknown"; return 1; }
   RV_BG=$("$SCRIPT_DIR/fm-ctx-gauge.sh" session "$STATE" "$RV_SID" 2>/dev/null | jq -r '.background_tasks // "-"' 2>/dev/null)
   if [ "$RV_BG" != 0 ]; then
     rv ineligible "its background tasks are '${RV_BG:--}' (the Stop record must show exactly 0)"; return 1
   fi
+  if [ "$RV_KIND" = secondmate ]; then
+    judge_quiet_mate "$id" || return 1
+  else
+    judge_quiet_worker "$id" || return 1
+  fi
+  open=$(status_open_decisions "$STATE/$id.status" "$RV_KIND")
+  if [ -n "$open" ]; then
+    rv ineligible "it has an open decision or captain hold on its status log (key ${open%%	*})"; return 1
+  fi
+  return 0
+}
+
+judge_quiet_mate() {  # <id>
+  local id=$1 child line verb
   if [ ! -d "$RV_HOME/state" ] || [ ! -r "$RV_HOME/state" ]; then
     rv ineligible "its home's task records are unreadable"; return 1
   fi
@@ -435,27 +564,45 @@ judge_quiet() {  # <id>
       *) rv ineligible "its child task $child is still under way (latest status: ${verb:-none})"; return 1 ;;
     esac
   done
-  open=$(status_open_decisions "$STATE/$id.status")
-  if [ -n "$open" ]; then
-    rv ineligible "it has an open decision or captain hold on its status log (key ${open%%	*})"; return 1
-  fi
   if fm_pending_reply_task_has_open "$STATE" "$id"; then
     rv ineligible "it owes an open pending reply"; return 1
   fi
   return 0
 }
 
+judge_quiet_worker() {  # <id>
+  local id=$1 line verb msg crew
+  line=$(last_status_line "$STATE/$id.status")
+  status_line_verb "$line" verb
+  case "$verb" in
+    done|failed) rv ineligible "its latest status is $verb, so its task is over and there is nothing to roll"; return 1 ;;
+  esac
+  if msg=$(fm_task_inbox_oldest_unhandled "$STATE" "$id"); then
+    rv ineligible "it has not handled the steering message ${msg##*/} yet"; return 1
+  fi
+  [ "$RV_KIND" = ship ] || return 0
+  # bin/fm-crew-state.sh owns attributing a no-mistakes run to this worktree.
+  crew=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-crew-state.sh" "$id" 2>/dev/null) || crew=
+  case "$crew" in
+    '') rv ineligible "its current state cannot be read, so a validation run under way cannot be ruled out"; return 1 ;;
+    'state: done '*|'state: failed '*) ;;
+    *'source: run-step'*) rv ineligible "it is mid-pipeline: a no-mistakes validation run is under way ($crew)"; return 1 ;;
+  esac
+  return 0
+}
+
 judge() {  # <id>
-  local id=$1
+  local id=$1 where=home
   judge_scope "$id" || return 1
   judge_context "$id" || return 1
   judge_pacing "$id" || return 1
   judge_quiet "$id" || return 1
-  if ! RV_DIRTY=$(git -C "$RV_HOME" status --porcelain 2>/dev/null | cut -c4-); then
-    rv ineligible "its home's uncommitted changes cannot be read"; return 1
+  [ "$RV_KIND" = secondmate ] || where=worktree
+  if ! RV_DIRTY=$(git -C "$RV_DIR" status --porcelain 2>/dev/null | cut -c4-); then
+    rv ineligible "its $where's uncommitted changes cannot be read"; return 1
   fi
   if [ -n "$RV_DIRTY" ]; then
-    rv eligible "context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), idle, nothing in flight; its home has $(printf '%s\n' "$RV_DIRTY" | grep -c .) uncommitted paths its pointer document must name"
+    rv eligible "context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), idle, nothing in flight; its $where has $(printf '%s\n' "$RV_DIRTY" | grep -c .) uncommitted paths its pointer document must name"
   else
     rv eligible "context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), idle, nothing in flight"
   fi
@@ -470,13 +617,13 @@ start_roll() {  # <id>
   # Its own process group and nohup, so the roll outlives this pass and the
   # watcher cycle that started it; a roll waits many minutes on the session.
   set -m 2>/dev/null || true
-  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" FM_DATA_OVERRIDE="$DATA" \
     nohup "$SCRIPT_DIR/fm-rollover.sh" roll "$1" >/dev/null 2>&1 </dev/null &
   [ "$monitor_was_on" -eq 1 ] || set +m 2>/dev/null || true
 }
 
 cmd_tick() {
-  local meta id started=0 own
+  local meta id started=0 own would
   mkdir -p "$RDIR" || return 1
   rotate_log
   if off_switch; then
@@ -506,8 +653,13 @@ cmd_tick() {
       rlog_verdict "$id" "$RV_CODE" "$RV_DETAIL"
       continue
     fi
-    if ! live_for "$id"; then
-      rlog_verdict "$id" dry-run "would roll: $RV_DETAIL; it would be asked for its pointer document and the whole stow, restarted through fm-secondmate-restart.sh after its own answer, and its successor checked; nothing was sent"
+    if ! live_for "$id" "$RV_KIND"; then
+      if [ "$RV_KIND" = secondmate ]; then
+        would="it would be asked for its pointer document and the whole stow, restarted through fm-secondmate-restart.sh after its own answer, and its successor checked"
+      else
+        would="it would be asked, through its steering inbox, to write everything down and its note at a safe stopping point, relaunched through fm-control.sh relaunch --note-file after its own answer, and its successor checked"
+      fi
+      rlog_verdict "$id" dry-run "would roll: $RV_DETAIL; $would; nothing was sent"
       continue
     fi
     if [ "$started" -eq 1 ] || roll_running; then
@@ -527,8 +679,8 @@ cmd_check() {  # <id>
   if off_switch; then echo "off: config/rollover-off is present"; exit 1; fi
   conf_load || { echo "config-error: $CONF_ERR"; exit 1; }
   judge "$id"
-  if [ "$RV_CODE" = eligible ] && ! live_for "$id"; then
-    printf 'eligible: %s (dry-run: config/rollover-live does not cover it)\n' "$RV_DETAIL"
+  if [ "$RV_CODE" = eligible ] && ! live_for "$id" "$RV_KIND"; then
+    printf 'eligible: %s (dry-run: config/%s does not cover it)\n' "$RV_DETAIL" "$(live_name "$RV_KIND")"
   else
     printf '%s: %s\n' "$RV_CODE" "$RV_DETAIL"
   fi
@@ -537,8 +689,64 @@ cmd_check() {  # <id>
 
 # --- gate ----------------------------------------------------------------------
 
+# One read of the pre-restart gate for <id>, whose scope judge_scope set.
+# Returns 0 to restart now, 1 to refuse, and 2 to keep waiting, with RV_DETAIL
+# saying why. A second mate's ready answer is done and <document> its pointer
+# document; a worker's is paused and <document> its note. <asked> is when the
+# request went out, which a scout's report must postdate.
+gate_once() {  # <id> <corr> <document> <asked-epoch>
+  local id=$1 corr=$2 doc=$3 asked=$4 answer verb ready='done' paper='pointer document' where=home path report mtime
+  if [ "$RV_KIND" != secondmate ]; then
+    ready=paused paper=note where=worktree
+  fi
+  if off_switch; then RV_DETAIL="the off switch config/rollover-off is present"; return 1; fi
+  # The first correlated line released the wait; the latest one is the
+  # session's actual answer, so an early acknowledgement is not enough.
+  answer=$(last_answer "$STATE/$id.status" "$corr")
+  [ -n "$answer" ] || { RV_DETAIL="no correlated answer is on its status log"; return 1; }
+  status_line_verb "$answer" verb
+  case "$verb:$RV_KIND" in
+    "$ready":*) ;;
+    blocked:*|needs-decision:*|failed:*)
+      RV_DETAIL="it answered $verb: $(status_line_note "$answer")"; return 1 ;;
+    done:ship|done:scout)
+      RV_DETAIL="it answered done, which on its status log means its task is finished"; return 1 ;;
+    working:ship|working:scout)
+      RV_DETAIL="it declined for now: $(status_line_note "$answer")"; return 1 ;;
+    *) RV_DETAIL="its latest answer is a '${verb:-unrecognized}' line, not $ready"; return 2 ;;
+  esac
+  if [ ! -f "$doc" ] || [ -L "$doc" ] || [ ! -s "$doc" ]; then
+    RV_DETAIL="it answered $ready but wrote no $paper at $doc"; return 1
+  fi
+  if ! RV_DIRTY=$(git -C "$RV_DIR" status --porcelain 2>/dev/null | cut -c4-); then
+    RV_DETAIL="its $where's uncommitted changes cannot be read"; return 1
+  fi
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    grep -qF -- "$path" "$doc" || { RV_DETAIL="its $paper does not name the uncommitted path $path"; return 1; }
+  done <<EOF
+$RV_DIRTY
+EOF
+  if [ "$RV_KIND" != secondmate ]; then
+    # A worker that answered and then went on writing status lines did not stop.
+    if [ "$(last_status_line "$STATE/$id.status")" != "$answer" ]; then
+      RV_DETAIL="it wrote another status line after its answer, so it did not stop for the restart"; return 1
+    fi
+  fi
+  if [ "$RV_KIND" = scout ]; then
+    report="$DATA/$id/report.md"
+    mtime=$(fm_path_mtime "$report" 2>/dev/null) || mtime=0
+    if [ ! -f "$report" ] || [ -L "$report" ] || [ ! -s "$report" ] || [ "${mtime:-0}" -lt "$asked" ]; then
+      RV_DETAIL="its report at $report was not written since the request, so its findings would stay only in the conversation"; return 1
+    fi
+  fi
+  RV_SID=
+  judge_quiet "$id" && return 0
+  return 2
+}
+
 cmd_gate() {  # <id> --corr <corr> --handoff <path>
-  local id=${1:-} corr='' handoff='' answer verb='' path deadline
+  local id=${1:-} corr='' handoff='' deadline rc
   shift || true
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -552,33 +760,10 @@ cmd_gate() {  # <id> --corr <corr> --handoff <path>
   judge_scope "$id" || { echo "$RV_DETAIL"; exit 1; }
   deadline=$(( $(now) + IDLE_WAIT ))
   while :; do
-    if off_switch; then echo "the off switch config/rollover-off is present"; exit 1; fi
-    # The first correlated line released the wait; the latest one is the
-    # session's actual answer, so an early working line is not enough.
-    answer=$(last_answer "$STATE/$id.status" "$corr")
-    [ -n "$answer" ] || { echo "no correlated answer is on its status log"; exit 1; }
-    status_line_verb "$answer" verb
-    case "$verb" in
-      blocked|needs-decision|failed)
-        echo "it answered $verb: $(status_line_note "$answer")"; exit 1 ;;
-      done)
-        if [ ! -f "$handoff" ] || [ -L "$handoff" ] || [ ! -s "$handoff" ]; then
-          echo "it answered done but wrote no pointer document at $handoff"; exit 1
-        fi
-        if ! RV_DIRTY=$(git -C "$RV_HOME" status --porcelain 2>/dev/null | cut -c4-); then
-          echo "its home's uncommitted changes cannot be read"; exit 1
-        fi
-        while IFS= read -r path; do
-          [ -n "$path" ] || continue
-          grep -qF -- "$path" "$handoff" || { echo "its pointer document does not name the uncommitted path $path"; exit 1; }
-        done <<EOF
-$RV_DIRTY
-EOF
-        RV_SID=
-        judge_quiet "$id" && exit 0
-        ;;
-      *) rv waiting "its latest answer is a '${verb:-unrecognized}' line, not done" ;;
-    esac
+    gate_once "$id" "$corr" "$handoff" 0
+    rc=$?
+    [ "$rc" -ne 0 ] || exit 0
+    [ "$rc" -eq 2 ] || { echo "$RV_DETAIL"; exit 1; }
     [ "$(now)" -lt "$deadline" ] || { echo "after its answer, $RV_DETAIL (waited ${IDLE_WAIT}s)"; exit 1; }
     sleep "$POLL"
   done
@@ -604,6 +789,38 @@ verify_request() {  # <verify-path>
   printf '%s\n' "learnings: <the last non-empty line of data/learnings.md exactly as your session start printed it; ABSENT if it printed that file as absent; NOT SEEN if your context does not show it>"
   printf '%s\n' "captain: <the same for data/captain.md>"
   printf '%s\n' "Then reply on your parent channel with a done line saying it is written."
+}
+
+# The worker variant of the rollover request; the header's Workers paragraph
+# says why it differs from the second mate's (bin/fm-secondmate-restart-lib.sh).
+# <dirty-paths> is the worktree's uncommitted paths, one per line, which the
+# note must name before the restart may run.
+worker_request() {  # <kind> <corr> <note> <report> [<dirty-paths>]
+  local kind=$1 corr=$2 note=$3 report=$4 dirty=${5:-} named
+  printf '%s\n' "Context rollover: your session has passed its context threshold, so firstmate will restart you to save tokens. The restart keeps your local copy, every commit, and every uncommitted change, and drops this conversation: your successor starts from your instructions plus the note you write now. Finish the step you are on without starting another, then do these in order."
+  printf '%s\n' "1. Write down everything that exists only in this conversation. Commit finished work on your branch where your instructions allow it (do not push for this), and put the rest - decisions and why, what you tried that failed, and every instruction firstmate or the captain gave you directly in this conversation - into the note below."
+  if [ "$kind" = scout ]; then
+    printf '%s\n' "   Also write everything you have found so far into your report at $report, marking what is still unfinished; you will not be restarted until that report is written."
+  fi
+  printf '%s\n' "2. Write the note for your successor at $note: the next step, where you are in the task, each item that existed only in this conversation and where it now lives, pointers to the files, commits, and records that hold your state, the skills to load first, any background job or monitor it must start again, and nothing sensitive - no secrets, credentials, tokens, or personal data. Firstmate appends this note to your instructions as a progress note."
+  if [ -n "$dirty" ]; then
+    named=$(printf '%s\n' "$dirty" | sed '/^$/d' | paste -sd ',' - | sed 's/,/, /g')
+    printf '%s\n' "   Your local copy has uncommitted changes. Under a heading \"## Uncommitted changes\" in that note, name each of these paths and why it stays uncommitted: $named."
+  fi
+  printf '%s\n' "3. Acknowledge this message the usual way, stop any background job or monitor you started, then append this one status line and end your turn without starting new work: paused [corr=$corr] [at=<epoch>]: ready for the context rollover; note at $note"
+  printf '%s\n' "Never answer with done: on your status log that means your task is finished. If you cannot stop safely now - mid-change, a validation run under way, or something you cannot write down - append working [corr=$corr] [at=<epoch>]: not ready for the context rollover: <why> instead and carry on; firstmate asks again later."
+}
+
+# A worker that answered paused stopped for a restart that is not coming; tell
+# it so, once, so it does not sit idle. Any other answer left it working.
+call_off() {  # <id> <corr> <reason>
+  local answer verb
+  answer=$(last_answer "$STATE/$1.status" "$2")
+  status_line_verb "$answer" verb
+  [ "$verb" = paused ] || return 0
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-send.sh" "$1" \
+    "Context rollover called off: $3. You are not being restarted now, so carry on with your task from where you stopped; leave the note where it is." \
+    >/dev/null 2>&1 || rlog "$1" "the call-off message could not be delivered"
 }
 
 norm() { tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'; }
@@ -647,7 +864,7 @@ verify_successor() {  # <id> <home> <old-sid> <handoff> <verify-path>
   if ! out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_PENDING_REPLY_EXISTING_CORR="$corr" \
     "$SCRIPT_DIR/fm-send.sh" "$id" "$request" 2>&1); then
     fm_pending_reply_discard_undelivered "$STATE" "$corr" >/dev/null 2>&1 || true
-    VERIFY_DETAIL="the check request could not be delivered: $(printf '%s\n' "$out" | sed -n '/./{p;q;}')"; return
+    VERIFY_DETAIL="the check request could not be delivered: $(first_line "$out")"; return
   fi
   until fm_pending_reply_try_resolve "$STATE" "$corr"; do
     [ "$(now)" -lt "$deadline" ] || { VERIFY_DETAIL="the successor did not answer the check within ${VERIFY_WAIT}s"; return; }
@@ -671,19 +888,45 @@ verify_successor() {  # <id> <home> <old-sid> <handoff> <verify-path>
   fi
 }
 
-cmd_roll() {  # <id>
-  local id=${1:-} stamp handoff vfile marker tmp start out line outcome detail reason new_tokens old_sid pct tokens window
-  case "$id" in ''|*[!A-Za-z0-9._-]*) echo "error: roll needs a task id" >&2; exit 2 ;; esac
-  roll_lock_take || { rlog "$id" "roll not started: another roll in this home is under way"; exit 0; }
-  trap roll_lock_release EXIT
-  if off_switch; then rlog "$id" "roll not started: config/rollover-off is present"; exit 0; fi
-  conf_load || { rlog "$id" "roll not started: $CONF_ERR"; exit 1; }
-  if ! live_for "$id"; then rlog "$id" "roll not started: config/rollover-live does not cover it (dry-run)"; exit 0; fi
-  judge "$id"
-  [ "$RV_CODE" = eligible ] || { rlog "$id" "roll not started: $RV_DETAIL"; exit 0; }
-  old_sid=$RV_SID pct=$RV_PCT tokens=$RV_TOKENS window=$RV_WINDOW
+# A worker's successor check. Fills VERIFY, VERIFY_DETAIL, and NEW_SID.
+verify_worker() {  # <id> <old-sid> <note> <restart-epoch>
+  local id=$1 old=$2 note=$3 since=$4 brief="$DATA/$1/brief.md" phase first deadline ctx sid ts
+  VERIFY=fail
+  phase=$(sed -n 's/^phase=//p' "$STATE/$id.control-relaunch" 2>/dev/null | tail -1)
+  [ "$phase" = complete ] || { VERIFY_DETAIL="its relaunch record reads phase '${phase:-none}', not complete"; return; }
+  first=$(awk 'NF { print; exit }' "$note" 2>/dev/null)
+  if [ -z "$first" ] || ! awk -v want="$first" '
+      /^## Progress note \(/ { seen = 1; text = ""; next }
+      seen { text = text $0 "\n" }
+      END { exit !(seen && index(text, want) > 0) }' "$brief" 2>/dev/null; then
+    VERIFY_DETAIL="its instructions' last progress note does not carry its note"; return
+  fi
+  deadline=$(( $(now) + VERIFY_WAIT ))
+  while :; do
+    ctx=$("$SCRIPT_DIR/fm-ctx-gauge.sh" task "$STATE" "$id" 2>/dev/null)
+    sid=$(printf '%s' "$ctx" | jq -r '.session_id // empty' 2>/dev/null)
+    ts=$(printf '%s' "$ctx" | jq -r '.ts // 0' 2>/dev/null)
+    case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+    if [ -n "$sid" ] && [ "$sid" != "$old" ] && [ "$ts" -ge "$since" ]; then
+      NEW_SID=$sid
+      break
+    fi
+    [ "$(now)" -lt "$deadline" ] || { VERIFY_DETAIL="no new session recorded its context for the worktree within ${VERIFY_WAIT}s"; return; }
+    sleep "$POLL"
+  done
+  VERIFY=pass
+  VERIFY_DETAIL="it relaunched with its note as the last progress note in its instructions and took over as session $NEW_SID"
+}
+
+# The kind-specific halves of a roll set ROLL_OUTCOME (restarted, unanswered,
+# held, or failed), ROLL_DETAIL, ROLL_DOC (the pointer document or note), and
+# ROLL_START; cmd_roll writes the record and the notice for both.
+ROLL_OUTCOME='' ROLL_DETAIL='' ROLL_DOC='' ROLL_START=''
+
+roll_mate() {  # <id>
+  local id=$1 stamp vfile marker tmp out line
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  handoff="$RV_HOME/data/handoffs/$stamp.md"
+  ROLL_DOC="$RV_HOME/data/handoffs/$stamp.md"
   vfile="$RV_HOME/data/handoffs/$stamp.verify"
   marker="$RV_HOME/state/.pending-handoff"
   mkdir -p "$RV_HOME/data/handoffs" || { rlog "$id" "roll not started: cannot create $RV_HOME/data/handoffs"; exit 1; }
@@ -693,24 +936,120 @@ cmd_roll() {  # <id>
   # document it names exists. It is published by rename, so a symlink the
   # mate's home holds at that path is replaced rather than followed.
   if ! tmp=$(mktemp "$RV_HOME/state/.pending-handoff.XXXXXX") \
-    || ! printf '%s\n' "$handoff" > "$tmp" || ! mv -f "$tmp" "$marker"; then
+    || ! printf '%s\n' "$ROLL_DOC" > "$tmp" || ! mv -f "$tmp" "$marker"; then
     rm -f "${tmp:-}"
     rlog "$id" "roll not started: cannot write $marker"
     exit 1
   fi
-  start=$(now)
-  rlog "$id" "roll started at ${pct}% ($tokens of $window tokens, session $old_sid): asking for its pointer document at $handoff and the whole stow"
+  ROLL_START=$(now)
+  rlog "$id" "roll started at ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID): asking for its pointer document at $ROLL_DOC and the whole stow"
   out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
-    "$SCRIPT_DIR/fm-secondmate-restart.sh" --rollover "$handoff" "$id" 2>&1)
+    "$SCRIPT_DIR/fm-secondmate-restart.sh" --rollover "$ROLL_DOC" "$id" 2>&1)
   line=$(printf '%s\n' "$out" | grep -v '^summary:' | sed -n '/./{p;q;}')
-  outcome=${line%%:*}
-  detail=${line#*: "$id": }
-  [ "$detail" != "$line" ] || detail=${line#*: }
-  VERIFY=skipped VERIFY_DETAIL='' NEW_SID=''
-  case "$outcome" in
+  ROLL_OUTCOME=${line%%:*}
+  ROLL_DETAIL=${line#*: "$id": }
+  [ "$ROLL_DETAIL" != "$line" ] || ROLL_DETAIL=${line#*: }
+  case "$ROLL_OUTCOME" in
     restarted)
       rlog "$id" "restarted; checking the successor"
-      verify_successor "$id" "$RV_HOME" "$old_sid" "$handoff" "$vfile"
+      verify_successor "$id" "$RV_HOME" "$RV_SID" "$ROLL_DOC" "$vfile"
+      ;;
+    unanswered|held) ;;
+    *)
+      ROLL_OUTCOME=failed
+      ROLL_DETAIL=${line:-the restart produced no outcome}
+      ;;
+  esac
+  rm -f "$marker"
+}
+
+roll_worker() {  # <id>
+  local id=$1 old_sid=$RV_SID stamp corr request out answer deadline rc restart_at busy
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  ROLL_DOC="$DATA/$id/handoffs/$stamp.md"
+  mkdir -p "$DATA/$id/handoffs" || { rlog "$id" "roll not started: cannot create $DATA/$id/handoffs"; exit 1; }
+  corr=$(LC_ALL=C od -An -v -tx1 -N 8 /dev/urandom 2>/dev/null | tr -d ' \n')
+  case "$corr" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) rlog "$id" "roll not started: no correlation id could be made for the request"; exit 1 ;;
+  esac
+  record_attempt "$id" || { rlog "$id" "roll not started: its attempt ledger is unwritable"; exit 1; }
+  ROLL_START=$(now)
+  rlog "$id" "roll started at ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID): asking for everything written down and its note at $ROLL_DOC"
+  request=$(worker_request "$RV_KIND" "$corr" "$ROLL_DOC" "$DATA/$id/report.md" "$RV_DIRTY")
+  if ! out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-send.sh" "$id" "$request" 2>&1); then
+    ROLL_OUTCOME=held ROLL_DETAIL="the request could not be delivered: $(first_line "$out")"
+    return
+  fi
+  # The answer first: without the worker's own correlated line nothing restarts.
+  deadline=$(( ROLL_START + ANSWER_WAIT ))
+  until answer=$(last_answer "$STATE/$id.status" "$corr"); [ -n "$answer" ]; do
+    if off_switch; then
+      ROLL_OUTCOME=held ROLL_DETAIL="the off switch config/rollover-off is present"
+      return
+    fi
+    if [ "$(now)" -ge "$deadline" ]; then
+      ROLL_OUTCOME=unanswered ROLL_DETAIL="it did not answer within ${ANSWER_WAIT}s, so its conversation was not spent"
+      return
+    fi
+    sleep "$POLL"
+  done
+  deadline=$(( $(now) + IDLE_WAIT ))
+  while :; do
+    gate_once "$id" "$corr" "$ROLL_DOC" "$ROLL_START"
+    rc=$?
+    [ "$rc" -ne 0 ] || break
+    if [ "$rc" -eq 2 ] && [ "$(now)" -ge "$deadline" ]; then
+      RV_DETAIL="after its answer, $RV_DETAIL (waited ${IDLE_WAIT}s)"
+      rc=1
+    fi
+    if [ "$rc" -eq 1 ]; then
+      ROLL_OUTCOME=held ROLL_DETAIL=$RV_DETAIL
+      call_off "$id" "$corr" "$RV_DETAIL"
+      return
+    fi
+    sleep "$POLL"
+  done
+  rlog "$id" "answered, note written, and quiet; relaunching with its note"
+  restart_at=$(now)
+  out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" FM_DATA_OVERRIDE="$DATA" \
+    "$SCRIPT_DIR/fm-control.sh" "$id" relaunch --note-file "$ROLL_DOC" 2>&1)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    ROLL_OUTCOME=failed ROLL_DETAIL="the restart outcome is unknown: $(first_line "$out")"
+    # A relaunch refused before it stopped the agent leaves the worker that
+    # answered ready idle and waiting.
+    busy=$(busy_of "$id") || busy=
+    case "$busy" in
+      idle\ *) call_off "$id" "$corr" "the relaunch did not go through" ;;
+    esac
+    return
+  fi
+  ROLL_OUTCOME=restarted ROLL_DETAIL=$(first_line "$out")
+  rlog "$id" "restarted; checking the successor"
+  verify_worker "$id" "$old_sid" "$ROLL_DOC" "$restart_at"
+}
+
+cmd_roll() {  # <id>
+  local id=${1:-} reason new_tokens old_sid pct tokens window
+  case "$id" in ''|*[!A-Za-z0-9._-]*) echo "error: roll needs a task id" >&2; exit 2 ;; esac
+  roll_lock_take || { rlog "$id" "roll not started: another roll in this home is under way"; exit 0; }
+  trap roll_lock_release EXIT
+  if off_switch; then rlog "$id" "roll not started: config/rollover-off is present"; exit 0; fi
+  conf_load || { rlog "$id" "roll not started: $CONF_ERR"; exit 1; }
+  judge_scope "$id" || { rlog "$id" "roll not started: $RV_DETAIL"; exit 0; }
+  if ! live_for "$id" "$RV_KIND"; then rlog "$id" "roll not started: config/$(live_name "$RV_KIND") does not cover it (dry-run)"; exit 0; fi
+  judge "$id"
+  [ "$RV_CODE" = eligible ] || { rlog "$id" "roll not started: $RV_DETAIL"; exit 0; }
+  old_sid=$RV_SID pct=$RV_PCT tokens=$RV_TOKENS window=$RV_WINDOW
+  VERIFY=skipped VERIFY_DETAIL='' NEW_SID=''
+  if [ "$RV_KIND" = secondmate ]; then
+    roll_mate "$id"
+  else
+    roll_worker "$id"
+  fi
+  case "$ROLL_OUTCOME" in
+    restarted)
       if [ "$VERIFY" = pass ]; then
         reason="check: rollover $id restarted at ${pct}% of its context ($tokens of $window tokens) and its successor passed the check - give the captain a one-line notice"
       else
@@ -724,23 +1063,20 @@ cmd_roll() {  # <id>
       reason="check: rollover $id not restarted: held before the restart, with its agent left running - the reason is the last state/rollover/audit.log record; give the captain a one-line notice"
       ;;
     *)
-      outcome=failed
-      detail=${line:-the restart produced no outcome}
       reason="check: rollover $id outcome unknown - read the last state/rollover/audit.log record, inspect $id, and tell the captain"
       ;;
   esac
   # The wake carries only this script's own words: the details, which can
-  # quote what the mate wrote, stay in the audit record as data.
-  rm -f "$marker"
+  # quote what the session wrote, stay in the audit record as data.
   new_tokens=-
   [ -z "$NEW_SID" ] || new_tokens=$("$SCRIPT_DIR/fm-ctx-gauge.sh" session "$STATE" "$NEW_SID" 2>/dev/null | jq -r '.input_tokens // "-"' 2>/dev/null)
-  printf 'ts=%s id=%s outcome=%s verify=%s pct=%s tokens=%s window=%s old_session=%s new_session=%s new_tokens=%s secs=%s handoff=%s detail=%s\n' \
-    "$(now)" "$id" "$outcome" "$VERIFY" "$pct" "$tokens" "$window" "$old_sid" "${NEW_SID:--}" "${new_tokens:--}" \
-    "$(( $(now) - start ))" "$handoff" "$(one_line "${VERIFY_DETAIL:-$detail}")" >> "$RDIR/audit.log"
-  rlog "$id" "roll ended: $outcome, successor check $VERIFY: $(one_line "${VERIFY_DETAIL:-$detail}")"
+  printf 'ts=%s id=%s kind=%s outcome=%s verify=%s pct=%s tokens=%s window=%s old_session=%s new_session=%s new_tokens=%s secs=%s handoff=%s detail=%s\n' \
+    "$(now)" "$id" "$RV_KIND" "$ROLL_OUTCOME" "$VERIFY" "$pct" "$tokens" "$window" "$old_sid" "${NEW_SID:--}" "${new_tokens:--}" \
+    "$(( $(now) - ROLL_START ))" "$ROLL_DOC" "$(one_line "${VERIFY_DETAIL:-$ROLL_DETAIL}")" >> "$RDIR/audit.log"
+  rlog "$id" "roll ended: $ROLL_OUTCOME, successor check $VERIFY: $(one_line "${VERIFY_DETAIL:-$ROLL_DETAIL}")"
   # The next pass logs this session's verdict afresh.
   rm -f "$RDIR/$id.verdict"
-  fm_wake_append check "rollover-$id-$start" "$(one_line "$reason")" \
+  fm_wake_append check "rollover-$id-$ROLL_START" "$(one_line "$reason")" \
     || rlog "$id" "the captain notice could not be queued: $reason"
 }
 

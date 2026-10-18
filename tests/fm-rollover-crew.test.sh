@@ -1,0 +1,514 @@
+#!/usr/bin/env bash
+# bin/fm-rollover.sh for crewmates and scouts: the worker rollover.
+#
+# What these pin, through the real commands (real gauge reader, real busy-state
+# records, real status-log fold, real steering inbox, real fm-send, real
+# fm-crew-state.sh, and fm-control relaunch) against a tmux stub that models
+# one worker session and a no-mistakes stub that models its validation run:
+#
+#   1. A worker past its own default threshold (30%, below the second mate's
+#      35%) is eligible; the check names its own live switch.
+#   2. The same refusals as the second mate path: busy, unknown busy-state, an
+#      open decision, the worker analog of an owed reply (an unhandled steering
+#      message), host load, the minimum interval and daily cap, the threshold
+#      and the restart-floor guard, a background task, and no gauge record.
+#   3. The worker-specific refusals: a ship mid-pipeline, a worker whose task is
+#      over, and, at the gate, a scout whose report is unwritten (it is told
+#      the roll is off, so it does not sit waiting).
+#   4. Switches: the worker live switch is separate from the second mate one.
+#   5. Live: no answer means no restart; a blocked answer, a decline, and a
+#      dirty worktree the note does not name are held; a relaunch refused
+#      before the agent stopped tells the waiting worker the roll is off; and
+#      a stubbed live roll asks, waits, relaunches with the note in the brief,
+#      and checks the successor.
+set -u
+
+# shellcheck source=tests/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+ROLLOVER="$ROOT/bin/fm-rollover.sh"
+
+command -v jq >/dev/null 2>&1 || { echo "skip: jq not found"; exit 0; }
+
+fm_git_identity fmtest fmtest@example.com
+TMP_ROOT=$(fm_test_tmproot fm-rollover-crew)
+
+# The tmux stub: the exit command stops the agent, a launch brief starts the
+# replacement and models it recording its context under the worktree, and a
+# doorbell makes the modelled worker read its inbox and act as FM_FAKE_DIR's
+# answer-mode file says: ready (write the note, a scout's report, and a paused
+# answer), no-report (a scout that answers without its report), decline,
+# blocked, or silent. The fake no-mistakes serves one running validation run
+# for the worker's branch while nm-running exists.
+make_stub() {  # <case-dir>
+  local fb="$1/fakebin"
+  mkdir -p "$fb"
+  cat > "$fb/tmux" <<'SH'
+#!/usr/bin/env bash
+set -u
+D=$FM_FAKE_DIR
+answer_inbox() {
+  local msg corr body note mode status report
+  status=$(cat "$D/answer-status")
+  report=$(cat "$D/report")
+  mode=$(cat "$D/answer-mode" 2>/dev/null || echo ready)
+  for msg in $(find "$(cat "$D/answer-inbox")" -maxdepth 1 -name '*.msg' 2>/dev/null | sort); do
+    body=$(cat "$msg")
+    corr=$(printf '%s' "$body" | grep -oE 'corr=[0-9a-f]{16}' | head -1)
+    case "$body" in
+      *'Context rollover called off:'*)
+        printf '%s\n' "$body" | sed -n '/Context rollover called off:/p' >> "$D/called-off"
+        ;;
+      *'Context rollover:'*)
+        [ "$mode" != silent ] || continue
+        note=$(printf '%s\n' "$body" | sed -n 's/.*note for your successor at \(\/[^:]*\.md\):.*/\1/p' | head -1)
+        case "$mode" in
+          decline) printf 'working [%s] [at=%s]: not ready for the context rollover: mid-edit\n' "$corr" "$(date +%s)" >> "$status" ;;
+          blocked) printf 'blocked [%s] [at=%s]: cannot write down the review thread\n' "$corr" "$(date +%s)" >> "$status" ;;
+          ready|no-report)
+            printf '# Note\n\nNext step: rerun the focused fixture.\n' > "$note"
+            [ ! -f "$D/name-dirty" ] || printf '\n## Uncommitted changes\n\n- notes.txt: draft kept for the successor\n' >> "$note"
+            if [ "$mode" = ready ] && printf '%s' "$body" | grep -q 'into your report at'; then
+              printf '# Report\n\nFindings so far: the gauge is enough.\n' > "$report"
+            fi
+            ;;
+        esac
+        mkdir -p "${msg%/*}/handled" && mv "$msg" "${msg%/*}/handled/"
+        case "$mode" in
+          ready|no-report)
+            printf 'paused [%s] [at=%s]: ready for the context rollover; note at %s\n' "$corr" "$(date +%s)" "$note" >> "$status" ;;
+        esac
+        continue
+        ;;
+      *) continue ;;
+    esac
+    mkdir -p "${msg%/*}/handled" && mv "$msg" "${msg%/*}/handled/"
+  done
+}
+successor_starts() {
+  local wt now
+  wt=$(cat "$D/cwd")
+  now=$(date +%s)
+  printf '{"v":1,"source":"statusline","session_id":"successor-1","cwd":"%s","project_dir":"%s","percent":8,"window":1000000,"input_tokens":80000,"ts":%s}\n' \
+    "$wt" "$wt" "$now" > "$(cat "$D/ctx-dir")/successor-1.json"
+}
+case "${1:-}" in
+  send-keys)
+    shift
+    literal=0
+    target=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -t) target=$2; shift 2 ;;
+        -l) literal=1; shift ;;
+        *) break ;;
+      esac
+    done
+    payload=${1:-}
+    if [ "$literal" = 1 ]; then
+      case "$payload" in
+        ". '"*"'")
+          staged=${payload#". '"}
+          staged=${staged%"'"}
+          [ ! -f "$staged" ] || payload=$(cat "$staged")
+          ;;
+      esac
+      printf '%s\n' "$payload" >> "$D/literal"
+      case "$payload" in
+        /exit|/quit) printf 'zsh' > "$D/command.$target" ;;
+        *'encode launch-brief'* | *'Firstmate operational input waiting: read'*)
+          cat "$D/becomes" > "$D/command.$target"
+          successor_starts
+          ;;
+        ': Firstmate instruction waiting: list '*)
+          printf 'doorbell\n' >> "$D/rings"
+          answer_inbox
+          ;;
+      esac
+    else
+      printf '%s\n' "$payload" >> "$D/keys"
+    fi
+    exit 0 ;;
+  display-message)
+    target=
+    prev=
+    for a in "$@"; do
+      if [ "$prev" = -t ]; then target=$a; fi
+      case "$a" in
+        *cursor_y*) printf '1\n'; exit 0 ;;
+        *pane_current_command*)
+          if [ -f "$D/command.$target" ]; then cat "$D/command.$target"; else cat "$D/command"; fi
+          printf '\n'; exit 0 ;;
+        *pane_current_path*) cat "$D/cwd"; printf '\n'; exit 0 ;;
+      esac
+      prev=$a
+    done
+    printf 'fakepane\n'; exit 0 ;;
+  capture-pane) printf '╭────╮\n│    │\n╰────╯\n'; exit 0 ;;
+  list-windows) [ -f "$D/windows" ] && cat "$D/windows"; exit 0 ;;
+esac
+exit 0
+SH
+  chmod +x "$fb/tmux"
+  cat > "$fb/no-mistakes" <<'SH'
+#!/usr/bin/env bash
+set -u
+D=$FM_FAKE_DIR
+run() {
+  [ -f "$D/nm-running" ] || return 0
+  cat <<EOF
+run:
+  id: "01RUN"
+  branch: $(cat "$D/branch")
+  status: running
+  head: "$(git -C "$(cat "$D/cwd")" rev-parse HEAD)"
+  pr: ""
+  findings: none
+  steps[2]{step,status,findings,duration_ms}:
+    intent,completed,0,0
+    review,running,0,0
+EOF
+}
+case "${1:-} ${2:-}" in
+  'daemon status') printf '  ● daemon running (pid 4242)\n' ;;
+  'axi '|'axi status') run ;;
+esac
+exit 0
+SH
+  chmod +x "$fb/no-mistakes"
+  cat > "$fb/sleep" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+  ''|*[!0-9.]*) ;;
+  *) /bin/sleep 0.01 ;;
+esac
+exit 0
+SH
+  chmod +x "$fb/sleep"
+}
+
+# new_case <name> [kind]: a home holding one local Claude worker that is
+# eligible as built: 40% of a 1M window, idle on its Claude hook, no
+# background tasks, a clean worktree, and no validation run. Echoes the case
+# dir; its task id is in <dir>/id.
+new_case() {
+  local name=$1 kind=${2:-ship} dir home wt id now
+  dir="$TMP_ROOT/$name"
+  home="$dir/home"
+  wt="$dir/wt"
+  id="w-$name-$$"
+  now=$(date +%s)
+  mkdir -p "$home/state/ctx" "$home/data/$id" "$home/config" "$dir/fake" "$dir/user-home"
+  printf '%s' "$id" > "$dir/id"
+  printf '%s\n' "/tmp/fm-$id" >> "$FM_TEST_CLEANUP_REGISTRY"
+  : > "$dir/fake/literal"
+  : > "$dir/fake/keys"
+  : > "$dir/fake/rings"
+  printf 'claude' > "$dir/fake/command"
+  printf 'claude' > "$dir/fake/becomes"
+  make_stub "$dir"
+  fm_git_worktree "$dir/proj" "$wt" "task-$id"
+  printf '%s\n' '# Task' "## Captain's intent" 'Exercise the worker rollover.' '' '## Firstmate spec' \
+    'Keep working until asked to stop.' > "$home/data/$id/brief.md"
+  fm_write_meta "$home/state/$id.meta" \
+    "window=fmses:fm-$id" "endpoint_task_id=$id" "worktree=$wt" "project=$dir/proj" \
+    "harness=claude" "kind=$kind" "mode=no-mistakes" "yolo=off" "branch=task-$id" \
+    "model=default" "effort=default" "spawn_gen=s$((now - 3600)).1.1"
+  printf 'fm-%s\n' "$id" > "$dir/fake/windows"
+  printf '%s' "$wt" > "$dir/fake/cwd"
+  printf '%s' "task-$id" > "$dir/fake/branch"
+  printf '%s' "$home/state/ctx" > "$dir/fake/ctx-dir"
+  printf '%s' "$home/state/$id.inbox" > "$dir/fake/answer-inbox"
+  printf '%s' "$home/state/$id.status" > "$dir/fake/answer-status"
+  printf '%s' "$home/data/$id/report.md" > "$dir/fake/report"
+  "$ROOT/bin/fm-busy-event.sh" arm "$home/state" "$id" --state idle --source claude-hook --event Stop >/dev/null
+  set_gauge "$dir" 40 1000000 400000 0
+  printf '%s\n' "$dir"
+}
+
+# The worker's own session records, written under its worktree a minute ago.
+set_gauge() {  # <case-dir> <percent> <window> <tokens> <background-tasks>
+  local ctx="$1/home/state/ctx" wt="$1/wt" ts
+  ts=$(( $(date +%s) - 60 ))
+  printf '{"v":1,"source":"statusline","session_id":"old-w-1","cwd":"%s","project_dir":"%s","percent":%s,"window":%s,"input_tokens":%s,"ts":%s}\n' \
+    "$wt" "$wt" "$2" "$3" "$4" "$ts" > "$ctx/old-w-1.json"
+  printf '{"v":1,"source":"stop","session_id":"old-w-1","cwd":"%s","input_tokens":%s,"background_tasks":%s,"ts":%s}\n' \
+    "$wt" "$4" "$5" "$((ts - 1))" > "$ctx/old-w-1.stop.json"
+}
+
+rollover() {  # <case-dir> <args...>
+  local dir=$1
+  shift
+  # The host's real load must not decide a fixture, so it is pinned low here and
+  # raised only by the load case. A relaunch pre-registers Claude workspace
+  # trust under HOME, so HOME is a throwaway.
+  env -u HERDR_ENV -u HERDR_PANE_ID -u HERDR_SESSION -u HERDR_SOCKET_PATH \
+    -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID \
+    PATH="$dir/fakebin:$PATH" FM_HOME="$dir/home" FM_FAKE_DIR="$dir/fake" \
+    HOME="$dir/user-home" CLAUDE_CONFIG_DIR='' \
+    FM_ROLLOVER_TEST_LOAD="${FM_ROLLOVER_TEST_LOAD:-0.5}" \
+    FM_SPAWN_NO_GUARD=1 FM_ROLLOVER_ANSWER_WAIT="${FM_TEST_ANSWER_WAIT:-20}" \
+    FM_ROLLOVER_POLL=1 FM_ROLLOVER_IDLE_WAIT=2 FM_ROLLOVER_VERIFY_WAIT=20 \
+    FM_CONTROL_POLL=0.01 FM_CONTROL_EXIT_WAIT=0.05 FM_CONTROL_LAUNCH_WAIT=0.05 \
+    "$ROLLOVER" "$@" 2>&1
+}
+
+expect_refusal() {  # <case-dir> <needle> <label>
+  local out rc
+  out=$(rollover "$1" check "$(cat "$1/id")"); rc=$?
+  expect_code 1 "$rc" "$3"$'\n'"$out"
+  assert_contains "$out" "ineligible: " "$3"
+  assert_contains "$out" "$2" "$3"
+}
+
+# --- 1. eligibility ------------------------------------------------------------
+
+test_eligible_at_the_worker_threshold() {
+  local dir out rc
+  dir=$(new_case baseline)
+  set_gauge "$dir" 32 1000000 320000 0
+  out=$(rollover "$dir" check "$(cat "$dir/id")"); rc=$?
+  expect_code 0 "$rc" "a worker at 32% should pass the 30% worker default"$'\n'"$out"
+  assert_contains "$out" "eligible: context 32% (320000 of 1000000 tokens), idle, nothing in flight" "the verdict should carry the gauge numbers"
+  assert_contains "$out" "dry-run: config/rollover-crew-live does not cover it" "check must name the worker live switch"
+  dir=$(new_case scout scout)
+  rollover "$dir" check "$(cat "$dir/id")" >/dev/null || fail "an idle scout past its threshold should be eligible"
+  pass "a ship and a scout past the 30% worker default are eligible, and check names the worker live switch"
+}
+
+# --- 2. the second mate path's refusals ------------------------------------------
+
+test_same_refusals_as_the_secondmate_path() {
+  local dir id now
+  dir=$(new_case refusals)
+  id=$(cat "$dir/id")
+  "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" "$id" busy --current-gen --source claude-hook --event UserPromptSubmit >/dev/null
+  expect_refusal "$dir" "busy-state is 'busy claude-hook'" "a busy worker must not roll"
+  "$ROOT/bin/fm-busy-event.sh" retire "$dir/home/state" "$id" --current-gen >/dev/null
+  expect_refusal "$dir" "busy-state is 'unknown missing'" "an unknown busy-state must never read as idle"
+  "$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" "$id" --state idle --source claude-hook --event Stop >/dev/null
+
+  printf 'needs-decision [key=q1] [at=1]: which shape?\n' > "$dir/home/state/$id.status"
+  expect_refusal "$dir" "open decision or captain hold on its status log (key q1)" "an open decision must block the roll"
+  printf 'resolved [key=q1] [at=2]: answered\n' >> "$dir/home/state/$id.status"
+  rollover "$dir" check "$id" >/dev/null || fail "a resolved decision should no longer block the roll"
+
+  mkdir -p "$dir/home/state/$id.inbox"
+  printf 'schema=fm-task-inbox.v1\nat=x\n--\nplease also check Y\n' > "$dir/home/state/$id.inbox/001.msg"
+  expect_refusal "$dir" "has not handled the steering message 001.msg" "an unhandled steer is the worker's owed reply"
+  mkdir -p "$dir/home/state/$id.inbox/handled" && mv "$dir/home/state/$id.inbox/001.msg" "$dir/home/state/$id.inbox/handled/"
+
+  FM_ROLLOVER_TEST_LOAD=999 expect_refusal "$dir" "host 1-minute load 999 is above the" "a host above its load bound must not roll"
+
+  now=$(date +%s)
+  mkdir -p "$dir/home/state/rollover"
+  printf '%s\n' "$((now - 60))" > "$dir/home/state/rollover/$id.attempts"
+  expect_refusal "$dir" "under the 7200s minimum interval" "a recent attempt must block the roll"
+  printf '%s\n' "$((now - 80000))" "$((now - 70000))" "$((now - 60000))" "$((now - 50000))" \
+    > "$dir/home/state/rollover/$id.attempts"
+  expect_refusal "$dir" "reached the daily cap of 4 attempts" "four attempts in a day must block the roll"
+  rm -f "$dir/home/state/rollover/$id.attempts"
+
+  set_gauge "$dir" 25 1000000 250000 0
+  expect_refusal "$dir" "context 25% of its 1000000 window is below the 30% threshold" "a worker under its threshold must not roll"
+  printf 'threshold %s 20\n' "$id" > "$dir/home/config/rollover"
+  rollover "$dir" check "$id" >/dev/null || fail "a per-task threshold should win over the worker default"
+  rm -f "$dir/home/config/rollover"
+  set_gauge "$dir" 40 200000 80000 0
+  expect_refusal "$dir" "under twice the 87000-token restart floor" "a small-window worker must not roll into its own floor"
+  set_gauge "$dir" 40 1000000 400000 1
+  expect_refusal "$dir" "background tasks are '1'" "a worker with a background task must not roll"
+  rm -f "$dir/home/state/ctx/old-w-1.json" "$dir/home/state/ctx/old-w-1.stop.json"
+  expect_refusal "$dir" "no gauge record names its session" "a worker with no gauge record must not roll"
+  pass "refuses when busy, unknown, with an open decision or unhandled steer, under load, by pacing, threshold, floor, background task, and without a gauge record"
+}
+
+# --- 3. worker-specific refusals ---------------------------------------------------
+
+test_ship_mid_pipeline_and_finished_worker() {
+  local dir id
+  dir=$(new_case pipeline)
+  id=$(cat "$dir/id")
+  : > "$dir/fake/nm-running"
+  expect_refusal "$dir" "it is mid-pipeline: a no-mistakes validation run is under way" "a ship mid-pipeline must not roll"
+  rm -f "$dir/fake/nm-running"
+  rollover "$dir" check "$id" >/dev/null || fail "the ship should be eligible once its run is gone"
+  printf 'done [at=1]: ready in branch task-%s\n' "$id" > "$dir/home/state/$id.status"
+  expect_refusal "$dir" "its latest status is done, so its task is over" "a finished worker must not roll"
+  pass "refuses a ship mid-pipeline and a worker whose task is over"
+}
+
+test_scout_with_unwritten_report_is_held_and_told() {
+  local dir id audit
+  dir=$(new_case report scout)
+  id=$(cat "$dir/id")
+  printf 'no-report' > "$dir/fake/answer-mode"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  audit=$(cat "$dir/home/state/rollover/audit.log")
+  assert_contains "$audit" "kind=scout outcome=held" "a scout without its report must be held"
+  assert_contains "$audit" "its report at $dir/home/data/$id/report.md was not written since the request" \
+    "the held reason must name the unwritten report"
+  assert_no_grep '/exit' "$dir/fake/literal" "a scout with an unwritten report was stopped"
+  assert_contains "$(cat "$dir/home/state/$id.inbox/handled/001.msg")" "into your report at $dir/home/data/$id/report.md" \
+    "a scout's request must ask for its report"
+  assert_grep "Context rollover called off: its report" "$dir/fake/called-off" \
+    "a worker that stopped for the roll must be told it is off"
+  pass "a scout whose report is unwritten is held, and told the roll is off"
+}
+
+# --- 4. switches -----------------------------------------------------------------
+
+test_worker_live_switch_is_separate() {
+  local dir id log
+  dir=$(new_case switch)
+  id=$(cat "$dir/id")
+  : > "$dir/home/config/rollover-live"
+  rollover "$dir" tick >/dev/null
+  log=$(cat "$dir/home/state/rollover/log")
+  assert_contains "$log" "second mates: live for every eligible one; crewmates and scouts: dry-run: config/rollover-crew-live is absent" \
+    "the pass must log each live switch"
+  assert_contains "$log" "$id dry-run: would roll: context 40%" "the second mate switch must not make a worker live"
+  assert_contains "$log" "relaunched through fm-control.sh relaunch --note-file" "the dry-run line must say what a worker roll does"
+  printf 'someone-else\n' > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" tick >/dev/null
+  assert_absent "$dir/home/state/$id.inbox" "a worker the switch does not list was sent a request"
+  assert_absent "$dir/home/state/rollover/$id.attempts" "dry-run recorded an attempt"
+  assert_no_grep '/exit' "$dir/fake/literal" "dry-run stopped an agent"
+  pass "the worker live switch is separate, and dry-run touches nothing"
+}
+
+# --- 5. live rolls ---------------------------------------------------------------
+
+test_no_answer_means_no_restart() {
+  local dir id
+  dir=$(new_case silent)
+  id=$(cat "$dir/id")
+  printf 'silent' > "$dir/fake/answer-mode"
+  : > "$dir/home/config/rollover-crew-live"
+  FM_TEST_ANSWER_WAIT=1 rollover "$dir" roll "$id" >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a worker that never answered was stopped"
+  assert_absent "$dir/home/state/$id.control-relaunch" "a restart transaction was opened without the answer"
+  assert_grep "outcome=unanswered" "$dir/home/state/rollover/audit.log" "the audit must record the unanswered roll"
+  assert_grep "load stuck-crewmate-recovery for $id and tell the captain" "$dir/home/state/.wake-queue" \
+    "the notice must hand the worker to stuck recovery"
+  assert_present "$dir/home/state/rollover/$id.attempts" "an unanswered request still spends an attempt"
+  pass "without the answer nothing is restarted, and the notice hands the worker to stuck recovery"
+}
+
+test_blocked_declined_and_unnamed_dirty_are_held() {
+  local dir id request
+  dir=$(new_case blocked)
+  id=$(cat "$dir/id")
+  printf 'blocked' > "$dir/fake/answer-mode"
+  : > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a blocked answer must be held"
+  assert_grep "it answered blocked: cannot write down the review thread" "$dir/home/state/rollover/audit.log" \
+    "the held reason must carry the worker's own words"
+  assert_no_grep "cannot write down" "$dir/home/state/.wake-queue" "the notice must not carry text the worker wrote"
+
+  dir=$(new_case decline)
+  id=$(cat "$dir/id")
+  printf 'decline' > "$dir/fake/answer-mode"
+  : > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "it declined for now: not ready for the context rollover: mid-edit" "$dir/home/state/rollover/audit.log" \
+    "a decline must hold the roll"
+  assert_absent "$dir/fake/called-off" "a worker that kept working was sent a call-off"
+
+  dir=$(new_case dirty)
+  id=$(cat "$dir/id")
+  printf 'draft\n' > "$dir/wt/notes.txt"
+  : > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  request=$(cat "$dir/home/state/$id.inbox/handled/001.msg")
+  assert_contains "$request" 'name each of these paths and why it stays uncommitted: notes.txt' \
+    "the request must list the uncommitted paths"
+  assert_grep "its note does not name the uncommitted path notes.txt" "$dir/home/state/rollover/audit.log" \
+    "the held reason must name the unnamed path"
+  for dir in "$TMP_ROOT/blocked" "$TMP_ROOT/decline" "$TMP_ROOT/dirty"; do
+    assert_no_grep '/exit' "$dir/fake/literal" "a held worker was stopped ($dir)"
+  done
+  pass "a blocked answer, a decline, and an unnamed dirty worktree hold the roll with the worker running"
+}
+
+test_refused_relaunch_calls_the_roll_off() {
+  local dir id
+  dir=$(new_case refused)
+  id=$(cat "$dir/id")
+  # An unreadable tool-exclusion list makes fm-control refuse before it stops
+  # the agent, so the worker that answered ready is still there, waiting.
+  mkdir "$dir/home/config/crew-exclude-tools"
+  : > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "kind=ship outcome=failed" "$dir/home/state/rollover/audit.log" "a refused relaunch must be recorded as failed"
+  assert_no_grep '/exit' "$dir/fake/literal" "a refused relaunch stopped the agent"
+  assert_not_contains "$(cat "$dir/home/data/$id/brief.md")" "## Progress note" "a refused relaunch left the note in the brief"
+  assert_grep "Context rollover called off: the relaunch did not go through" "$dir/fake/called-off" \
+    "a worker left waiting after a refused relaunch must be told the roll is off"
+  assert_grep "outcome unknown - read the last state/rollover/audit.log record" "$dir/home/state/.wake-queue" \
+    "the notice must send firstmate to the audit record"
+  pass "a relaunch refused before the agent stopped is reported, and the waiting worker is told the roll is off"
+}
+
+test_live_roll_relaunches_with_the_note() {
+  local dir id out audit request note brief doorbell_line exit_line i
+  dir=$(new_case live)
+  id=$(cat "$dir/id")
+  printf 'draft\n' > "$dir/wt/notes.txt"
+  : > "$dir/fake/name-dirty"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  # Through the watcher's entry point: the pass starts the roll detached.
+  out=$(rollover "$dir" tick)
+  assert_grep "$id rolling: starting a live roll" "$dir/home/state/rollover/log" "the live pass did not start a roll"$'\n'"$out"
+  i=0
+  while [ ! -s "$dir/home/state/rollover/audit.log" ] || [ -d "$dir/home/state/rollover/.rolling" ]; do
+    i=$((i + 1))
+    [ "$i" -le 600 ] || fail "the detached roll did not finish"$'\n'"$(cat "$dir/home/state/rollover/log")"
+    /bin/sleep 0.5
+  done
+
+  request=$(cat "$dir/home/state/$id.inbox/handled/001.msg")
+  assert_contains "$request" "Write down everything that exists only in this conversation" "the request must ask for the whole write-down"
+  assert_contains "$request" "every instruction firstmate or the captain gave you directly in this conversation" \
+    "the request must name direct instructions as conversation-only knowledge"
+  assert_contains "$request" "nothing sensitive" "the note must exclude sensitive content"
+  assert_contains "$request" "Never answer with done" "the request must keep the worker off its terminal verb"
+  assert_not_contains "$request" "/stow" "a worker must not be asked to curate a home's memory"
+  audit=$(cat "$dir/home/state/rollover/audit.log")
+  [ "$(printf '%s\n' "$audit" | grep -c .)" = 1 ] || fail "one roll must write exactly one audit record"
+  assert_contains "$audit" "kind=ship outcome=restarted verify=pass pct=40 tokens=400000 window=1000000 old_session=old-w-1 new_session=successor-1" \
+    "the audit must record the restart, the check, and the numbers"$'\n'"$audit"
+  note=$(sed -n 's/.*handoff=\([^ ]*\).*/\1/p' "$dir/home/state/rollover/audit.log")
+  case "$note" in "$dir/home/data/$id/handoffs/"*.md) ;; *) fail "the note is not under data/$id/handoffs: $note" ;; esac
+
+  # Ask, then wait for the answer, then restart: the doorbell precedes /exit.
+  doorbell_line=$(grep -n '^: Firstmate instruction waiting: ' "$dir/fake/literal" | head -1 | cut -d: -f1)
+  exit_line=$(grep -n '^/exit$' "$dir/fake/literal" | head -1 | cut -d: -f1)
+  [ -n "$doorbell_line" ] && [ -n "$exit_line" ] || fail "the ask or the restart never happened"$'\n'"$(cat "$dir/home/state/rollover/log")"
+  [ "$doorbell_line" -lt "$exit_line" ] || fail "the worker was stopped before it was asked"
+
+  brief=$(cat "$dir/home/data/$id/brief.md")
+  assert_contains "$brief" "## Progress note (" "the relaunch must append a progress note to the brief"
+  assert_contains "$brief" "Next step: rerun the focused fixture." "the progress note must be the worker's own note"
+  assert_contains "$brief" "- notes.txt: draft kept for the successor" "the note must carry the named uncommitted path"
+  assert_grep 'phase=complete' "$dir/home/state/$id.control-relaunch" "the relaunch transaction must complete"
+  assert_present "$dir/wt/notes.txt" "the relaunch lost an uncommitted change"
+  [ "$(grep -c "check: rollover $id restarted" "$dir/home/state/.wake-queue")" = 1 ] || fail "one roll must queue exactly one captain notice"
+  assert_grep "and its successor passed the check" "$dir/home/state/.wake-queue" "the notice must report the successor check"
+  assert_absent "$dir/fake/called-off" "a restarted worker was sent a call-off"
+  pass "live: asks for everything written down, waits for the paused answer, relaunches with the note in the brief, and checks the successor"
+}
+
+test_eligible_at_the_worker_threshold
+test_same_refusals_as_the_secondmate_path
+test_ship_mid_pipeline_and_finished_worker
+test_scout_with_unwritten_report_is_held_and_told
+test_worker_live_switch_is_separate
+test_no_answer_means_no_restart
+test_blocked_declined_and_unnamed_dirty_are_held
+test_refused_relaunch_calls_the_roll_off
+test_live_roll_relaunches_with_the_note
+
+echo "# fm-rollover-crew.test.sh: all assertions passed"
