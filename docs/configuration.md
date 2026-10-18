@@ -12,7 +12,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Worker permissions, accounts, or environment | [Claude permission mode](#claude-permission-mode-configclaude-permission-mode), [worker account pin](#worker-account-pin-configclaude-account-configpi-account), [worker tool exclusions](#worker-tool-exclusions-configcrew-exclude-tools), [worker launch environment](#worker-launch-environment-configlaunch-env-allowlist), and its [Orca environment source](#orca-environment-source-configlaunch-env-tmux-session) |
 | Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), and [startup memory budget](#startup-memory-budget-configstartup-memory-budget) |
 | Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [parked-wait wake gate](#parked-wait-wake-gate-configparked-wake-gate-off), and [Calm preference](#calm-preference-configcalm) |
-| Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) |
+| Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) and [context rollover](#context-rollover-configrollover-live-configrollover-off-configrollover) |
 | Per-run overrides and tuning | [Environment variables](#environment-variables) |
 
 ## FM_HOME
@@ -802,6 +802,46 @@ The flag is per home and is not inherited by secondmate homes, because stow cade
 Only the file's presence is read, so its contents are ignored; remove it to return to the default contract on the next pass.
 
 The skill text owns the marker spelling, the tick order, and the reinforcement rule.
+
+## Context rollover (config/rollover-live, config/rollover-off, config/rollover)
+
+When a Claude second mate's context passes a threshold of its own window, the watcher can ask it to persist what it holds only in conversation, restart it, and check its successor.
+`bin/fm-watch.sh` runs one detached `bin/fm-rollover.sh tick` pass every `FM_ROLLOVER_SECS`, and that script's header owns the eligibility list, the request, the successor check, and the record formats.
+Only local Claude second mates roll today; this home's own session, crewmates and scouts, other harnesses, and remote second mates are skipped with a logged reason.
+
+### Dry-run, live rolling, and the off switch
+
+Rolling ships in dry-run.
+Without `config/rollover-live` a pass only appends what it would do to `state/rollover/log`, and it sends, records, and restarts nothing.
+The optional local, gitignored `config/rollover-live` regular file turns live rolling on: when empty it covers every eligible second mate, and with session ids listed one per line it covers only those, so a proof run can name one mate.
+Firstmate never creates this file; create it after a proof run.
+Any `config/rollover-off` stops every roll, including one under way before it sends its request or restarts, and it wins over `config/rollover-live`.
+`bin/fm-rollover.sh check <id>` prints one second mate's verdict without acting.
+
+### What a roll does
+
+A roll asks the mate, through a marked request, to run the whole `/stow`, counting what the captain told it directly as conversation-only knowledge, and to write a short pointer document to `data/handoffs/<UTC>.md` in its home.
+It restarts the mate through `bin/fm-secondmate-restart.sh --rollover` only after the mate's own correlated answer, a pointer document that names every uncommitted path in its home, and a fresh trusted-idle read with nothing in flight.
+A mate that never answers, or answers with a blocked line, is not restarted; an unanswered request's notice tells firstmate to hand the mate to `stuck-crewmate-recovery` and tell the captain.
+While a roll is under way, `state/.pending-handoff` in the mate's home names the pointer document, and the successor's session-start digest prints it as its first line.
+The successor must then quote, from its session-start output, the last line of its `data/learnings.md` and `data/captain.md`.
+Every roll appends one record to `state/rollover/audit.log` and queues one `check:` wake that firstmate turns into a one-line notice for the captain.
+
+### Guardrails and tunables
+
+The optional local, gitignored `config/rollover` file holds one tunable per line as `<key> <value>`, or `<key> <session-id> <value>` for one mate, which wins over the line for every mate.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `threshold` | `35` | percent of the mate's own context window at which it becomes eligible, 1 to 100 |
+| `floor` | `87000` | restart floor in tokens; a mate rolls only with at least twice this many, so a roll at least halves its context |
+| `min-interval` | `7200` | seconds since the mate's last attempt |
+| `daily-cap` | `4` | attempts per mate in any 24 hours |
+| `max-load` | 8 per CPU | 1-minute load average above which no mate rolls; set for every mate only |
+
+An attempt is any roll that sent its request, restarted or not, because the stow is the cost.
+Blank lines and lines starting with `#` are skipped, and any other malformed line stops every roll until it is fixed.
+None of the three files is inherited by secondmate homes.
 
 ## Secondmate routes (data/secondmates.md)
 
@@ -2660,6 +2700,10 @@ FM_SECONDMATE_LIVENESS_SECS=60   # seconds between watcher probes of each regist
 FM_SECONDMATE_LIVENESS_TIMEOUT=120   # seconds allowed separately for a watcher-driven relaunch's per-home lock wait and its spawn execution; a lock-wait timeout skips recovery without touching the endpoint or recording an attempt; zero or invalid values use 120
 FM_SECONDMATE_LIVENESS_MAX_ATTEMPTS=3   # automatic relaunch attempts allowed per mate inside the window before the watcher parks auto-relaunch behind state/.secondmate-relaunch-bound-<id> and escalates once; a later live probe clears the marker and restores the full attempt budget (the ledger keeps its history behind a `rearmed` row); zero or invalid values use 3
 FM_SECONDMATE_LIVENESS_WINDOW_SECS=3600   # window the relaunch bound counts state/.secondmate-relaunch-<id> attempt lines over; the file is also the durable per-mate relaunch record; zero or invalid values use 3600
+FM_ROLLOVER_SECS=300   # seconds between the watcher's context rollover passes (bin/fm-rollover.sh tick); zero or invalid values use 300
+FM_ROLLOVER_IDLE_WAIT=600   # seconds a rollover waits, once the mate first answers, for its done line and a trusted idle with nothing in flight before it holds the restart
+FM_ROLLOVER_VERIFY_WAIT=1200   # seconds a rollover waits for the successor to take the helm and answer its check
+FM_ROLLOVER_POLL=5   # poll interval for both rollover waits
 FM_WEDGE_DEMAND_INSPECT_COUNT=3    # consecutive provably-working stale escalations on the same unchanged pane before demand-deep-inspection is added
 FM_WEDGE_GUARD_TIMEOUT_SECS=5      # seconds one guard from config/wedge-evidence-guards may run before it counts as no answer; zero or invalid values use 5
 FM_WEDGE_GUARD_DEFER_MAX=3         # consecutive windows a CRITICAL guard answer may defer one pane's wedge escalation before it fires anyway; invalid values use 3

@@ -377,6 +377,10 @@ case "$SECONDMATE_WAKE_STALL_SECS" in ''|*[!0-9]*|0) SECONDMATE_WAKE_STALL_SECS=
 # relaunch wake cannot restart the probe into a tight loop.
 SECONDMATE_LIVENESS_SECS=${FM_SECONDMATE_LIVENESS_SECS:-}
 case "$SECONDMATE_LIVENESS_SECS" in ''|*[!0-9]*|0) SECONDMATE_LIVENESS_SECS=60 ;; esac
+# Context rollover pass cadence (rollover_tick below); bin/fm-rollover.sh owns
+# eligibility, the guardrails, and the roll itself.
+ROLLOVER_SECS=${FM_ROLLOVER_SECS:-}
+case "$ROLLOVER_SECS" in ''|*[!0-9]*|0) ROLLOVER_SECS=300 ;; esac
 # Per-relaunch wall-clock bound, so a wedged spawn cannot stall the poll.
 SECONDMATE_LIVENESS_TIMEOUT=${FM_SECONDMATE_LIVENESS_TIMEOUT:-}
 case "$SECONDMATE_LIVENESS_TIMEOUT" in ''|*[!0-9]*|0) SECONDMATE_LIVENESS_TIMEOUT=120 ;; esac
@@ -1169,6 +1173,26 @@ secondmate_liveness_tick() {
   done
   [ -z "$first_reason" ] || wake "$first_reason"
   [ "$failed" -eq 0 ]
+}
+
+# The context rollover pass, beside the liveness tick: on its own cadence one
+# detached bin/fm-rollover.sh tick judges this home's sessions, so a slow
+# busy-state or gauge read never holds up the poll. In the default dry-run it
+# only logs to state/rollover/log. A live roll it starts runs detached for many
+# minutes and queues its own one captain-notice check row, which surfaces like
+# any other externally appended row.
+ROLLOVER_TICK_PID=
+rollover_tick() {
+  if [ -n "$ROLLOVER_TICK_PID" ]; then
+    kill -0 "$ROLLOVER_TICK_PID" 2>/dev/null && return 0
+    wait "$ROLLOVER_TICK_PID" 2>/dev/null || triage_log "context rollover pass failed"
+    ROLLOVER_TICK_PID=
+  fi
+  [ "$(age_of "$STATE/.rollover-tick")" -ge "$ROLLOVER_SECS" ] || return 0
+  touch "$STATE/.rollover-tick" || return 0
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+    "$SCRIPT_DIR/fm-rollover.sh" tick </dev/null >/dev/null 2>&1 &
+  ROLLOVER_TICK_PID=$!
 }
 
 # Consecutive wedge-escalation count for a window past FM_WEDGE_DEMAND_INSPECT_COUNT
@@ -3242,6 +3266,9 @@ while :; do
     echo "watcher: secondmate wake-loop observation failed" >&2
     exit 1
   }
+
+  # Context rollover: a detached, cadence-gated pass that never wakes by itself.
+  rollover_tick
 
   # Process-to-event liveness repair. This never discovers a result by polling:
   # each registered source has its own child blocking on that source, and this

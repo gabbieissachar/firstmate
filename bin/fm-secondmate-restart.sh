@@ -3,6 +3,7 @@
 # wiring, persisting their open records first.
 #
 # Usage: fm-secondmate-restart.sh <secondmate-id>... [--help]
+#        fm-secondmate-restart.sh --rollover <handoff-path> <secondmate-id>
 #
 # This is the executable half of /updatefirstmate's reload step. A running agent
 # holds AGENTS.md and every skill it has loaded frozen from launch, and no
@@ -59,25 +60,45 @@
 # the update pass actually left on the target commit; this command re-checks
 # capability on its own argv rather than trusting a caller's list.
 #
+# ROLLOVER MODE (--rollover, exactly one local mate; bin/fm-rollover.sh roll is
+# the caller). The same two phases, with the context-rollover request instead:
+# the whole /stow plus a pointer document at <handoff-path>
+# (fm-secondmate-restart-lib.sh owns the text). Two things differ, because a
+# rollover is work the mate did not ask for. A mate that never answers keeps
+# its agent and is NOT nudged: it is reported `unanswered:` so the caller can
+# hand it to stuck-crewmate-recovery. And between the answer and the restart,
+# bin/fm-rollover.sh gate re-reads the mate - its answer, its pointer
+# document, and trusted idle with nothing in flight - immediately before the
+# relaunch; a refusal is reported `held:` and nothing is stopped.
+#
 # Environment knobs:
 #   FM_SECONDMATE_PERSIST_WAIT  seconds to wait for one mate's persist answer (900)
 #   FM_SECONDMATE_PERSIST_POLL  seconds between checks of that answer (5)
 #
-# Exit status: 0 every named mate restarted; 3 at least one was nudged or left
-# unreached and every mate was still accounted for; 1 the input itself is
-# unusable; 2 invalid use.
+# Exit status: 0 every named mate restarted; 3 at least one was nudged, left
+# unreached, unanswered, or held, and every mate was still accounted for; 1 the
+# input itself is unusable; 2 invalid use.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 
 usage() {
-  sed -n '2,65{s/^# \{0,1\}//;p;}' "$0"
+  sed -n '2,${/^#/!q;s/^# \{0,1\}//;p;}' "$0"
 }
 
+ROLLOVER_HANDOFF=
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
   '') usage >&2; exit 2 ;;
+  --rollover)
+    case "${2:-}" in
+      /*) ROLLOVER_HANDOFF=$2 ;;
+      *) echo "error: --rollover needs the absolute path of the pointer document" >&2; exit 2 ;;
+    esac
+    shift 2
+    [ "$#" -eq 1 ] || { echo "error: --rollover restarts exactly one second mate" >&2; exit 2; }
+    ;;
 esac
 
 if [ -z "${FM_HOME:-}" ]; then
@@ -146,6 +167,13 @@ first_reported_line() {  # <text>
 # plainly which it was. A nudge is a partial reload and is never reported as more.
 fall_back_to_nudge() {  # <id> <reason>
   local id=$1 reason=$2 out
+  # A rollover was never asked for by the mate, so it gets no re-read message:
+  # the caller owns what happens to a mate that was not restarted.
+  if [ -n "$ROLLOVER_HANDOFF" ]; then
+    unreached_count=$((unreached_count + 1))
+    printf '%s: %s: %s\n' "${3:-unreached}" "$id" "$reason"
+    return
+  fi
   if out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
     "$SCRIPT_DIR/fm-send.sh" "$id" "$FM_SECOND_MATE_NUDGE_MESSAGE" 2>&1); then
     nudged_count=$((nudged_count + 1))
@@ -163,8 +191,14 @@ report_unreached() {  # <id> <reason>
 }
 
 restart_mate() {  # <array-index>
-  local i=$1 id restart_out restart_rc restart_reason ran_on
+  local i=$1 id restart_out restart_rc restart_reason ran_on gate_out
   id=${IDS[$i]}
+  if [ -n "$ROLLOVER_HANDOFF" ] && ! gate_out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
+    "$SCRIPT_DIR/fm-rollover.sh" gate "$id" --corr "${CORR[i]}" --handoff "$ROLLOVER_HANDOFF" 2>&1); then
+    restart_reason=$(first_reported_line "$gate_out")
+    printf 'held: %s: %s\n' "$id" "${restart_reason:-the rollover gate refused without a reason}"
+    return
+  fi
   if [ "${PLACEMENT[i]}" = remote ]; then
     restart_out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
       "$SCRIPT_DIR/fm-remote-secondmate-relaunch.sh" \
@@ -289,15 +323,31 @@ while [ "$i" -lt "${#IDS[@]}" ]; do
     fi
   fi
 
-  if ! corr=$(fm_pending_reply_create "$FM_HOME" "$STATE" "$id" \
-    "$FM_SECONDMATE_PERSIST_REQUEST"); then
+  request=$FM_SECONDMATE_PERSIST_REQUEST
+  if [ -n "$ROLLOVER_HANDOFF" ]; then
+    # The pointer document must name every uncommitted path in the home, so the
+    # request lists them; fm-rollover.sh gate re-reads them before the restart.
+    if [ "${PLACEMENT[i]}" = remote ]; then
+      REASON[i]="a context rollover restarts only a local second mate"
+      i=$((i + 1))
+      continue
+    fi
+    home=$(fm_meta_get "$STATE/$id.meta" home)
+    if [ -z "$home" ] || ! dirty=$(git -C "$home" status --porcelain 2>/dev/null); then
+      REASON[i]="its home's uncommitted changes cannot be read"
+      i=$((i + 1))
+      continue
+    fi
+    request=$(fm_secondmate_rollover_request "$ROLLOVER_HANDOFF" "$(printf '%s\n' "$dirty" | cut -c4-)")
+  fi
+  if ! corr=$(fm_pending_reply_create "$FM_HOME" "$STATE" "$id" "$request"); then
     REASON[i]="its answer about the open work cannot be tracked, so a clean reload could not be proven"
     i=$((i + 1))
     continue
   fi
   if ! send_out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
     FM_PENDING_REPLY_EXISTING_CORR="$corr" \
-    "$SCRIPT_DIR/fm-send.sh" "$id" "$FM_SECONDMATE_PERSIST_REQUEST" 2>&1); then
+    "$SCRIPT_DIR/fm-send.sh" "$id" "$request" 2>&1); then
     fm_pending_reply_discard_undelivered "$STATE" "$corr" >/dev/null 2>&1 || true
     REASON[i]="the request to write down its open work could not be delivered: $(first_reported_line "$send_out")"
     i=$((i + 1))
@@ -358,7 +408,8 @@ while [ "$((pending_count + restart_active_count))" -gt 0 ]; do
         launch_restart "$i"
       else
         fall_back_to_nudge "${IDS[$i]}" \
-          "it did not confirm within ${PERSIST_WAIT}s that its open work is written down, so its conversation was not spent"
+          "it did not confirm within ${PERSIST_WAIT}s that its open work is written down, so its conversation was not spent" \
+          unanswered
         PLAN[i]="done"
         pending_count=$((pending_count - 1))
       fi

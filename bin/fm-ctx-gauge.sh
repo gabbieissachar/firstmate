@@ -5,6 +5,7 @@
 #
 # Usage: fm-ctx-gauge.sh statusline <state-dir>
 #        fm-ctx-gauge.sh stop <state-dir>
+#        fm-ctx-gauge.sh session <state-dir> <session-id>
 #        fm-ctx-gauge.sh report [--json] [--all]
 #
 # statusline  a Claude Code statusLine command. Reads the statusLine JSON on
@@ -17,7 +18,13 @@
 #             usage line of the session's own transcript tail and the
 #             background_tasks and session_crons counts from the input, and
 #             replaces <state-dir>/ctx/<session>.stop.json. Prints nothing.
-# report      lists this home's sessions: the primary (the session id recorded
+# session     prints one JSON object for one session from its two records
+#             alone, resolved by the report rule below: session_id, source,
+#             percent, window, window_inferred, input_tokens, ts,
+#             background_tasks, and stop_ts (the Stop record's own time). It
+#             reads no transcript and no busy-state, so a periodic check can
+#             afford it; with no record every field but session_id is null.
+# report     lists this home's sessions: the primary (the session id recorded
 #             in state/.lock-session), the newest session of every task whose
 #             meta it maps to, and every unmapped session seen in the last 24
 #             hours (--all: every retained session). Columns: session, mapped
@@ -207,6 +214,21 @@ cmd_stop() {  # <state-dir>
   ctx_write "$state" "$sid.stop.json" "$rec"
 }
 
+cmd_session() {  # <state-dir> <session-id>
+  local state=${1:-} sid=${2:-} sl=null st=null f
+  if [ -z "$state" ] || ! ctx_session_ok "$sid"; then usage; fi
+  f="$state/ctx/$sid.json"
+  [ -f "$f" ] && sl=$(jq -c 'select(type == "object")' "$f" 2>/dev/null) && [ -n "$sl" ] || sl=null
+  f="$state/ctx/$sid.stop.json"
+  [ -f "$f" ] && st=$(jq -c 'select(type == "object")' "$f" 2>/dev/null) && [ -n "$st" ] || st=null
+  jq -n -c --arg sid "$sid" --argjson sl "$sl" --argjson st "$st" \
+    --argjson small "$CTX_SMALL_WINDOW" --argjson large "$CTX_LARGE_WINDOW" "$CTX_GAUGE_JQ"'
+    (if $sl == null and $st == null then
+       {source: null, percent: null, input_tokens: null, window: null, ts: null, window_inferred: false}
+     else gauge($sl; $st) end)
+    + {session_id: $sid, background_tasks: ($st.background_tasks // null), stop_ts: ($st.ts // null)}'
+}
+
 # ---------------------------------------------------------------------------
 # report
 
@@ -292,6 +314,23 @@ ctx_metas_json() {
          home: .[5], remote: .[6], spawn: (.[7] | tonumber)})'
 }
 
+# The per-session resolution rule from the header, shared by report and
+# session: the newer of the two records wins, and a stop count is sized by the
+# session's own statusline window or the one inferable window. Callers pass
+# $small and $large.
+# shellcheck disable=SC2016 # a jq program: jq expands its own variables
+CTX_GAUGE_JQ='
+    def gauge($sl; $st):
+      (if $sl != null and ($st == null or $sl.ts >= $st.ts) then
+         {source: "statusline", percent: $sl.percent, input_tokens: $sl.input_tokens, window: $sl.window, ts: $sl.ts}
+       else
+         {source: "stop", percent: null, input_tokens: $st.input_tokens, window: ($sl.window // null), ts: $st.ts}
+       end)
+      | if .window == null and .input_tokens != null and .input_tokens > $small
+        then .window = $large | .window_inferred = true else .window_inferred = false end
+      | if .percent == null and .input_tokens != null and .window != null and .window > 0
+        then .percent = (.input_tokens * 100 / .window) else . end;'
+
 # One JSON row per session the report shows, plus one "fallback" row for the
 # primary and for every local Claude task that no record maps to.
 ctx_rows() {  # <metas-json> <primary-session> <now> <all>
@@ -302,21 +341,11 @@ ctx_rows() {  # <metas-json> <primary-session> <now> <all>
   fi
   jq -n -c --argjson metas "$1" --argjson recs "${recs:-[]}" --arg primary "$2" \
     --argjson now "$3" --argjson all "$4" --argjson small "$CTX_SMALL_WINDOW" \
-    --argjson large "$CTX_LARGE_WINDOW" --argjson recent "$CTX_UNMAPPED_WINDOW" '
+    --argjson large "$CTX_LARGE_WINDOW" --argjson recent "$CTX_UNMAPPED_WINDOW" "$CTX_GAUGE_JQ"'
     def under($root): $root != null and . != null and (. == $root or startswith($root + "/"));
     def owner($dirs):
       [$metas[] | . as $m | select(any($dirs[]; under($m.worktree) or under($m.worktree_real)))]
       | max_by(.spawn);
-    def gauge($sl; $st):
-      (if $sl != null and ($st == null or $sl.ts >= $st.ts) then
-         {source: "statusline", percent: $sl.percent, input_tokens: $sl.input_tokens, window: $sl.window, ts: $sl.ts}
-       else
-         {source: "stop", percent: null, input_tokens: $st.input_tokens, window: ($sl.window // null), ts: $st.ts}
-       end)
-      | if .window == null and .input_tokens != null and .input_tokens > $small
-        then .window = $large | .window_inferred = true else .window_inferred = false end
-      | if .percent == null and .input_tokens != null and .window != null and .window > 0
-        then .percent = (.input_tokens * 100 / .window) else . end;
     ($recs | group_by(.session_id) | map(
       . as $g
       | ([$g[] | select(.source == "statusline")] | max_by(.ts)) as $sl
@@ -482,6 +511,7 @@ cmd_report() {
 case "${1:-}" in
   statusline) shift; cmd_statusline "$@"; exit 0 ;;
   stop) shift; cmd_stop "$@"; exit 0 ;;
+  session) shift; cmd_session "$@" ;;
   report) shift; cmd_report "$@" ;;
   -h | --help) help_text ;;
   *) usage ;;

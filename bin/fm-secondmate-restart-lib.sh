@@ -1,6 +1,7 @@
 # shellcheck shell=bash disable=SC2034
 # fm-secondmate-restart-lib.sh - the shared contract for restarting a second
-# mate onto the current instruction surface and launch-time wiring. Source only.
+# mate onto the current instruction surface and launch-time wiring, and the
+# request text of its context-rollover variant. Source only.
 #
 # Two consumers, one owner:
 #   - bin/fm-update.sh decides WHICH live mates belong in the restart set, so it
@@ -36,6 +37,30 @@ _FM_SECONDMATE_RESTART_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # parent-owned reply expectation fm-send arms for a marked request; that
 # correlated answer, never the wall clock, is what releases the restart.
 FM_SECONDMATE_PERSIST_REQUEST='Firstmate was updated and I am about to restart your agent so it comes up on the current instructions and launch-time settings, which drops your conversation but keeps every durable record. Before that, persist the open work you are holding only in this conversation, following the /stow skill'"'"'s "Open-record persistence" section and nothing else from that skill: file a task for each open record that exists only in this conversation, including any captain call you had formed but never registered, and correct any task whose status no longer reflects what you now know. Do NOT run the memory, learnings, or captain-preference sweeps. Then reply on your parent channel saying it is done, or saying what you deliberately left alone and why.'
+
+# The context-rollover variant of the persist request, sent by
+# fm-secondmate-restart.sh --rollover for bin/fm-rollover.sh. A rollover is
+# paid for with the conversation it discards, so it asks for the WHOLE /stow
+# rather than the open-record half above, plus a thin pointer document the
+# successor reads first. It says outright that what the captain told the mate
+# directly is conversation-only knowledge, because the captain talks to
+# secondmates and no record holds those instructions yet. The user-level
+# handoff skill is not agent-invocable (disable-model-invocation), so the
+# pointer document's contract is spelled out here as prose. A blocked answer
+# is the mate's way to stop the restart; fm-rollover.sh gate honors it.
+# <dirty-paths> is the home's uncommitted paths, one per line, which the
+# pointer document must name before the restart may run.
+fm_secondmate_rollover_request() {  # <handoff-path> [<dirty-paths>]
+  local handoff=$1 dirty=${2:-} named
+  printf '%s\n' "Context rollover: your session has passed its context threshold, so I am about to restart your agent to save tokens. The restart drops this conversation and keeps every durable record. Before that, do these three things in order."
+  printf '%s\n' "1. Run the whole /stow skill: every pass, not only its open-record persistence. Count everything the captain told you directly in this conversation - instructions, preferences, decisions, and corrections - as conversation-only knowledge that must be persisted to its durable home."
+  printf '%s\n' "2. Write a short pointer document for your successor at $handoff: the next step; every item that existed only in this conversation, including each direct captain instruction, with where you persisted it; pointers to the records and files that hold your state; the skills your successor should load first; any recurring loop or scheduled job you run, so your successor can start it again; and nothing sensitive - no secrets, credentials, tokens, or personal data."
+  if [ -n "$dirty" ]; then
+    named=$(printf '%s\n' "$dirty" | sed '/^$/d' | paste -sd ',' - | sed 's/,/, /g')
+    printf '%s\n' "   Your home has uncommitted changes. Under a heading \"## Uncommitted changes\" in that document, name each of these paths and why it stays uncommitted: $named."
+  fi
+  printf '%s\n' "3. Reply on your parent channel with a done line saying it is finished, or saying what you deliberately left out and why. If something you hold cannot be persisted, reply with a blocked line naming it instead, and I will not restart you. Start no new work after replying."
+}
 
 # Resolve one mate's restart capability from its durable record alone.
 # Publishes, on success:

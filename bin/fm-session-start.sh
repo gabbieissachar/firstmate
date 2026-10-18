@@ -26,6 +26,9 @@
 # ORDERING, and why LOCK now runs before BOOTSTRAP (the old AGENTS.md order
 # was bootstrap-then-lock):
 #
+#   0. pending handoff - one line naming the pointer document a context
+#                       rollover left in state/.pending-handoff, when there is
+#                       one (bin/fm-rollover.sh); output only, no stage.
 #   1. lock          - acquire the per-home session lock FIRST, before any
 #                       mutating step runs.
 #   1b. home role    - the resolved firstmate-repository role line
@@ -670,10 +673,27 @@ if [ "$REEMIT" -eq 0 ] && [ "$SESSION_SOURCE" = startup ]; then
   AGENTS_START_HASH=$(hash_file_sha256 "$FM_ROOT/AGENTS.md" 2>/dev/null || true)
 fi
 
+# A context rollover (bin/fm-rollover.sh) leaves state/.pending-handoff naming
+# the pointer document the previous session wrote. Its line comes before every
+# other line, the re-emit cue included, because Claude shows only the first
+# 2,000 characters of a hook output over 10,000 and this is the line the
+# successor must not lose. It prints only while that document exists.
+if [ -f "$STATE/.pending-handoff" ] && [ ! -L "$STATE/.pending-handoff" ]; then
+  PENDING_HANDOFF=$(sed -n '1p' "$STATE/.pending-handoff" 2>/dev/null || true)
+  case "$PENDING_HANDOFF" in
+    /*)
+      if [ -f "$PENDING_HANDOFF" ] && [ -s "$PENDING_HANDOFF" ]; then
+        printf 'PENDING HANDOFF: read %s first - the pointer document your previous session wrote before this context rollover.\n' "$PENDING_HANDOFF"
+      fi
+      ;;
+  esac
+fi
+
 if [ "$REEMIT" -eq 1 ]; then
-  # First in the output on purpose: a harness that spills a large hook output
-  # delivers only a short head inline (Claude: about 2,000 characters), and
-  # CONTEXT prints last, so this cue is the part that must survive the spill.
+  # First in the output after any pending-handoff line, on purpose: a harness
+  # that spills a large hook output delivers only a short head inline (Claude:
+  # about 2,000 characters), and CONTEXT prints last, so this cue is the part
+  # that must survive the spill.
   printf 'RE-EMIT CUE: if this output ends with "Output too large ... Full output saved to <path>",\n'
   printf 'read that whole file now, before acting. Otherwise read data/captain.md, data/captain-shared.md,\n'
   printf 'and data/learnings.md under %s now if any of them is missing below.\n' "$DATA"
