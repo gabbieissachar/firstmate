@@ -2032,6 +2032,37 @@ fm_backend_herdr_workspace_ensure() {  # <session> <cwd> [<launcher-relationship
   printf '%s' "$wsid"
 }
 
+# fm_backend_herdr_leader_space_container_ensure: the shared `leader-space`
+# workspace that every persistent secondmate's own pane lives in, found by its
+# exact label or created when missing. Echoes "<session>:<workspace_id>\t<seeded>"
+# in the same shape as fm_backend_herdr_container_ensure, so
+# fm_backend_herdr_create_task and its seeded-tab prune apply unchanged. Two
+# workspaces with that label refuse rather than guess which one is the shared
+# space. <cwd> names the directory a fresh workspace opens in.
+fm_backend_herdr_leader_space_container_ensure() {  # <cwd> <session>
+  local cwd=$1 session=$2 matches count wsid out seeded
+  fm_backend_herdr_version_check || return 1
+  fm_backend_herdr_server_ensure "$session" || return 1
+  matches=$(fm_backend_herdr_cli "$session" workspace list 2>/dev/null |
+    jq -r --arg want leader-space '.result.workspaces[]? | select(.label == $want) | .workspace_id' 2>/dev/null)
+  count=$(printf '%s' "$matches" | grep -c '[^[:space:]]' || true)
+  if [ "$count" -gt 1 ]; then
+    echo "error: ${count} herdr workspaces in session '$session' are labeled 'leader-space' (${matches//$'\n'/ }); rename the extras so one shared space remains" >&2
+    return 1
+  fi
+  if [ "$count" -eq 1 ]; then
+    printf '%s:%s\t' "$session" "${matches%%$'\n'*}"
+    return 0
+  fi
+  out=$(fm_backend_herdr_cli "$session" workspace create --cwd "$cwd" --label leader-space --no-focus 2>/dev/null) || return 1
+  wsid=$(printf '%s' "$out" | jq -r '.result.workspace.workspace_id // empty' 2>/dev/null)
+  [ -n "$wsid" ] || return 1
+  # The new workspace's seeded default tab is pruned by create_task, once the
+  # first real tab exists alongside it (see fm_backend_herdr_workspace_ensure).
+  seeded=$(printf '%s' "$out" | jq -r '.result.tab.tab_id // empty' 2>/dev/null)
+  printf '%s:%s\t%s' "$session" "$wsid" "$seeded"
+}
+
 # fm_backend_herdr_container_ensure: the full spawn-time container-ensure
 # sequence (version gate, server, workspace). Echoes
 # "<session>:<workspace_id>\t<seeded_default_tab_id>" - a single TAB character

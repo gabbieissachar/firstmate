@@ -787,6 +787,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-secondmate-nudge-lib.sh"
 # shellcheck source=bin/fm-backend.sh
 . "$SCRIPT_DIR/fm-backend.sh"
+# shellcheck source=bin/fm-secondmate-liveness-lib.sh
+. "$SCRIPT_DIR/fm-secondmate-liveness-lib.sh"
 # shellcheck source=bin/fm-control-lib.sh
 . "$SCRIPT_DIR/fm-control-lib.sh"
 # shellcheck source=bin/fm-gate-refuse-lib.sh
@@ -4228,6 +4230,11 @@ if [ -e "$STATE/$ID.backlog-close" ] || [ -L "$STATE/$ID.backlog-close" ]; then
 fi
 
 W="fm-$ID"
+# A persistent secondmate's herdr identity: its leader label names its pane and
+# tab in the shared leader-space workspace (bin/fm-leader-label-lib.sh). Empty
+# for every other kind, and for a secondmate with no label on record.
+LEADER_LABEL=''
+[ "$KIND" != secondmate ] || LEADER_LABEL=$(fm_leader_label_of_meta "$STATE/$ID.meta")
 if [ "$RELAUNCH" -eq 1 ]; then
   # A secondmate's home already resolved WT above through the same validation a
   # fresh secondmate spawn uses; every other kind takes the recorded worktree.
@@ -4243,6 +4250,10 @@ if [ "$RELAUNCH" -eq 1 ]; then
     T=$RELAUNCH_TARGET
     WT_TARGET=$T
     SES=${T%%:*}
+    if [ "$BACKEND" = herdr ] && [ "$KIND" = secondmate ] && [ -n "$LEADER_LABEL" ]; then
+      fm_secondmate_identity_label "$HERDR_SES" "$HERDR_PANE_ID" "$HERDR_TAB_ID" "$LEADER_LABEL" ||
+        echo "warning: could not name $ID's herdr pane and tab '$LEADER_LABEL'; its identity still rests on its working directory" >&2
+    fi
   else
     # The recorded endpoint is authoritatively gone, so there is nothing to
     # adopt: create ONE fresh endpoint for the same task, opened directly in the
@@ -4330,6 +4341,48 @@ else
     WT_TARGET="$WID"
     ;;
   herdr)
+    # Identity before placement (bin/fm-leader-label-lib.sh): a persistent
+    # secondmate first asks whether a live agent for it already runs in its
+    # herdr session. Exactly one live match is adopted and nothing spawns; two
+    # or more refuse; one idle match is reused in place. Only when nothing
+    # matches does a pane get created, and a labelled mate's pane goes in the
+    # shared leader-space workspace.
+    SM_IDENT_PLACED=0
+    if [ "$KIND" = secondmate ]; then
+      SM_IDENT_SESSION=$(fm_meta_get "$STATE/$ID.meta" herdr_session)
+      [ -n "$SM_IDENT_SESSION" ] || SM_IDENT_SESSION=$(fm_backend_herdr_session)
+      fm_secondmate_identity_decide "$ID" "$SM_IDENT_SESSION" "$LEADER_LABEL" "$PROJ_ABS" || FM_SM_IDENT_VERDICT=unreadable
+      case "$FM_SM_IDENT_VERDICT" in
+        none) ;;
+        adopt)
+          if [ ! -f "$STATE/$ID.meta" ]; then
+            echo "error: a live pane for $ID is already running at $FM_SM_IDENT_SESSION:$FM_SM_IDENT_PANE ($FM_SM_IDENT_MATCHES), and $ID has no record to adopt it into; nothing was spawned" >&2
+            exit 1
+          fi
+          fm_secondmate_liveness_adopt "$STATE/$ID.meta" "$ID" || {
+            echo "error: $ID's live pane could not be adopted: $FM_SM_LIVE_REASON; nothing was spawned" >&2
+            exit 1
+          }
+          echo "adopted $ID live pane $FM_SM_LIVE_WHERE; nothing was spawned"
+          exit 0
+          ;;
+        reuse)
+          HERDR_SES=$FM_SM_IDENT_SESSION
+          HERDR_WORKSPACE_ID=$FM_SM_IDENT_WS
+          HERDR_TAB_ID=$FM_SM_IDENT_TAB
+          HERDR_PANE_ID=$FM_SM_IDENT_PANE
+          SM_IDENT_PLACED=1
+          ;;
+        conflict)
+          echo "error: $ID has more than one live pane ($FM_SM_IDENT_MATCHES); nothing was spawned or adopted - close the extra pane(s) first" >&2
+          exit 1
+          ;;
+        *)
+          echo "error: $ID's existing herdr panes could not be proven ($FM_SM_IDENT_VERDICT: ${FM_SM_IDENT_MATCHES:-herdr pane inventory unreadable}); nothing was spawned" >&2
+          exit 1
+          ;;
+      esac
+    fi
     # fm_backend_herdr_workspace_label resolves the target workspace from
     # FM_HOME. For every KIND except secondmate, this process's own FM_HOME is
     # already the right home (the primary spawning its own crewmate/scout, or
@@ -4490,8 +4543,14 @@ else
         fi
       fi
     fi
-    if [ "$HERDR_PROJECTED" -ne 1 ]; then
-      HERDR_CONTAINER_RAW=$(FM_HOME="$HERDR_LABEL_HOME" fm_backend_herdr_container_ensure "$PROJ_ABS" "$HERDR_LAUNCHER_RELATIONSHIP") || exit 1
+    if [ "$HERDR_PROJECTED" -ne 1 ] && [ "$SM_IDENT_PLACED" -ne 1 ]; then
+      HERDR_TAB_LABEL=$W
+      if [ "$KIND" = secondmate ] && [ -n "$LEADER_LABEL" ]; then
+        HERDR_TAB_LABEL=$LEADER_LABEL
+        HERDR_CONTAINER_RAW=$(fm_backend_herdr_leader_space_container_ensure "$PROJ_ABS" "$SM_IDENT_SESSION") || exit 1
+      else
+        HERDR_CONTAINER_RAW=$(FM_HOME="$HERDR_LABEL_HOME" fm_backend_herdr_container_ensure "$PROJ_ABS" "$HERDR_LAUNCHER_RELATIONSHIP") || exit 1
+      fi
       # fm_backend_herdr_container_ensure echoes "<session>:<workspace_id>\t<seeded_default_tab_id>"
       # (the second field empty when this call ADOPTED a pre-existing workspace
       # rather than creating a fresh one). Split on the guaranteed single tab
@@ -4502,7 +4561,7 @@ else
       HERDR_SEEDED_DEFAULT_TAB_ID=${HERDR_CONTAINER_RAW#*$'\t'}
       HERDR_SES=${CONTAINER%%:*}
       HERDR_WORKSPACE_ID=${CONTAINER#*:}
-      HERDR_TASK_IDS=$(FM_HOME="$HERDR_LABEL_HOME" fm_backend_herdr_create_task "$CONTAINER" "$W" "$PROJ_ABS" "$HERDR_SEEDED_DEFAULT_TAB_ID") || exit 1
+      HERDR_TASK_IDS=$(FM_HOME="$HERDR_LABEL_HOME" fm_backend_herdr_create_task "$CONTAINER" "$HERDR_TAB_LABEL" "$PROJ_ABS" "$HERDR_SEEDED_DEFAULT_TAB_ID") || exit 1
       read -r HERDR_TAB_ID HERDR_PANE_ID <<EOF
 $HERDR_TASK_IDS
 EOF
@@ -4510,6 +4569,10 @@ EOF
     if [ -z "$HERDR_TAB_ID" ] || [ -z "$HERDR_PANE_ID" ]; then
       echo "error: herdr did not return a tab/pane id for $W" >&2
       exit 1
+    fi
+    if [ "$KIND" = secondmate ] && [ -n "$LEADER_LABEL" ]; then
+      fm_secondmate_identity_label "$HERDR_SES" "$HERDR_PANE_ID" "$HERDR_TAB_ID" "$LEADER_LABEL" ||
+        echo "warning: could not name $ID's herdr pane and tab '$LEADER_LABEL'; its identity still rests on its working directory" >&2
     fi
     T="$HERDR_SES:$HERDR_PANE_ID"
     ;;
@@ -5958,7 +6021,7 @@ SPAWN_META_PATH=$SPAWN_META_TMP
 preserve_relaunch_meta() {
   awk -F= '
     BEGIN {
-      split("window endpoint_task_id worktree project harness kind mode yolo branch tasktmp base_branch upstream_consent forge backup_remote backup_prefix model effort account account_provider busy_gen spawn_gen traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id zellij_session zellij_tab_id zellij_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential", keys, " ")
+      split("window endpoint_task_id worktree project harness kind mode yolo branch tasktmp base_branch upstream_consent forge backup_remote backup_prefix model effort account account_provider busy_gen spawn_gen traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id leader_label zellij_session zellij_tab_id zellij_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential", keys, " ")
       for (i in keys) owned[keys[i]] = 1
     }
     !($1 in owned)
@@ -5971,6 +6034,7 @@ preserve_relaunch_meta() {
   echo "project=$PROJ_ABS"
   echo "harness=$HARNESS"
   echo "kind=$KIND"
+  [ "$KIND" != secondmate ] || [ -z "$LEADER_LABEL" ] || echo "leader_label=$LEADER_LABEL"
   [ -z "$MODE" ] || echo "mode=$MODE"
   [ -z "$YOLO" ] || echo "yolo=$YOLO"
   [ -z "${BRANCH:-}" ] || echo "branch=$BRANCH"

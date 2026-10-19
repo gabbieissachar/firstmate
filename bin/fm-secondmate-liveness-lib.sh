@@ -26,6 +26,16 @@
 # live one - and an unreachable remote host is never evidence of death, so a
 # remote route is never replaced by a local endpoint.
 #
+# Identity before recovery (herdr only): a dead or missing recorded endpoint is
+# not yet proof that no copy of the mate runs. fm_secondmate_identity_decide
+# (bin/fm-leader-label-lib.sh) first looks for this mate's panes in the record's
+# herdr session - a pane labelled with its leader label, or whose cwd is its
+# home. Exactly one live match is adopted (`adoptable`): the record is repointed
+# at it and nothing spawns. Two or more live matches park (`conflict`) and act on
+# none of them. A single idle match is relaunched into in place. Only when no
+# match exists does recovery create a new endpoint, in the `leader-space`
+# workspace. An inventory that cannot be read leaves the endpoint untouched.
+#
 # Relaunch goes through `bin/fm-spawn.sh <id> --secondmate` with
 # FM_SPAWN_NO_GUARD=1, the same guarded path every recovery uses. That path
 # re-resolves placement from the task's own metadata and registry route, so a
@@ -61,6 +71,8 @@ FM_SM_LIVE_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 . "$FM_SM_LIVE_LIB_DIR/fm-remote-readiness-lib.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$FM_SM_LIVE_LIB_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-leader-label-lib.sh
+. "$FM_SM_LIVE_LIB_DIR/fm-leader-label-lib.sh"
 
 # Per-task probe+kill+relaunch serialization. A busy lock means another
 # supervisor (the other sweep, or a racing tick) is mid-episode on this mate;
@@ -89,7 +101,9 @@ fm_sm_live_first_line() {
 }
 
 # One line per relaunch attempt and one per outcome, keyed by epoch, plus a
-# `rearmed` row when a live probe lifts a parked mate. The watcher bound counts
+# `rearmed` row when a live probe lifts a parked mate and an `adopted` row when
+# a live identity-matched pane is taken over instead of relaunched (an adoption
+# is never an `attempt`). The watcher bound counts
 # `attempt` rows inside its window and after the last `rearmed` row; the whole
 # file is the durable per-mate relaunch record the captain can count to see
 # frequency. Fails when the row cannot be appended.
@@ -114,17 +128,95 @@ fm_secondmate_liveness_recent_attempts() {  # <id> <window-secs>
     "$ledger" 2>/dev/null
 }
 
+# fm_secondmate_identity_apply <meta> <id>
+#
+# Applies the herdr identity verdict to a dead or missing recorded endpoint. The
+# probe has already set FM_SM_LIVE_STATUS=relaunchable; this keeps it, or moves
+# it to adoptable, conflict, or skipped. Read-only: the adopt, park, and
+# relaunch actions belong to the callers.
+fm_secondmate_identity_apply() {  # <meta> <id>
+  local meta=$1 id=$2 session label home
+  session=$(fm_meta_get "$meta" herdr_session)
+  [ -n "$session" ] || return 0
+  label=$(fm_leader_label_of_meta "$meta")
+  home=$(fm_meta_get "$meta" home)
+  fm_secondmate_identity_decide "$id" "$session" "$label" "$home" || FM_SM_IDENT_VERDICT=unreadable
+  case "$FM_SM_IDENT_VERDICT" in
+    none) ;;
+    reuse)
+      FM_SM_LIVE_KILL=0
+      FM_SM_LIVE_CAUSE='an idle identity-matched pane'
+      ;;
+    adopt)
+      FM_SM_LIVE_STATUS=adoptable
+      FM_SM_LIVE_CAUSE='a live identity-matched pane'
+      FM_SM_LIVE_WHERE="$FM_SM_IDENT_SESSION:$FM_SM_IDENT_PANE"
+      ;;
+    conflict)
+      FM_SM_LIVE_STATUS=conflict
+      FM_SM_LIVE_REASON="two or more live panes match this secondmate ($FM_SM_IDENT_MATCHES); none was adopted or relaunched, endpoint left $FM_SM_LIVE_STATE"
+      ;;
+    unknown)
+      FM_SM_LIVE_STATUS=skipped
+      FM_SM_LIVE_REASON="a pane matching this secondmate's identity has an unproven agent state ($FM_SM_IDENT_MATCHES); endpoint left $FM_SM_LIVE_STATE"
+      ;;
+    *)
+      FM_SM_LIVE_STATUS=skipped
+      FM_SM_LIVE_REASON="herdr pane inventory for session $session is unreadable; endpoint left $FM_SM_LIVE_STATE"
+      ;;
+  esac
+  return 0
+}
+
+# fm_secondmate_liveness_adopt <meta> <id>
+#
+# Acts on an adoptable verdict from fm_secondmate_identity_apply: under the
+# per-home relaunch lock, repoints the record's herdr endpoint at the adopted
+# pane and appends an `adopted` ledger row. An adoption is not a relaunch
+# attempt, so it never counts toward the watcher's bound, and it spawns nothing.
+# Reads the FM_SM_IDENT_* values left by that verdict. Sets
+# FM_SM_LIVE_STATUS=adopted on success; on failure it sets skipped with a reason
+# and returns 1.
+fm_secondmate_liveness_adopt() {  # <meta> <id>
+  local meta=$1 id=$2 relaunch_lock
+  fm_sm_live_require_locks || return 1
+  relaunch_lock="$STATE/.secondmate-relaunch.lock"
+  if ! fm_lock_acquire_wait_bounded "$relaunch_lock" 600; then
+    FM_SM_LIVE_STATUS=skipped
+    FM_SM_LIVE_REASON="another secondmate relaunch still owns the per-home relaunch lock; live pane $FM_SM_IDENT_PANE left unadopted"
+    return 1
+  fi
+  if ! fm_secondmate_identity_rebind_meta "$meta" "$FM_SM_IDENT_SESSION" "$FM_SM_IDENT_WS" "$FM_SM_IDENT_TAB" "$FM_SM_IDENT_PANE"; then
+    fm_lock_release "$relaunch_lock" || true
+    FM_SM_LIVE_STATUS=skipped
+    FM_SM_LIVE_REASON="record $meta could not be repointed at live pane $FM_SM_IDENT_PANE"
+    return 1
+  fi
+  if ! fm_secondmate_liveness_ledger_add "$id" adopted; then
+    fm_lock_release "$relaunch_lock" || true
+    FM_SM_LIVE_STATUS=skipped
+    FM_SM_LIVE_REASON="relaunch ledger $STATE/.secondmate-relaunch-$id is unwritable; record repointed at live pane $FM_SM_IDENT_PANE"
+    return 1
+  fi
+  fm_lock_release "$relaunch_lock" || true
+  FM_SM_LIVE_STATUS=adopted
+  FM_SM_LIVE_WHERE="$FM_SM_IDENT_SESSION:$FM_SM_IDENT_PANE"
+  return 0
+}
+
 # fm_secondmate_liveness_probe <meta> <id> <full|poll>
 #
 # Read-only probe of one registered secondmate's recorded endpoint. Populates:
 #
-#   FM_SM_LIVE_STATUS  silent | alive | relaunchable | skipped
+#   FM_SM_LIVE_STATUS  silent | alive | relaunchable | adoptable | conflict | skipped
 #   FM_SM_LIVE_STATE   the raw classifier/state word
 #   FM_SM_LIVE_KILL    1 when relaunch must first kill a confirmed-dead local
-#                      endpoint (its shell husk occupies the name)
+#                      endpoint (its shell husk occupies the name); 0 when the
+#                      relaunch reuses an idle identity-matched pane
 #   FM_SM_LIVE_CAUSE   relaunch cause phrase, on relaunchable
-#   FM_SM_LIVE_WHERE   backend=<b> or host=<h>, on relaunchable
-#   FM_SM_LIVE_REASON  exact skip suffix, on skipped
+#   FM_SM_LIVE_WHERE   backend=<b> or host=<h>, on relaunchable; the adopted
+#                      pane's target, on adoptable
+#   FM_SM_LIVE_REASON  exact skip or park suffix, on skipped and conflict
 #   FM_SM_LIVE_LINE    verbose already-live line body, on alive
 #
 # `silent` means the meta records no endpoint at all - that shape is owned by
@@ -239,6 +331,9 @@ fm_secondmate_liveness_probe() {  # <meta> <id> <full|poll>
         FM_SM_LIVE_CAUSE="recorded endpoint confidently missing"
       fi
       FM_SM_LIVE_WHERE="backend=$backend"
+      if [ "$backend" = herdr ]; then
+        fm_secondmate_identity_apply "$meta" "$id"
+      fi
       ;;
     ambiguous)
       FM_SM_LIVE_REASON="existing endpoint has ambiguous agent process (backend=$backend)"

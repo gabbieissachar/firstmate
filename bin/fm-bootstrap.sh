@@ -820,6 +820,16 @@ secondmate_liveness_one() {  # <meta> <id>
         echo "SECONDMATE_LIVENESS: secondmate $id: respawn failed after $FM_SM_LIVE_CAUSE: $(first_line "$FM_SM_LIVE_OUT")"
       fi
       ;;
+    adoptable)
+      if fm_secondmate_liveness_adopt "$meta" "$id"; then
+        echo "SECONDMATE_LIVENESS: secondmate $id: adopted its live pane $FM_SM_LIVE_WHERE instead of relaunching"
+      else
+        echo "SECONDMATE_LIVENESS: secondmate $id: skipped: $FM_SM_LIVE_REASON"
+      fi
+      ;;
+    conflict)
+      echo "SECONDMATE_LIVENESS: secondmate $id: parked: $FM_SM_LIVE_REASON"
+      ;;
     skipped)
       echo "SECONDMATE_LIVENESS: secondmate $id: skipped: $FM_SM_LIVE_REASON"
       ;;

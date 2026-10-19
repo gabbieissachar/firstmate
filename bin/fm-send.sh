@@ -240,6 +240,8 @@ fi
 
 # shellcheck source=bin/fm-backend.sh
 . "$SCRIPT_DIR/fm-backend.sh"
+# shellcheck source=bin/fm-leader-label-lib.sh
+. "$SCRIPT_DIR/fm-leader-label-lib.sh"
 # shellcheck source=bin/fm-control-lib.sh
 . "$SCRIPT_DIR/fm-control-lib.sh"
 # shellcheck source=bin/fm-marker-lib.sh
@@ -334,8 +336,31 @@ fm_send_count_colons() { # <string>
   printf '%s' $((${#s} - ${#no_colons}))
 }
 
+# fm_send_leader_alias_id <label>: the task id that a leader label or big-boss
+# names. Returns 1 after printing the refusal when several records carry the
+# label, or when big-boss has no record in this home. Returns 2 when no record
+# carries the label, so the ordinary unresolvable-target refusal applies.
+fm_send_leader_alias_id() { # <label>
+  local raw=$1 ids count
+  ids=$(fm_leader_label_matches "$raw" "$STATE")
+  count=$(printf '%s' "$ids" | grep -c '[^[:space:]]' || true)
+  if [ "$count" -gt 1 ]; then
+    echo "error: label '$raw' matches $count records in $STATE (${ids//$'\n'/, }); address one by its exact task id" >&2
+    return 1
+  fi
+  if [ "$count" -eq 1 ]; then
+    printf '%s' "$ids"
+    return 0
+  fi
+  if [ "$raw" = "$FM_LEADER_PRIMARY_LABEL" ]; then
+    echo "error: big-boss is this primary firstmate and has no record in $STATE to route a message to; address a secondmate by its leader label or task id" >&2
+    return 1
+  fi
+  return 2
+}
+
 fm_send_resolve_target() { # <raw-target>
-  local raw=$1 meta pane_meta target backend assumed colons id session hint
+  local raw=$1 meta pane_meta target backend assumed colons id session hint selector alias_id rc
 
   RESOLVED_TARGET=""
   TARGET_BACKEND=""
@@ -348,6 +373,17 @@ fm_send_resolve_target() { # <raw-target>
   RESOLUTION_TRIED=""
 
   meta=$(fm_backend_meta_for_selector "$raw" "$STATE" 2>/dev/null || true)
+  selector=$raw
+  if [ -z "$meta" ] && fm_leader_label_is_alias "$raw"; then
+    rc=0
+    alias_id=$(fm_send_leader_alias_id "$raw") || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      selector=$alias_id
+      meta="$STATE/$alias_id.meta"
+    elif [ "$rc" -ne 2 ]; then
+      return 1
+    fi
+  fi
   if [ -n "$meta" ]; then
     if [ -n "$(fm_meta_get "$meta" remote_host)" ]; then
       id=$(fm_send_id_from_meta "$meta")
@@ -373,7 +409,7 @@ fm_send_resolve_target() { # <raw-target>
     TARGET_BACKEND=$backend
     TARGET_META=$meta
     TARGET_HARNESS=$(fm_meta_get "$meta" harness)
-    EXPECTED_LABEL=$(fm_backend_expected_label_of_selector "$raw" "$STATE")
+    EXPECTED_LABEL=$(fm_backend_expected_label_of_selector "$selector" "$STATE")
     TARGET_SELECTOR=1
     return 0
   fi

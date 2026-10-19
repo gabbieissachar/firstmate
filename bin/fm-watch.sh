@@ -1105,7 +1105,7 @@ secondmate_liveness_tick() {
   [ "$(age_of "$tick_marker")" -ge "$SECONDMATE_LIVENESS_SECS" ] || return 0
   touch "$tick_marker" || return 1
   local now=$(( $(date +%s) )) meta id kind
-  local bound_marker attempts notify_key reason queued err first_reason='' failed=0
+  local bound_marker identity_marker attempts notify_key reason queued err first_reason='' failed=0
   for meta in "$STATE"/*.meta; do
     [ -e "$meta" ] || continue
     kind=$(fm_meta_get "$meta" kind 2>/dev/null || true)
@@ -1116,8 +1116,29 @@ secondmate_liveness_tick() {
     fm_secondmate_liveness_lock "$id" || continue
     fm_secondmate_liveness_probe "$meta" "$id" poll
     bound_marker="$STATE/.secondmate-relaunch-bound-$id"
+    identity_marker="$STATE/.secondmate-identity-conflict-$id"
     reason='' notify_key='' err=''
+    [ "$FM_SM_LIVE_STATUS" = conflict ] || rm -f "$identity_marker"
     case "$FM_SM_LIVE_STATUS" in
+      adoptable)
+        if fm_secondmate_liveness_adopt "$meta" "$id"; then
+          reason="check: secondmate $id adopted its live pane $FM_SM_LIVE_WHERE instead of relaunching it"
+          notify_key="secondmate-adopted-$id-$now"
+        else
+          err=$FM_SM_LIVE_REASON
+        fi
+        ;;
+      conflict)
+        # Park: act on none of the live panes, and wake once per distinct match set.
+        if [ "$(cat "$identity_marker" 2>/dev/null || true)" != "$FM_SM_IDENT_SIG" ]; then
+          if printf '%s' "$FM_SM_IDENT_SIG" > "$identity_marker"; then
+            reason="check: secondmate $id has more than one live pane - $FM_SM_IDENT_MATCHES; nothing was adopted or relaunched, and it stays parked until only one remains"
+            notify_key="secondmate-identity-conflict-$id-$now"
+          else
+            err="identity conflict park marker could not be written; endpoint left $FM_SM_LIVE_STATE"
+          fi
+        fi
+        ;;
       relaunchable)
         if [ -e "$bound_marker" ] || [ -L "$bound_marker" ]; then
           :
