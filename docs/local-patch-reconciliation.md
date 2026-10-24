@@ -26,17 +26,28 @@ Add a row here in the same commit whenever a patch is deliberately kept local-on
 
 ## Daily check (cheap, read-only, safe)
 
-    base=$(git merge-base main origin/main)
+Compare against the real upstream, not against whatever `origin` is.
+In an isolated home or a task worktree, `origin` is the captain's own clone (a local path), so its `origin/main` is a local branch and says nothing about upstream.
+Resolve the upstream URL, read its tip once, and use that tip for every command below:
+
+    up=$(git remote get-url origin)
+    [ -d "$up" ] && up=$(git -C "$up" remote get-url origin)
+    git fetch --no-tags --filter=blob:none "$up" main
+    tip=$(git rev-parse FETCH_HEAD)
+
+In the captain's own clone `origin` already is the upstream, so the same lines resolve to it unchanged.
+
+    base=$(git merge-base main "$tip")
     comm -12 <(git diff --name-only "$base" main | sort) \
-             <(git diff --name-only "$base" origin/main | sort)
+             <(git diff --name-only "$base" "$tip" | sort)
 
 A non-empty result names files worth a closer look.
-Additionally, using a single persisted cursor (last-seen `origin/main` SHA), report how many new upstream commits landed since the last check and their one-line subjects - no grouping, no fit judgment, just visibility:
+Additionally, using a single persisted cursor (last-seen upstream SHA), report how many new upstream commits landed since the last check and their one-line subjects - no grouping, no fit judgment, just visibility:
 
-    git log --oneline "$(cat state/.upstream-reconcile-seen-sha)"..origin/main
+    git log --oneline "$(cat state/.upstream-reconcile-seen-sha)".."$tip"
 
-Then advance the cursor to the current `origin/main` tip regardless of whether anything merged.
-On first run, with no cursor file, seed it to the current `git merge-base main origin/main` (not to `origin/main`'s tip), so the first check reports the real backlog once rather than silently swallowing it.
+Then advance the cursor to the current `$tip` regardless of whether anything merged.
+On first run, with no cursor file, seed it to the current `git merge-base main "$tip"` (not to `$tip`), so the first check reports the real backlog once rather than silently swallowing it.
 
 This tier stays silent unless it has something to say: a file-overlap hit, or a commit count worth mentioning.
 
