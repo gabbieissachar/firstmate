@@ -12,8 +12,11 @@
 #      the primary's own events.
 #   2. clear refuses, typing nothing, when the session is busy, when the
 #      composer holds text, when the pane identity does not match, when a
-#      background task runs, without the live switch (dry-run), and under
-#      either off switch.
+#      background task runs after its answer, without the live switch (dry-run),
+#      and under either off switch. Before a request, status allows a known
+#      background-task count and refuses an unknown one; the request asks the
+#      primary to stop its tasks and list each under "## Restart list", and the
+#      gate needs a list with as many entries as the count at the request.
 #   3. The governor charter's compaction checks hold the clear: a blocked
 #      answer, a missing pointer document, a pointer that does not resolve, an
 #      unnamed uncommitted path, a crewmate under way, and an open decision
@@ -316,6 +319,53 @@ test_refuses_busy_composer_and_background() {
   pass "refuses when busy, when the composer holds text, with a background task, and with a queued wake"
 }
 
+# Before a request, a known background-task count of any size is allowed, since
+# the request asks the primary to stop those tasks; an unknown count is not.
+test_status_allows_background_tasks() {
+  local out
+  new_case bgstatus
+  set_gauge "$DIR" 40 400000 2
+  out=$(pc "$DIR" status); expect_code 0 $? "a known background-task count must not stop status"$'\n'"$out"
+  assert_contains "$out" "ready: " "status must read ready with background tasks running"
+  out=$(run "$DIR" "$ROLLOVER" check --primary); expect_code 0 $? "check --primary must be eligible with background tasks"$'\n'"$out"
+  assert_contains "$out" 'it has 2 background tasks it would be asked to stop and list under "## Restart list"' \
+    "the verdict must say how many tasks it would be asked to stop"
+  rm -f "$DIR/home/state/ctx/$SID.stop.json"
+  out=$(pc "$DIR" status); expect_code 3 $? "an unknown count must not read ready"$'\n'"$out"
+  assert_contains "$out" "background-task count is unknown" "status must say the count is unknown"
+  pass "status allows a known background-task count and refuses an unknown one"
+}
+
+# A primary that had background tasks as the request went out owes a restart
+# list in its pointer document with at least that many entries; the count is
+# structural only.
+test_restart_list_holds_the_clear() {
+  local out
+  new_case restart
+  : > "$DIR/home/config/rollover-primary-live"
+  set_gauge "$DIR" 40 400000 2
+  CORR=preq0002
+  HANDOFF="$DIR/handoffs/firstmate-rollover-restart.md"
+  out=$(pc "$DIR" request --corr "$CORR" --handoff "$HANDOFF" --percent 40) || fail "fixture: request failed"$'\n'"$out"
+  assert_grep "bg=2" "$DIR/home/state/rollover/.primary.request" "the request must record the background-task count"
+  assert_grep 'Under a heading "## Restart list" in that document, list every background task and monitor you started' \
+    "$DIR/home/state/rollover/primary-request.md" "the request must ask for the restart list"
+  assert_grep "Your context gauge shows 2 running, so list at least 2 entries." "$DIR/home/state/rollover/primary-request.md" \
+    "the request must name the count"
+  assert_grep "3. Stop every background task and monitor you started" "$DIR/home/state/rollover/primary-request.md" \
+    "the request must tell the primary to stop its tasks"
+  printf '# Handoff\n\nNext step: keep going.\n' > "$HANDOFF"
+  in_primary "$DIR" "$(primary_cmd "$DIR" "$PCTL" answer "$CORR" 'done')" >/dev/null || fail "fixture: answer failed"
+  set_gauge "$DIR" 40 400000 0 5
+  expect_clear "$DIR" 1 'its pointer document has 0 entries under "## Restart list", but the session had 2 background tasks when it was asked' \
+    "a pointer document with no restart list must hold the clear"
+  printf '\n## Restart list\n\n- start the CI watch: watch-ci --pr 7\n' >> "$HANDOFF"
+  expect_clear "$DIR" 1 "has 1 entries under" "a restart list shorter than the count must hold the clear"
+  printf -- '- not needed: finished with its own run\n' >> "$HANDOFF"
+  expect_clear "$DIR" 0 "cleared: typed /clear" "a restart list with as many entries as tasks must let the clear through"
+  pass "a primary that had background tasks owes a restart list with at least that many entries"
+}
+
 test_refuses_wrong_identity() {
   local stranger
   new_case identity
@@ -509,6 +559,9 @@ test_live_roll_asks_clears_and_rebinds() {
   assert_grep "firstmate will type /clear into this pane once you answer" "$DIR/home/state/rollover/primary-request.md" \
     "the request text must say the clear waits for the answer"
   assert_grep "Run the whole /stow skill" "$DIR/home/state/rollover/primary-request.md" "the request must ask for the whole stow"
+  assert_grep "Leave the heading out if you started none." "$DIR/home/state/rollover/primary-request.md" \
+    "a request with no background task must say the restart-list heading is optional"
+  assert_grep "bg=0" "$DIR/home/state/rollover/.primary.request" "the request must record that no background task ran"
   assert_grep "rollover primary cleared at 40% of its context" "$DIR/home/state/.wake-queue" "one notice must be queued for the captain"
   assert_equals 1 "$(grep -c . "$DIR/home/state/rollover/primary.attempts")" "the roll must record one attempt"
   assert_contains "$(cat "$DIR/fake/answer.out")" "answered done" "the primary's own answer must be accepted"
@@ -528,13 +581,15 @@ test_digest_names_the_primary_pointer_document() {
   printf '%s\nsession=%s\n' "$doc" "$SID" > "$home/state/.pending-handoff"
   first=$(env -u CLAUDECODE -u PI_CODING_AGENT -u FM_PI_HARNESS -u GROK_AGENT \
     FM_HOME="$home" PATH="$dir/fakebin:$PATH" "$ROOT/bin/fm-session-start.sh" 2>/dev/null | sed -n '1p')
-  assert_equals "PENDING HANDOFF: read $doc first - the pointer document your previous session wrote before this context rollover." \
+  assert_equals "PENDING HANDOFF: read $doc first - the pointer document your previous session wrote before this context rollover. If it has a \"## Restart list\" heading, start every entry under it again now." \
     "$first" "the successor's first digest line must name the primary's pointer document"
   pass "the session-start digest's first line names the primary's pointer document"
 }
 
 test_register_wiring_and_hook
 test_refuses_busy_composer_and_background
+test_status_allows_background_tasks
+test_restart_list_holds_the_clear
 test_refuses_wrong_identity
 test_dry_run_and_off_switches
 test_compaction_checks_hold_the_clear

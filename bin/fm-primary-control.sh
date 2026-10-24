@@ -85,8 +85,9 @@
 #     trusted for Claude (bin/fm-busy-lib.sh; unknown is never idle), Herdr's
 #     native agent status is idle or done, and the pane's rendered footer is
 #     not Claude's busy signature;
-#   - exactly 0 background tasks in the session's gauge Stop record (unknown
-#     fails);
+#   - a known background-task count in the session's gauge Stop record (unknown
+#     fails; any count above 0 is allowed, because the request asks the primary
+#     to stop those tasks, and gate and clear then need exactly 0);
 #   - the composer is proven empty with no dialog open;
 #   - no wake waits in the durable wake queue, so no rewake is about to start
 #     a turn;
@@ -107,7 +108,12 @@
 #     every absolute path it names exists. Its content is never printed: a
 #     refusal gives a count, not a line;
 #   - a gauge Stop record written at or after the answer, so the background
-#     task count describes the turn that answered.
+#     task count describes the turn that answered;
+#   - when the gauge counted background tasks as the request went out (recorded
+#     in the request as bg=), a "## Restart list" heading in the pointer document
+#     with at least that many non-empty entries; only that count is checked,
+#     never which entry is which task (bin/fm-secondmate-restart-lib.sh owns the
+#     contract).
 #
 # Switches (docs/configuration.md "Context rollover" owns the operator
 # contract): config/rollover-off and config/rollover-primary-off each refuse
@@ -154,6 +160,8 @@ ID=.primary
 . "$SCRIPT_DIR/fm-backend.sh"
 # shellcheck source=bin/fm-session-lock-lib.sh
 . "$SCRIPT_DIR/fm-session-lock-lib.sh"
+# shellcheck source=bin/fm-secondmate-restart-lib.sh
+. "$SCRIPT_DIR/fm-secondmate-restart-lib.sh"
 
 die() {
   echo "error: $1" >&2
@@ -390,7 +398,10 @@ check_crew() {
   return 0
 }
 
-check_quiet() {
+# <any-count> (status, before a request) lets a known background-task count of
+# any size pass, since the request asks the primary to stop those tasks; gate
+# and clear, after its answer, need exactly 0.
+check_quiet() {  # [any-count]
   local verdict raw rendered bg composer
   verdict=$(fm_busy_classify herdr "$T" claude "$ID" "$STATE")
   case "$verdict" in
@@ -405,7 +416,13 @@ check_quiet() {
   rendered=$(fm_backend_herdr_rendered_busy_state "$T" claude)
   [ "$rendered" = idle ] || { no wait "its screen reads $rendered (Claude's busy footer, or an unreadable pane)"; return 1; }
   bg=$(gauge_field background_tasks)
-  [ "$bg" = 0 ] || { no wait "its background tasks are '${bg:--}' (its gauge Stop record must show exactly 0)"; return 1; }
+  if [ "${1:-}" = any-count ]; then
+    case "$bg" in
+      ''|*[!0-9]*) no wait "its background-task count is unknown (its gauge has no Stop record)"; return 1 ;;
+    esac
+  else
+    [ "$bg" = 0 ] || { no wait "its background tasks are '${bg:--}' (its gauge Stop record must show exactly 0)"; return 1; }
+  fi
   : > "$FM_COMPOSER_DIALOG_SINK"
   composer=$(fm_backend_composer_state herdr "$T" 2>/dev/null) || composer=unknown
   if [ -s "$FM_COMPOSER_DIALOG_SINK" ]; then
@@ -499,11 +516,25 @@ EOF
   return 0
 }
 
+# The restart list: when the primary had background tasks as the request went
+# out, its pointer document needs as many entries under "## Restart list".
+# Structural only; no entry is matched to a task.
+check_restart_list() {  # <handoff>
+  local want have
+  want=$(fm_meta_get "$REQUEST" bg)
+  case "$want" in ''|0|*[!0-9]*) return 0 ;; esac
+  have=$(fm_rollover_restart_list_entries "$1")
+  [ "$have" -ge "$want" ] && return 0
+  no refused "its pointer document has $have entries under \"## Restart list\", but the session had $want background tasks when it was asked"
+  return 1
+}
+
 gate_checks() {  # <corr> <handoff>
   local stop_ts
   check_identity || return 1
   check_answer "$1" "$2" || return 1
   check_handoff "$2" || return 1
+  check_restart_list "$2" || return 1
   check_quiet || return 1
   stop_ts=$(gauge_field stop_ts)
   case "$stop_ts" in ''|-|*[!0-9]*) stop_ts=0 ;; esac
@@ -623,17 +654,21 @@ cmd_wiring() {
 
 cmd_status() {
   check_identity || report_no
-  check_quiet || report_no
+  check_quiet any-count || report_no
   printf 'ready: primary session %s in pane %s is idle, with an empty composer and nothing in flight\n' "$REC_SID" "$T"
 }
 
 cmd_request() {
-  local dirty named
+  local dirty named bg
   parse_request_args "$@"
   check_identity || report_no
   mkdir -p "$RDIR" || die "cannot create $RDIR"
   dirty=$(worktree_dirty) || dirty=
-  publish "$REQUEST" "$(printf '%s\n' "corr=$CORR" "handoff=$HANDOFF" "session=$REC_SID" "ts=$(date +%s)")" \
+  # The background-task count as the request goes out: gate needs a restart list
+  # with that many entries.
+  bg=$(gauge_field background_tasks)
+  case "$bg" in ''|*[!0-9]*) bg=0 ;; esac
+  publish "$REQUEST" "$(printf '%s\n' "corr=$CORR" "handoff=$HANDOFF" "session=$REC_SID" "ts=$(date +%s)" "bg=$bg")" \
     || die "cannot write $REQUEST"
   rm -f "$ANSWER"
   {
@@ -645,7 +680,8 @@ cmd_request() {
       named=$(printf '%s\n' "$dirty" | sed '/^$/d' | paste -sd ',' - | sed 's/,/, /g')
       printf '%s\n' "   Your working tree $(fm_meta_get "$REC" worktree) has uncommitted changes. Under a heading \"## Uncommitted changes\" in that document, name each of these paths and why it stays uncommitted: $named."
     fi
-    printf '%s\n' "3. Leave no background task running, and answer or explicitly park every open decision."
+    printf '%s\n' "   $(fm_rollover_restart_list_text "that document" "$bg")"
+    printf '%s\n' "3. Stop every background task and monitor you started, and answer or explicitly park every open decision."
     printf '%s\n' "4. Then run: FM_HOME=$(shell_quote "$FM_HOME") $(shell_quote "$FM_ROOT/bin/fm-primary-control.sh") answer $CORR done"
     printf '%s\n' "   If something you hold cannot be persisted, run the same command with \`blocked \"<what and why>\"\` in place of \`done\`, and the clear will not happen. Acknowledge this wake as usual, start no new work after answering, and end your turn."
   } > "$RDIR/primary-request.md" || die "cannot write the request text"

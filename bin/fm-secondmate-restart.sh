@@ -70,10 +70,16 @@
 # bin/fm-rollover.sh gate re-reads the mate - its answer, its pointer
 # document, and trusted idle with nothing in flight - immediately before the
 # relaunch; a refusal is reported `held:` and nothing is stopped.
+# The request also asks the mate to stop its background tasks and to list how to
+# start each again under a "## Restart list" heading in the pointer document
+# (fm-secondmate-restart-lib.sh owns that text and the gate's entry count).
 #
 # Environment knobs:
 #   FM_SECONDMATE_PERSIST_WAIT  seconds to wait for one mate's persist answer (900)
 #   FM_SECONDMATE_PERSIST_POLL  seconds between checks of that answer (5)
+#   FM_ROLLOVER_BG              --rollover only: the mate's background-task count
+#                               when the request goes out, which bin/fm-rollover.sh
+#                               sets so the request can name it (optional)
 #
 # Exit status: 0 every named mate restarted; 3 at least one was nudged, left
 # unreached, unanswered, or held, and every mate was still accounted for; 1 the
@@ -338,7 +344,7 @@ while [ "$i" -lt "${#IDS[@]}" ]; do
       i=$((i + 1))
       continue
     fi
-    request=$(fm_secondmate_rollover_request "$ROLLOVER_HANDOFF" "$(printf '%s\n' "$dirty" | cut -c4-)")
+    request=$(fm_secondmate_rollover_request "$ROLLOVER_HANDOFF" "$(printf '%s\n' "$dirty" | cut -c4-)" "${FM_ROLLOVER_BG:-}")
   fi
   if ! corr=$(fm_pending_reply_create "$FM_HOME" "$STATE" "$id" "$request"); then
     REASON[i]="its answer about the open work cannot be tracked, so a clean reload could not be proven"

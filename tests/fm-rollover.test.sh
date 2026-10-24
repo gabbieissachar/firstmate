@@ -23,7 +23,12 @@
 #      the full ask, wait, restart, verify sequence runs in that order with
 #      one audit record and one captain notice, including a successor that
 #      misquotes its memory.
-#   5. The session-start digest's first line names a pending pointer document.
+#      A background task does not block: its count is allowed, an unknown one is
+#      not, and the request asks the mate to stop its tasks and list each under
+#      "## Restart list"; the gate needs that list, a 0 count after the answer,
+#      and a Stop record written since the answer.
+#   5. The session-start digest's first line names a pending pointer document
+#      and tells the successor to start its restart list again.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -81,7 +86,19 @@ answer_inbox() {
         else
           handoff=$(printf '%s\n' "$body" | sed -n 's/.*pointer document for your successor at \(\/[^:]*\.md\):.*/\1/p' | head -1)
           printf '# Handoff\n\nNext step: keep watching.\n' > "$handoff"
+          # A restart list of the length the case names, as the request asks.
+          if [ -f "$D/restart-entries" ]; then
+            printf '\n## Restart list\n\n' >> "$handoff"
+            n=$(cat "$D/restart-entries")
+            while [ "$n" -gt 0 ]; do printf -- '- run command %s\n' "$n" >> "$handoff"; n=$((n - 1)); done
+          fi
           printf 'done [%s]: whole stow run, pointer document written\n' "$corr" >> "$status"
+          # The turn's Stop hook then records the background tasks still running,
+          # unless the case says the record lags the answer.
+          if [ ! -f "$D/stale-stop" ]; then
+            printf '{"v":1,"source":"stop","session_id":"old-session-1","input_tokens":400000,"background_tasks":%s,"ts":%s}\n' \
+              "$(cat "$D/bg-after" 2>/dev/null || echo 0)" "$(date +%s)" > "$(dirname "$status")/ctx/old-session-1.stop.json"
+          fi
         fi
         ;;
       *) continue ;;
@@ -335,12 +352,38 @@ test_refuses_below_threshold_and_floor() {
   pass "refuses below the threshold and under the restart-floor guard"
 }
 
-test_refuses_with_background_tasks() {
-  local dir
+test_background_tasks_no_longer_block_eligibility() {
+  local dir out rc
   dir=$(new_case background)
-  set_gauge "$dir" 40 1000000 400000 1
-  expect_refusal "$dir" "background tasks are '1'" "a session with a background task must not roll"
-  pass "refuses with a background task"
+  set_gauge "$dir" 40 1000000 400000 2
+  out=$(rollover "$dir" check sm1); rc=$?
+  expect_code 0 "$rc" "a known background-task count must not make a session ineligible"$'\n'"$out"
+  assert_contains "$out" 'it has 2 background tasks it would be asked to stop and list under "## Restart list"' \
+    "the verdict must say how many tasks it would be asked to stop"
+  # An unknown count, with no Stop record at all, still fails.
+  rm -f "$dir/home/state/ctx/old-session-1.stop.json"
+  expect_refusal "$dir" "background-task count is unknown" "a session with no Stop record must not roll"
+  pass "a known background-task count is eligible and an unknown one is not"
+}
+
+test_restart_list_entry_count() {
+  local dir doc got
+  dir="$TMP_ROOT/restart-list"
+  mkdir -p "$dir"
+  doc="$dir/doc.md"
+  count() { bash -c '. "$1/bin/fm-secondmate-restart-lib.sh"; fm_rollover_restart_list_entries "$2"' _ "$ROOT" "$1"; }
+  assert_equals 0 "$(count "$dir/missing.md")" "an absent document has no entries"
+  printf '# Handoff\n\n- one\n- two\n' > "$doc"
+  assert_equals 0 "$(count "$doc")" "entries outside the heading do not count"
+  printf '# Handoff\n\n## Restart list\n\n- one\n- two\n\n## Uncommitted changes\n\n- three\n' > "$doc"
+  assert_equals 2 "$(count "$doc")" "the next heading must end the list"
+  # shellcheck disable=SC2016 # the backticks are literal code-fence markers
+  printf '## restart list  \n- one\n### detail\n- two\n```\n```\n\n  \n' > "$doc"
+  got=$(count "$doc")
+  assert_equals 2 "$got" "the heading is case-insensitive, a deeper heading and code fences are not entries or ends"
+  printf '## Restart list\n' > "$doc"
+  assert_equals 0 "$(count "$doc")" "a heading with no entries counts none"
+  pass "the restart list counts non-empty entries under its heading and nothing else"
 }
 
 # --- 2. scope and switches ------------------------------------------------------
@@ -485,6 +528,77 @@ test_live_roll_asks_waits_restarts_and_verifies() {
   pass "live: asks for the pointer document and the whole stow, waits for the answer, restarts, and verifies the successor"
 }
 
+# A session with background tasks is asked to stop and list them; the gate then
+# needs the list, and a count of 0 from a Stop record written since the answer.
+test_background_tasks_need_a_restart_list_at_the_gate() {
+  local dir request handoff
+  dir=$(new_case list-ok)
+  set_gauge "$dir" 40 1000000 400000 2
+  printf '2' > "$dir/fake/restart-entries"
+  : > "$dir/home/config/rollover-live"
+  rollover "$dir" roll sm1 >/dev/null
+  request=$(cat "$dir/home/state/sm1.inbox/handled/001.msg")
+  assert_contains "$request" 'Under a heading "## Restart list" in that document, list every background task and monitor you started' \
+    "the request must ask for the restart list"
+  assert_contains "$request" 'or "not needed: <why>"' "the request must allow a not-needed entry"
+  assert_contains "$request" "Your context gauge shows 2 running, so list at least 2 entries." "the request must name the count"
+  assert_contains "$request" "3. Stop every background task and monitor you started, then reply" "the second-mate request must tell the mate to stop them"
+  assert_equals 2 "$(cat "$dir/home/state/rollover/sm1.bg")" "the count must be recorded with the attempt"
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "a full list and a fresh 0 must pass the gate"
+  handoff=$(sed -n 's/.*handoff=\([^ ]*\).*/\1/p' "$dir/home/state/rollover/audit.log")
+  assert_grep "## Restart list" "$handoff" "the pointer document must carry the list"
+
+  dir=$(new_case list-missing)
+  set_gauge "$dir" 40 1000000 400000 2
+  : > "$dir/home/config/rollover-live"
+  rollover "$dir" roll sm1 >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a mate with no restart list was restarted"
+  assert_grep 'outcome=held' "$dir/home/state/rollover/audit.log" "a missing restart list must hold the restart"
+  assert_grep 'has 0 entries under "## Restart list", but the session had 2 background tasks when it was asked' \
+    "$dir/home/state/rollover/audit.log" "the held reason must name the shortfall"
+
+  dir=$(new_case list-short)
+  set_gauge "$dir" 40 1000000 400000 3
+  printf '2' > "$dir/fake/restart-entries"
+  : > "$dir/home/config/rollover-live"
+  rollover "$dir" roll sm1 >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a mate with too short a restart list was restarted"
+  assert_grep 'has 2 entries under "## Restart list", but the session had 3 background tasks' \
+    "$dir/home/state/rollover/audit.log" "a list shorter than the count must hold the restart"
+
+  # No background task when asked: no list is owed.
+  dir=$(new_case list-none)
+  : > "$dir/home/config/rollover-live"
+  rollover "$dir" roll sm1 >/dev/null
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "no background task means no restart list is owed"
+  assert_contains "$(cat "$dir/home/state/sm1.inbox/handled/001.msg")" "Leave the heading out if you started none." \
+    "a request with no background task must say the heading is optional"
+  pass "a session with background tasks owes a restart list with at least that many entries, and none otherwise"
+}
+
+test_gate_needs_a_fresh_zero_after_the_answer() {
+  local dir
+  dir=$(new_case still-running)
+  set_gauge "$dir" 40 1000000 400000 1
+  printf '1' > "$dir/fake/restart-entries"
+  printf '1' > "$dir/fake/bg-after"
+  : > "$dir/home/config/rollover-live"
+  rollover "$dir" roll sm1 >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a mate still running a background task was restarted"
+  assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a task still running after the answer must hold the restart"
+  assert_grep "its background tasks are '1' after its answer" "$dir/home/state/rollover/audit.log" "the held reason must name the count"
+
+  # The mate's Stop record from before its answer reads 0, but it is stale.
+  dir=$(new_case stale-stop)
+  : > "$dir/fake/stale-stop"
+  : > "$dir/home/config/rollover-live"
+  rollover "$dir" roll sm1 >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a stale Stop record let the mate be restarted"
+  assert_grep "no gauge Stop record since its answer, so its background-task count is not current" \
+    "$dir/home/state/rollover/audit.log" "a Stop record older than the answer must hold the restart"
+  pass "the gate refuses a background task still running and a Stop record older than the answer"
+}
+
 test_live_roll_reports_a_misquoting_successor() {
   local dir
   dir=$(new_case misquote)
@@ -517,8 +631,8 @@ test_digest_first_line_names_pending_handoff() {
   printf '# Handoff\n' > "$doc"
   first=$(env -u CLAUDECODE -u PI_CODING_AGENT -u FM_PI_HARNESS -u GROK_AGENT \
     FM_HOME="$home" PATH="$dir/fakebin:$PATH" "$ROOT/bin/fm-session-start.sh" 2>/dev/null | sed -n '1p')
-  assert_equals "PENDING HANDOFF: read $doc first - the pointer document your previous session wrote before this context rollover." \
-    "$first" "the digest's first line must name the pending pointer document"
+  assert_equals "PENDING HANDOFF: read $doc first - the pointer document your previous session wrote before this context rollover. If it has a \"## Restart list\" heading, start every entry under it again now." \
+    "$first" "the digest's first line must name the pending pointer document and the restart list"
   pass "the session-start digest's first line names the pending pointer document"
 }
 
@@ -531,12 +645,15 @@ test_refuses_with_pending_reply
 test_refuses_under_load
 test_refuses_before_min_interval_and_past_daily_cap
 test_refuses_below_threshold_and_floor
-test_refuses_with_background_tasks
+test_background_tasks_no_longer_block_eligibility
+test_restart_list_entry_count
 test_tick_scope_switches_and_dry_run
 test_no_answer_means_no_restart
 test_blocked_answer_is_held
 test_dirty_home_must_be_named
 test_live_roll_asks_waits_restarts_and_verifies
+test_background_tasks_need_a_restart_list_at_the_gate
+test_gate_needs_a_fresh_zero_after_the_answer
 test_live_roll_reports_a_misquoting_successor
 test_digest_first_line_names_pending_handoff
 

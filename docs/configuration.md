@@ -828,12 +828,23 @@ While a roll is under way, `state/.pending-handoff` in the mate's home names the
 The successor must then quote, from its session-start output, the last line of its `data/learnings.md` and `data/captain.md`.
 Every roll appends one record to `state/rollover/audit.log` and queues one `check:` wake that firstmate turns into a one-line notice for the captain.
 
-A crewmate or scout rolls only while it is idle on a trusted busy-state read, with no background task, no open decision, no unhandled steering message, and, for a ship, no no-mistakes validation run under way; a worker whose latest status is done or failed is not rolled.
+A crewmate or scout rolls only while it is idle on a trusted busy-state read, with no open decision, no unhandled steering message, and, for a ship, no no-mistakes validation run under way; a worker whose latest status is done or failed is not rolled.
 Its request arrives through its steering inbox and asks it, at a safe stopping point, to commit what its instructions allow, write everything conversation-only down (a scout into its report too), and write a note for its successor to `data/<id>/handoffs/<UTC>.md`.
 A worker answers on its status log with a correlated `paused` line when it is ready or a correlated `working` line to decline; it never answers with done, which would mean its task is finished.
 It is relaunched through `bin/fm-control.sh <id> relaunch --note-file` with that note, which lands in its brief as a progress note, only after its own answer, a note that names every uncommitted path in its worktree, a scout's report written since the request, and a fresh quiet-state read.
 One that never answers is left running under the same stuck-recovery notice as a mate.
 A worker that answered ready but is not restarted gets one message calling the roll off, so it does not wait for a restart that is not coming.
+
+### Background tasks and the restart list
+
+A session with background tasks or monitors still rolls: a known background-task count above 0 in its gauge Stop record does not make it ineligible, while an unknown count (no Stop record) still does.
+Every request, for a second mate, a crewmate or scout, and the primary, asks the session to stop every background task and monitor it started, and to list each one under a `## Restart list` heading in its pointer document or note.
+Each entry gives the exact command the successor runs to start it again, or `not needed: <why>`.
+The successor is told to start those entries again: a second mate's or the primary's session-start digest says so on its first line, and a worker's note opens that list with a line telling it to.
+The count is recorded with the attempt as the request goes out.
+After the answer the gate still needs exactly 0 background tasks, read from a gauge Stop record written since the answer, so a stale 0 cannot pass.
+When the recorded count was above 0 the gate also needs the heading with at least that many non-empty entries; it counts entries and never matches them to specific tasks.
+A request whose list falls short is held, with the agent left running, like any other refused gate.
 
 ### Guardrails and tunables
 

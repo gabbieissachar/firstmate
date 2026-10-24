@@ -11,7 +11,11 @@
 #   2. The same refusals as the second mate path: busy, unknown busy-state, an
 #      open decision, the worker analog of an owed reply (an unhandled steering
 #      message), host load, the minimum interval and daily cap, the threshold
-#      and the restart-floor guard, a background task, and no gauge record.
+#      and the restart-floor guard, and no gauge record. A background task does
+#      not block: its count is allowed, an unknown one is not, and a roll asks
+#      the worker to stop its tasks and list each under "## Restart list" in its
+#      note; the gate needs that list, a 0 count after the answer, and a Stop
+#      record written since the answer.
 #   3. The worker-specific refusals: a ship mid-pipeline, a worker whose task is
 #      over, and, at the gate, a scout whose report is unwritten (it is told
 #      the roll is off, so it does not sit waiting).
@@ -68,6 +72,12 @@ answer_inbox() {
           ready|no-report)
             printf '# Note\n\nNext step: rerun the focused fixture.\n' > "$note"
             [ ! -f "$D/name-dirty" ] || printf '\n## Uncommitted changes\n\n- notes.txt: draft kept for the successor\n' >> "$note"
+            # A restart list of the length the case names, as the request asks.
+            if [ -f "$D/restart-entries" ]; then
+              printf '\nStart each entry below again first, then continue.\n## Restart list\n\n' >> "$note"
+              n=$(cat "$D/restart-entries")
+              while [ "$n" -gt 0 ]; do printf -- '- run command %s\n' "$n" >> "$note"; n=$((n - 1)); done
+            fi
             if [ "$mode" = ready ] && printf '%s' "$body" | grep -q 'into your report at'; then
               printf '# Report\n\nFindings so far: the gauge is enough.\n' > "$report"
             fi
@@ -76,7 +86,14 @@ answer_inbox() {
         mkdir -p "${msg%/*}/handled" && mv "$msg" "${msg%/*}/handled/"
         case "$mode" in
           ready|no-report)
-            printf 'paused [%s] [at=%s]: ready for the context rollover; note at %s\n' "$corr" "$(date +%s)" "$note" >> "$status" ;;
+            printf 'paused [%s] [at=%s]: ready for the context rollover; note at %s\n' "$corr" "$(date +%s)" "$note" >> "$status"
+            # The turn's Stop hook then records the background tasks still
+            # running, unless the case says the record lags the answer.
+            if [ ! -f "$D/stale-stop" ]; then
+              printf '{"v":1,"source":"stop","session_id":"old-w-1","cwd":"%s","input_tokens":400000,"background_tasks":%s,"ts":%s}\n' \
+                "$(cat "$D/cwd")" "$(cat "$D/bg-after" 2>/dev/null || echo 0)" "$(date +%s)" > "$(cat "$D/ctx-dir")/old-w-1.stop.json"
+            fi
+            ;;
         esac
         continue
         ;;
@@ -316,11 +333,24 @@ test_same_refusals_as_the_secondmate_path() {
   rm -f "$dir/home/config/rollover"
   set_gauge "$dir" 40 200000 80000 0
   expect_refusal "$dir" "under twice the 87000-token restart floor" "a small-window worker must not roll into its own floor"
-  set_gauge "$dir" 40 1000000 400000 1
-  expect_refusal "$dir" "background tasks are '1'" "a worker with a background task must not roll"
   rm -f "$dir/home/state/ctx/old-w-1.json" "$dir/home/state/ctx/old-w-1.stop.json"
   expect_refusal "$dir" "no gauge record names its session" "a worker with no gauge record must not roll"
-  pass "refuses when busy, unknown, with an open decision or unhandled steer, under load, by pacing, threshold, floor, background task, and without a gauge record"
+  pass "refuses when busy, unknown, with an open decision or unhandled steer, under load, by pacing, threshold, floor, and without a gauge record"
+}
+
+test_background_tasks_no_longer_block_eligibility() {
+  local dir id out rc
+  dir=$(new_case background)
+  id=$(cat "$dir/id")
+  set_gauge "$dir" 40 1000000 400000 2
+  out=$(rollover "$dir" check "$id"); rc=$?
+  expect_code 0 "$rc" "a known background-task count must not make a worker ineligible"$'\n'"$out"
+  assert_contains "$out" 'it has 2 background tasks it would be asked to stop and list under "## Restart list"' \
+    "the verdict must say how many tasks it would be asked to stop"
+  # An unknown count, with no Stop record at all, still fails.
+  rm -f "$dir/home/state/ctx/old-w-1.stop.json"
+  expect_refusal "$dir" "background-task count is unknown" "a worker with no Stop record must not roll"
+  pass "a known background-task count is eligible and an unknown one is not"
 }
 
 # --- 3. worker-specific refusals ---------------------------------------------------
@@ -452,6 +482,88 @@ test_refused_relaunch_calls_the_roll_off() {
   pass "a relaunch refused before the agent stopped is reported, and the waiting worker is told the roll is off"
 }
 
+# A worker with background tasks is asked to stop and list them; the gate then
+# needs the list in its note, and a count of 0 from a Stop record written since
+# its answer.
+test_background_tasks_need_a_restart_list_at_the_gate() {
+  local dir id request brief
+  dir=$(new_case list-ok)
+  id=$(cat "$dir/id")
+  set_gauge "$dir" 40 1000000 400000 2
+  printf '2' > "$dir/fake/restart-entries"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  request=$(cat "$dir/home/state/$id.inbox/handled/001.msg")
+  assert_contains "$request" 'Under a heading "## Restart list" in that note, list every background task and monitor you started' \
+    "the request must ask for the restart list"
+  assert_contains "$request" 'or "not needed: <why>"' "the request must allow a not-needed entry"
+  assert_contains "$request" "Your context gauge shows 2 running, so list at least 2 entries." "the request must name the count"
+  assert_contains "$request" "stop every background task and monitor you started, then append this one status line" \
+    "the request must tell the worker to stop them before it answers"
+  assert_contains "$request" "Start each entry below again first, then continue." "the request must put the successor's instruction in the note"
+  assert_equals 2 "$(cat "$dir/home/state/rollover/$id.bg")" "the count must be recorded with the attempt"
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "a full list and a fresh 0 must pass the gate"
+  brief=$(cat "$dir/home/data/$id/brief.md")
+  assert_contains "$brief" "## Restart list" "the restart list must reach the successor through its brief"
+
+  dir=$(new_case list-missing)
+  id=$(cat "$dir/id")
+  set_gauge "$dir" 40 1000000 400000 2
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a worker with no restart list was restarted"
+  assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a missing restart list must hold the restart"
+  assert_grep 'its note has 0 entries under "## Restart list", but the session had 2 background tasks when it was asked' \
+    "$dir/home/state/rollover/audit.log" "the held reason must name the shortfall"
+  assert_grep "Context rollover called off: its note has 0 entries" "$dir/fake/called-off" \
+    "a worker that stopped for the roll must be told it is off"
+
+  dir=$(new_case list-short)
+  id=$(cat "$dir/id")
+  set_gauge "$dir" 40 1000000 400000 3
+  printf '2' > "$dir/fake/restart-entries"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a worker with too short a restart list was restarted"
+  assert_grep 'its note has 2 entries under "## Restart list", but the session had 3 background tasks' \
+    "$dir/home/state/rollover/audit.log" "a list shorter than the count must hold the restart"
+
+  # No background task when asked: no list is owed.
+  dir=$(new_case list-none)
+  id=$(cat "$dir/id")
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "no background task means no restart list is owed"
+  assert_contains "$(cat "$dir/home/state/$id.inbox/handled/001.msg")" "Leave the heading out if you started none." \
+    "a request with no background task must say the heading is optional"
+  pass "a worker with background tasks owes a restart list with at least that many entries, and none otherwise"
+}
+
+test_gate_needs_a_fresh_zero_after_the_answer() {
+  local dir id
+  dir=$(new_case still-running)
+  id=$(cat "$dir/id")
+  set_gauge "$dir" 40 1000000 400000 1
+  printf '1' > "$dir/fake/restart-entries"
+  printf '1' > "$dir/fake/bg-after"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a worker still running a background task was restarted"
+  assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a task still running after the answer must hold the restart"
+  assert_grep "its background tasks are '1' after its answer" "$dir/home/state/rollover/audit.log" "the held reason must name the count"
+
+  # The worker's Stop record from before its answer reads 0, but it is stale.
+  dir=$(new_case stale-stop)
+  id=$(cat "$dir/id")
+  : > "$dir/fake/stale-stop"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a stale Stop record let the worker be restarted"
+  assert_grep "no gauge Stop record since its answer, so its background-task count is not current" \
+    "$dir/home/state/rollover/audit.log" "a Stop record older than the answer must hold the restart"
+  pass "the gate refuses a background task still running and a Stop record older than the answer"
+}
+
 test_live_roll_relaunches_with_the_note() {
   local dir id out audit request note brief doorbell_line exit_line i
   dir=$(new_case live)
@@ -503,12 +615,15 @@ test_live_roll_relaunches_with_the_note() {
 
 test_eligible_at_the_worker_threshold
 test_same_refusals_as_the_secondmate_path
+test_background_tasks_no_longer_block_eligibility
 test_ship_mid_pipeline_and_finished_worker
 test_scout_with_unwritten_report_is_held_and_told
 test_worker_live_switch_is_separate
 test_no_answer_means_no_restart
 test_blocked_declined_and_unnamed_dirty_are_held
 test_refused_relaunch_calls_the_roll_off
+test_background_tasks_need_a_restart_list_at_the_gate
+test_gate_needs_a_fresh_zero_after_the_answer
 test_live_roll_relaunches_with_the_note
 
 echo "# fm-rollover-crew.test.sh: all assertions passed"

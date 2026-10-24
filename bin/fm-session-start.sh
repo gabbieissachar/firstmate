@@ -683,7 +683,7 @@ if [ -f "$STATE/.pending-handoff" ] && [ ! -L "$STATE/.pending-handoff" ]; then
   case "$PENDING_HANDOFF" in
     /*)
       if [ -f "$PENDING_HANDOFF" ] && [ -s "$PENDING_HANDOFF" ]; then
-        printf 'PENDING HANDOFF: read %s first - the pointer document your previous session wrote before this context rollover.\n' "$PENDING_HANDOFF"
+        printf 'PENDING HANDOFF: read %s first - the pointer document your previous session wrote before this context rollover. If it has a "## Restart list" heading, start every entry under it again now.\n' "$PENDING_HANDOFF"
       fi
       ;;
   esac
