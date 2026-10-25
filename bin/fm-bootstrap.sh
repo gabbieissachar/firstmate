@@ -421,6 +421,9 @@ secondmate_sync() {
   secondmate_send_nudge() {
     local id=$1 home=$2 commit=$3 instr=$4 selector marker out
     selector="fm-$id"
+    # An on-demand mate its owner closed has no session to re-read; the home is
+    # already updated and the next launch reads the new instructions.
+    ! fm_secondmate_on_demand_closed "$STATE/$id.meta" "$id" || return 0
     marker=$(secondmate_nudge_marker_path "$id") || {
       echo "NUDGE_SECONDMATES: secondmate $id: send failed: unsafe id"
       return 0
@@ -486,6 +489,10 @@ secondmate_sync() {
         echo "NUDGE_SECONDMATES: secondmate ${id:-unknown}: send failed: retry target has no live secondmate metadata"
         continue
       }
+      if fm_secondmate_on_demand_closed "$meta" "$id"; then
+        rm -f "$marker"
+        continue
+      fi
       meta_home=$(fm_meta_get "$meta" home)
       [ -n "$meta_home" ] || meta_home=$(secondmate_registry_field "$DATA/secondmates.md" "$id" home || true)
       if ! validate_secondmate_home "$id" "$meta_home"; then
@@ -582,7 +589,11 @@ secondmate_sync() {
     else
       echo "SECONDMATE_SYNC: secondmate $id: skipped: inheritance failed"
     fi
-    if ! reread_out=$(FM_HOME="$FM_HOME" FM_ROOT_OVERRIDE="$FM_ROOT" \
+    if fm_secondmate_on_demand_closed "$STATE/$id.meta" "$id"; then
+      # Closed on demand: the home is propagated above, and any re-read still
+      # owed stays recorded for the next time it is open.
+      reread_out=''
+    elif ! reread_out=$(FM_HOME="$FM_HOME" FM_ROOT_OVERRIDE="$FM_ROOT" \
       FM_STATE_OVERRIDE="$STATE" \
       FM_CONFIG_REREAD_SKIP_PENDING="$reread_skip_pending" \
       fm_config_send_reread_nudge "$id" "$home_real" "$report" 2>&1); then
@@ -691,7 +702,10 @@ secondmate_sync() {
       converged=0
     fi
     if [ "$converged" -eq 1 ] && [ "$nudge_needed" -eq 1 ]; then
-      if out=$(FM_HOME="$FM_HOME" FM_ROOT_OVERRIDE="$FM_ROOT" FM_STATE_OVERRIDE="$STATE" \
+      if fm_secondmate_on_demand_closed "$STATE/$id.meta" "$id"; then
+        # Closed on demand: the re-read stays owed in the marker above.
+        :
+      elif out=$(FM_HOME="$FM_HOME" FM_ROOT_OVERRIDE="$FM_ROOT" FM_STATE_OVERRIDE="$STATE" \
         "$SCRIPT_DIR/fm-send.sh" "fm-$id" "$REMOTE_SECOND_MATE_NUDGE_MESSAGE" 2>&1); then
         rm -f "$remote_marker"
         [ "${FM_BOOTSTRAP_VERBOSE_FACTS:-0}" != 1 ] || echo "BOOTSTRAP_INFO: nudged remote fm-$id after convergence"
@@ -809,6 +823,9 @@ secondmate_liveness_one() {  # <meta> <id>
       ;;
     alive)
       [ "${FM_BOOTSTRAP_VERBOSE_FACTS:-0}" != 1 ] || echo "BOOTSTRAP_INFO: $FM_SM_LIVE_LINE"
+      ;;
+    closed)
+      [ "${FM_BOOTSTRAP_VERBOSE_FACTS:-0}" != 1 ] || echo "BOOTSTRAP_INFO: secondmate $id closed, on demand (not relaunched)"
       ;;
     relaunchable)
       if fm_secondmate_liveness_relaunch "$meta" "$id"; then

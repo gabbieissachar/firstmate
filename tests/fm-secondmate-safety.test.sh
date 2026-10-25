@@ -157,6 +157,73 @@ test_home_seed_validate_rejects_unparseable_registry_entry() {
   pass "home-seed validation rejects registry records no operational parser can consume"
 }
 
+test_home_seed_validate_handles_on_demand_mark() {
+  local home err line reg
+  home="$TMP_ROOT/on-demand-mark-home"
+  err="$TMP_ROOT/on-demand-mark.err"
+  mkdir -p "$home/data"
+  reg="$home/data/secondmates.md"
+
+  # Both route forms accept the mark, and an unmarked sibling beside it stays valid.
+  cat > "$home/data/secondmates.md" <<'EOF'
+- design - design charter (home: /tmp/on-demand-design; scope: design; projects: alpha; added 2026-10-26; on-demand)
+- hosted - hosted charter (host: lab-host; root: /remote/root; home: /remote/hosted-home; scope: hosted; projects: alpha; added 2026-10-26; on-demand)
+- plain - plain charter (home: /tmp/on-demand-plain; scope: plain; projects: alpha; added 2026-10-26)
+EOF
+  FM_HOME="$home" "$ROOT/bin/fm-home-seed.sh" validate >/dev/null 2>"$err" \
+    || fail "home-seed validation rejected an on-demand route: $(cat "$err")"
+  # shellcheck disable=SC2016 # positional params expand in the child shell.
+  bash -c '
+    . "$1/bin/fm-secondmate-registry-lib.sh"
+    secondmate_registry_on_demand "$2" design || exit 1
+    secondmate_registry_on_demand "$2" hosted || exit 2
+    ! secondmate_registry_on_demand "$2" plain || exit 3
+    ! secondmate_registry_on_demand "$2" absent || exit 4
+    [ "$(secondmate_registry_field "$2" design home)" = /tmp/on-demand-design ] || exit 5
+    [ "$(secondmate_registry_field "$2" hosted host)" = lab-host ] || exit 6
+    [ "$(secondmate_registry_field "$2" plain on-demand)" = 0 ] || exit 7
+  ' _ "$ROOT" "$reg" || fail "registry parser misread the on-demand mark (exit $?)"
+
+  for line in \
+    '- bad - charter (home: /tmp/on-demand-bad; scope: bad; projects: alpha; added 2026-10-26; on-demnd)' \
+    '- bad - charter (home: /tmp/on-demand-bad; scope: bad; projects: alpha; added 2026-10-26; on-demand; extra)' \
+    '- bad - charter (home: /tmp/on-demand-bad; scope: bad; projects: alpha; on-demand; added 2026-10-26)' \
+    '- bad - charter (host: lab-host; root: /remote/root; home: /remote/bad-home; scope: bad; projects: alpha; added 2026-10-26; ondemand)'; do
+    printf '%s\n' "$line" > "$home/data/secondmates.md"
+    if FM_HOME="$home" "$ROOT/bin/fm-home-seed.sh" validate >/dev/null 2>"$err"; then
+      fail "home-seed validation accepted a malformed on-demand mark: $line"
+    fi
+    grep -F 'malformed secondmate registry entry' "$err" >/dev/null \
+      || fail "home-seed validation did not explain the malformed mark: $(cat "$err")"
+  done
+  pass "home-seed validation accepts the on-demand mark on both route forms and rejects a malformed one"
+}
+
+test_home_seed_reseed_preserves_on_demand_mark() {
+  local home design
+  home="$TMP_ROOT/on-demand-reseed-main"
+  design="$TMP_ROOT/on-demand-reseed-design"
+  mkdir -p "$home/projects" "$home/data" "$home/state"
+  fm_git_init_commit "$home/projects/alpha"
+  fm_git_add_origin "$home/projects/alpha" "$TMP_ROOT/remotes/seed-on-demand-alpha.git"
+  printf '%s\n' '- alpha [direct-PR] - alpha project (added 2026-06-22)' > "$home/data/projects.md"
+
+  FM_HOME="$home" FM_SECONDMATE_CHARTER='design for alpha' FM_SECONDMATE_SCOPE='design for alpha' \
+    "$ROOT/bin/fm-home-seed.sh" design "$design" alpha >/dev/null || fail "initial seed failed"
+  assert_no_grep '; on-demand)' "$home/data/secondmates.md" "a fresh seed must not mark the route on-demand"
+
+  sed -e '/^- design /s/)$/; on-demand)/' "$home/data/secondmates.md" > "$home/data/secondmates.next"
+  mv "$home/data/secondmates.next" "$home/data/secondmates.md"
+  assert_grep '; on-demand)' "$home/data/secondmates.md" "the fixture did not apply the mark"
+
+  FM_HOME="$home" FM_SECONDMATE_CHARTER='design for alpha' FM_SECONDMATE_SCOPE='design for alpha' \
+    "$ROOT/bin/fm-home-seed.sh" design "$design" alpha >/dev/null || fail "re-seed failed"
+  [ "$(grep -c '^- design ' "$home/data/secondmates.md")" -eq 1 ] || fail "re-seed duplicated the route line"
+  assert_grep '; on-demand)' "$home/data/secondmates.md" "a re-seed dropped the on-demand mark"
+  FM_HOME="$home" "$ROOT/bin/fm-home-seed.sh" validate >/dev/null || fail "re-seeded marked registry no longer validates"
+  pass "re-seeding a marked route keeps its on-demand mark"
+}
+
 test_home_seed_refuses_broken_registry_symlink() {
   local home sub err target
   home="$TMP_ROOT/broken-registry-symlink-home"
@@ -591,7 +658,7 @@ test_secondmate_ship_spawn_refuses_foreign_home_clone_with_local_one() {
   mkdir -p "$sub/data" "$sub/state" "$sub/config" "$local_clone"
   mark_firstmate_home "$sub"
   printf 'domain\n' > "$sub/.fm-secondmate-home"
-  git -C "$local_clone" init -q || fail "could not init the secondmate's own local clone fixture"
+  fm_git_init_commit "$local_clone" || fail "could not init the secondmate's own local clone fixture"
 
   mkdir -p "$foreign_clone"
   git -C "$foreign_clone" init -q || fail "could not init the foreign home's clone fixture"
@@ -3427,6 +3494,8 @@ test_fm_home_parameterization
 test_lock_status_is_per_home
 test_seed_allows_overlapping_clones_and_drops_owner
 test_home_seed_validate_rejects_unparseable_registry_entry
+test_home_seed_validate_handles_on_demand_mark
+test_home_seed_reseed_preserves_on_demand_mark
 test_home_seed_refuses_broken_registry_symlink
 test_home_seed_refuses_unreadable_registry
 test_home_seed_validate_rejects_duplicate_homes

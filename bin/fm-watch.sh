@@ -1020,6 +1020,12 @@ secondmate_wake_stall_tick() {
       fi
       continue
     fi
+    # An on-demand mate its owner closed drains nothing by design. Clear its
+    # timers so the stall interval starts fresh when it is reopened.
+    if fm_secondmate_on_demand_closed "$meta" "$task"; then
+      rm -f "$marker" "$progress_marker" "$ring_marker"
+      continue
+    fi
     IFS=$(printf '\t') read -r epoch seq _row_kind _row_key _row_payload <<EOF
 $row
 EOF
@@ -1090,7 +1096,9 @@ EOF
 # cadence each registered mate's recorded endpoint is probed once; only a
 # recovery-grade `dead` or `missing` verdict relaunches, every relaunch
 # (success or failure) becomes exactly one durable `check` wake row, and every
-# other verdict lands only in the triage log. The tick finishes every mate's
+# other verdict lands only in the triage log. A route marked on-demand is never
+# recovered: its dead or missing endpoint is an owner-closed session and
+# stays silent (bin/fm-secondmate-liveness-lib.sh). The tick finishes every mate's
 # bounded recovery before it wakes once on the first outcome; the drain
 # surfaces every queued row. A mate that keeps
 # dying is parked after SECONDMATE_LIVENESS_MAX_ATTEMPTS ledgered attempts
@@ -1171,6 +1179,10 @@ secondmate_liveness_tick() {
             triage_log "secondmate $id live again; auto-relaunch pause cleared"
           fi
         fi
+        ;;
+      closed)
+        # On demand: its owner closed it and keeps it closed, so there is
+        # nothing to recover and nothing to raise.
         ;;
       skipped)
         triage_log "secondmate $id liveness: $FM_SM_LIVE_REASON"

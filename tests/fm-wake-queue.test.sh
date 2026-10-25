@@ -3514,6 +3514,103 @@ SH
   pass "watch liveness: an unreachable remote secondmate is probed, preserved, and never failed over"
 }
 
+test_secondmate_liveness_tick_skips_on_demand_closed_mate() {
+  local dir state pid home leg env_word
+  dir=$(make_secondmate_liveness_case liveness-on-demand)
+  state="$dir/state"
+  home="$TMP_ROOT/liveness-on-demand-mate"
+  printf -- '- sm1 - test mate (home: %s; scope: test work; projects: alpha; added 2026-10-26; on-demand)\n' \
+    "$home" > "$dir/data/secondmates.md"
+
+  # An owner-closed mate stays closed whether its agent died in place or its
+  # window is gone, and the tick raises nothing for either.
+  for leg in dead missing; do
+    case "$leg" in dead) env_word=FM_FAKE_TMUX_CURRENT_COMMAND=zsh ;; *) env_word=FM_FAKE_WINDOW_GONE=1 ;; esac
+    rm -f "$state/.secondmate-liveness-tick"
+    run_liveness_leg "$dir" "closed-$leg" "$env_word"; pid=$LIVENESS_PID
+    sleep 4
+    is_live_non_zombie "$pid" \
+      || fail "the watcher woke over a closed on-demand mate ($leg): $(cat "$dir/watch-closed-$leg.out" "$dir/watch-closed-$leg.err")"
+    kill_liveness_leg "$pid"
+    [ -e "$state/.secondmate-liveness-tick" ] || fail "the liveness tick never probed the closed on-demand mate ($leg)"
+    [ ! -s "$dir/tmux.log" ] || fail "a closed on-demand mate ($leg) was killed or relaunched: $(cat "$dir/tmux.log")"
+    [ ! -s "$state/.wake-queue" ] || fail "a closed on-demand mate ($leg) queued a wake: $(cat "$state/.wake-queue")"
+    [ ! -e "$state/.secondmate-relaunch-sm1" ] || fail "a closed on-demand mate ($leg) was ledgered as a relaunch"
+    drain_liveness_wakes "$dir"
+  done
+
+  # Control: the same registry without the mark relaunches the dead endpoint.
+  printf -- '- sm1 - test mate (home: %s; scope: test work; projects: alpha; added 2026-10-26)\n' \
+    "$home" > "$dir/data/secondmates.md"
+  rm -f "$state/.secondmate-liveness-tick"
+  run_liveness_leg "$dir" unmarked FM_FAKE_TMUX_CURRENT_COMMAND=zsh; pid=$LIVENESS_PID
+  wait_for_exit "$pid" 300 || fail "the watcher did not exit on an unmarked mate's auto-relaunch wake"
+  grep -F 'check: secondmate sm1 auto-relaunched' "$dir/watch-unmarked.out" >/dev/null \
+    || fail "an unmarked dead mate was not auto-relaunched: $(cat "$dir/watch-unmarked.out" "$dir/watch-unmarked.err")"
+  pass "watch liveness: a closed on-demand mate is never relaunched or raised, while an unmarked dead mate still is"
+}
+
+# on_demand_stall_leg <dir> <tag> <now> <pane-cmd>: run one watcher leg of the
+# foreign-queue stall case at fake time <now> and stop it once the stall tick
+# has had several polls. Used for legs that must stay quiet.
+on_demand_stall_leg() {
+  local dir=$1 tag=$2 now=$3 pane=$4 pid
+  printf '%s\n' "$now" > "$dir/now"
+  PATH="$dir/fakebin:$PATH" FM_FAKE_NOW_FILE="$dir/now" FM_HOME="$dir" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_STATE_OVERRIDE="$dir/state" FM_FAKE_TMUX_WINDOW='firstmate:fm-mate' \
+    FM_FAKE_TMUX_CURRENT_COMMAND="$pane" TMUX='' FM_BACKEND=tmux \
+    FM_SECONDMATE_WAKE_STALL_SECS=1 FM_SECONDMATE_LIVENESS_SECS=99999999 \
+    FM_POLL=1 FM_SIGNAL_GRACE=0 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+    "$WATCH" > "$dir/watch-$tag.out" 2> "$dir/watch-$tag.err" &
+  pid=$!
+  sleep 4
+  is_live_non_zombie "$pid" \
+    || fail "the watcher woke during the quiet on-demand stall leg $tag: $(cat "$dir/watch-$tag.out" "$dir/watch-$tag.err")"
+  kill -KILL "$pid" 2>/dev/null || true
+  wait_for_exit "$pid" 100 || true
+  rm -rf -- "$dir/state/.watch.lock" "$dir/state/.watcher-down"
+}
+
+test_secondmate_stall_alert_skips_on_demand_closed_mate() {
+  local dir state sub fakebin real_date
+  dir=$(make_case secondmate-on-demand-stall)
+  state="$dir/state"
+  sub="$dir/secondmate"
+  mkdir -p "$sub/state" "$sub/data" "$sub/bin" "$dir/data"
+  printf '# Firstmate\n' > "$sub/AGENTS.md"
+  printf 'mate\n' > "$sub/.fm-secondmate-home"
+  printf 'window=firstmate:fm-mate\nkind=secondmate\nharness=claude\nbackend=tmux\nhome=%s\n' \
+    "$sub" > "$state/mate.meta"
+  fakebin="$dir/fakebin"
+  real_date=$(command -v date)
+  cat > "$fakebin/date" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = +%s ]; then
+  cat "\${FM_FAKE_NOW_FILE:?}"
+else
+  exec "$real_date" "\$@"
+fi
+SH
+  chmod +x "$fakebin/date"
+  printf '100\t7\tcheck\trouted\tcheck: routed row\n' > "$sub/state/.wake-queue"
+  printf -- '- mate - test mate (home: %s; scope: test work; projects: alpha; added 2026-10-26; on-demand)\n' \
+    "$sub" > "$dir/data/secondmates.md"
+
+  # Closed (the pane is a bare shell): a row that never drains is not an alert,
+  # and no timer is left running for the reopened session to inherit.
+  on_demand_stall_leg "$dir" closed-first 1000 zsh
+  on_demand_stall_leg "$dir" closed-second 1010 zsh
+  [ ! -s "$state/.wake-queue" ] || fail "a closed on-demand mate raised a stall alert: $(cat "$state/.wake-queue")"
+  [ ! -e "$state/.secondmate-wake-progress-mate" ] || fail "a closed on-demand mate left a stall timer behind"
+
+  # Open (the agent is running): the mark does not silence a real stall.
+  FM_FAKE_TMUX_CURRENT_COMMAND=claude foreign_stall_watch_leg "$dir" open-observed 1020 "$(printf '1020\t100-7')"
+  FM_FAKE_TMUX_CURRENT_COMMAND=claude foreign_stall_watch_leg "$dir" open-stalled 1022
+  grep -F 'check: secondmate wake-loop stalled: mate=mate row=7 idle=2s' "$dir/watch-open-stalled.out" >/dev/null \
+    || fail "an open on-demand mate's real stall was hidden: $(cat "$dir/watch-open-stalled.out" "$dir/watch-open-stalled.err")"
+  pass "foreign secondmate queue stall alert skips an on-demand mate while it is closed and still fires while it is open"
+}
+
 test_self_held_lock_reclaims_instead_of_deadlocking
 test_subshell_lock_ownership_without_bashpid
 test_bounded_lock_handoff_after_contention
@@ -3582,3 +3679,5 @@ test_secondmate_liveness_tick_error_keeps_scanning_and_wakes
 test_secondmate_liveness_tick_unqueued_outcome_is_an_error_not_a_wake
 test_secondmate_liveness_tick_skips_mate_whose_lock_is_held
 test_secondmate_liveness_tick_preserves_unreachable_remote
+test_secondmate_liveness_tick_skips_on_demand_closed_mate
+test_secondmate_stall_alert_skips_on_demand_closed_mate

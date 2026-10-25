@@ -41,6 +41,22 @@ The home-seeded `data/charter.md` is the sole owner of boilerplate idle-by-defau
 The `scope:` field is used during intake.
 The `projects:` field is a non-exclusive clone list, not ownership.
 
+### On-demand mark
+
+A route runs only while its owner has it open when its suffix ends with `; on-demand` after the added date, for either form:
+
+```markdown
+(home: <absolute-home-path>; scope: <natural-language responsibility>; projects: <project-a>; added <date>; on-demand)
+```
+
+The token is exactly `on-demand`; any other trailing text makes the entry malformed, and `bin/fm-home-seed.sh validate` rejects it.
+An owner-closed session stays closed: while a marked route's recorded endpoint is `dead` or `missing`, the watcher's liveness tick and the session-start sweep neither relaunch nor escalate it, the session-start nudges after an update (the instruction re-read, the config re-read, and their retries) are skipped with the home itself still updated, and the wake-stall parent alert is skipped with its timers cleared so the interval restarts when it is reopened.
+The sweep reports it only as a `BOOTSTRAP_INFO: secondmate <id> closed, on demand` fact in verbose mode.
+Every other probe verdict, including a live endpoint, behaves as for an unmarked route, so a reopened session is supervised normally until it closes again.
+Routing, backlog handoff, Bearings, and the fleet snapshot read a marked route and its home and holds exactly as they do any other, whether or not its session is running.
+An unmarked route keeps every automatic recovery above, and a re-seed of a marked id preserves its mark.
+Apply or remove the mark by editing the route line in `data/secondmates.md`.
+
 ## Charter and seed
 
 Scaffold a secondmate charter with:

@@ -831,6 +831,108 @@ test_remote_poll_probe_unreachable_preserves_route() {
   pass "poll probe: unreachable or inconclusive remote reads preserve the route"
 }
 
+# --- on-demand routes: a closed session stays closed --------------------------
+
+# write_sm_route <w> <id> <marked:0|1>: the registry route line for a local mate
+# created by add_sm_home, with or without the on-demand mark.
+write_sm_route() {
+  local w=$1 id=$2 marked=$3 mark=''
+  [ "$marked" -eq 0 ] || mark='; on-demand'
+  mkdir -p "$w/home/data"
+  printf -- '- %s - test mate (home: %s/%s; scope: test work; projects: alpha; added 2026-10-26%s)\n' \
+    "$id" "$w" "$id" "$mark" > "$w/home/data/secondmates.md"
+}
+
+test_sweep_leaves_on_demand_closed_secondmate_closed() {
+  local w fb tmuxfb log out mode
+  for mode in zsh missing; do
+    w=$(new_world "sweep-on-demand-$mode")
+    add_sm_home "$w" sm1 firstmate:fm-sm1
+    write_sm_route "$w" sm1 1
+    fb=$(make_toolchain "$w"); tmuxfb=$(make_liveness_tmux "$w")
+    log="$w/calls.log"; : > "$log"
+
+    out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" "$mode" "$log")
+    assert_not_contains "$out" "SECONDMATE_LIVENESS:" \
+      "a closed on-demand secondmate ($mode endpoint) must not be reported as dead or skipped: $out"
+    [ ! -s "$log" ] || fail "a closed on-demand secondmate ($mode endpoint) was killed or relaunched: $(cat "$log")"
+    [ ! -e "$w/home/state/.secondmate-relaunch-sm1" ] \
+      || fail "a closed on-demand secondmate ($mode endpoint) was ledgered as a relaunch"
+
+    out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" "$mode" "$log" FM_BOOTSTRAP_VERBOSE_FACTS=1)
+    assert_contains "$out" "BOOTSTRAP_INFO: secondmate sm1 closed, on demand (not relaunched)" \
+      "verbose diagnostics should name the closed on-demand secondmate"
+    [ ! -s "$log" ] || fail "verbose reporting touched a closed on-demand secondmate: $(cat "$log")"
+  done
+
+  # Marked but open: the mark changes nothing for a live endpoint.
+  w=$(new_world sweep-on-demand-open)
+  add_sm_home "$w" sm1 firstmate:fm-sm1
+  write_sm_route "$w" sm1 1
+  fb=$(make_toolchain "$w"); tmuxfb=$(make_liveness_tmux "$w")
+  log="$w/calls.log"; : > "$log"
+  out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" claude "$log" FM_BOOTSTRAP_VERBOSE_FACTS=1)
+  assert_contains "$out" "BOOTSTRAP_INFO: secondmate sm1 already live (backend=tmux)" \
+    "an open on-demand secondmate should read as live"
+  [ ! -s "$log" ] || fail "an open on-demand secondmate was touched: $(cat "$log")"
+
+  # Control: the same registry without the mark relaunches the dead endpoint.
+  w=$(new_world sweep-on-demand-control)
+  add_sm_home "$w" sm1 firstmate:fm-sm1
+  write_sm_route "$w" sm1 0
+  fb=$(make_toolchain "$w"); tmuxfb=$(make_liveness_tmux "$w")
+  log="$w/calls.log"; : > "$log"
+  out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" zsh "$log")
+  assert_contains "$(cat "$log")" "new-window" "an unmarked dead secondmate must still be relaunched"
+  assert_grep 'relaunched' "$w/home/state/.secondmate-relaunch-sm1" "an unmarked relaunch must still be ledgered"
+  pass "sweep: an on-demand secondmate its owner closed is never relaunched, while unmarked and open ones are unchanged"
+}
+
+test_poll_probe_reports_on_demand_closed() {
+  local w tmuxfb log out mode
+  w=$(new_world probe-on-demand)
+  add_sm_home "$w" sm1 firstmate:fm-sm1
+  write_sm_route "$w" sm1 1
+  tmuxfb=$(make_liveness_tmux "$w")
+  log="$w/calls.log"; : > "$log"
+  for mode in zsh missing claude; do
+    # shellcheck disable=SC2016 # positional params expand in the child shell.
+    out=$(env PATH="$tmuxfb:$BASE_PATH" TMUX='' FM_BACKEND=tmux STATE="$w/home/state" FM_HOME="$w/home" \
+      FM_ROOT="$ROOT" FM_TEST_PANE_CMD="$mode" FM_TMUX_CALL_LOG="$log" bash -c '
+        . "$0/bin/fm-secondmate-liveness-lib.sh"
+        fm_secondmate_liveness_probe "$1" sm1 poll
+        closed=no
+        ! fm_secondmate_on_demand_closed "$1" sm1 || closed=yes
+        printf "%s|%s|%s|%s|%s\n" "$FM_SM_LIVE_STATUS" "$FM_SM_LIVE_STATE" "$FM_SM_LIVE_KILL" "$FM_SM_LIVE_CAUSE" "$closed"
+      ' "$ROOT" "$w/home/state/sm1.meta")
+    case "$mode" in
+      zsh) [ "$out" = 'closed|dead|0||yes' ] || fail "a dead on-demand endpoint should read closed, got: $out" ;;
+      missing) [ "$out" = 'closed|missing|0||yes' ] || fail "a missing on-demand endpoint should read closed, got: $out" ;;
+      *) [ "$out" = 'alive|alive|0||no' ] || fail "an alive on-demand endpoint should read alive, got: $out" ;;
+    esac
+  done
+  [ ! -s "$log" ] || fail "probing an on-demand mate touched its endpoint: $(cat "$log")"
+  pass "poll probe: a dead or missing on-demand endpoint reads closed and a live one reads alive"
+}
+
+test_remote_poll_probe_reports_on_demand_closed() {
+  local w out reg
+  w=$(make_remote_probe_world probe-on-demand-remote)
+  reg="$w/home/data/secondmates.md"
+  sed -i.bak 's/added 2026-01-01)/added 2026-01-01; on-demand)/' "$reg" && mv "$reg.bak" "$w/registry.before"
+
+  out=$(probe_remote "$w" poll FM_FAKE_REMOTE_REPLY=dead)
+  [ "$out" = 'closed|dead|0|||' ] || fail "a dead on-demand remote endpoint should read closed, got: $out"
+  out=$(probe_remote "$w" poll FM_FAKE_REMOTE_REPLY=missing)
+  [ "$out" = 'closed|missing|0|||' ] || fail "a missing on-demand remote endpoint should read closed, got: $out"
+  out=$(probe_remote "$w" poll FM_FAKE_REMOTE_REPLY=alive)
+  [ "$out" = 'alive|alive|0|||' ] || fail "an alive on-demand remote endpoint should read alive, got: $out"
+  out=$(probe_remote "$w" poll FM_FAKE_REMOTE_RC=255)
+  [ "$out" = 'skipped|unknown|0|||remote host unavailable or endpoint state unknown; route preserved on lab-host' ] \
+    || fail "an unreachable on-demand remote must stay inconclusive, got: $out"
+  pass "poll probe: a dead or missing on-demand remote endpoint reads closed and other verdicts are unchanged"
+}
+
 test_tmux_agent_state_classifies
 test_tmux_agent_state_rejects_malformed_targets_before_probe
 test_herdr_agent_state_preserves_husk_classifier
@@ -853,5 +955,8 @@ test_relaunch_waits_for_other_mates_relaunch_lock
 test_sweep_refuses_relaunch_on_ledger_errors
 test_remote_poll_probe_maps_states
 test_remote_poll_probe_unreachable_preserves_route
+test_sweep_leaves_on_demand_closed_secondmate_closed
+test_poll_probe_reports_on_demand_closed
+test_remote_poll_probe_reports_on_demand_closed
 
 echo "# all fm-secondmate-liveness tests passed"

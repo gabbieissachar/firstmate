@@ -342,7 +342,7 @@ case "$*" in
     sed -n 's/^window=[^:]*://p' "${FM_HOME:?}"/state/*.meta
     exit 0
     ;;
-  *display-message*'#{pane_current_command}'*) printf '%s\n' codex; exit 0 ;;
+  *display-message*'#{pane_current_command}'*) printf '%s\n' "${FM_FAKE_PANE_COMMAND:-codex}"; exit 0 ;;
   *display-message*'#{pane_id}'*) printf '%s\n' '%1'; exit 0 ;;
   *display-message*'#{cursor_y}'*) printf '%s\n' 0; exit 0 ;;
   *capture-pane*) printf '❯\n'; exit 0 ;;
@@ -574,6 +574,56 @@ test_bootstrap_nudge_retry_is_idempotent() {
     FM_SEND_SETTLE=0 "$ROOT/bin/fm-bootstrap.sh" 2>/dev/null)
   [ -z "$out2" ] || fail "idempotent retry should converge to silence, got: $out2"
   pass "T8d bootstrap nudge retry is idempotent after success"
+}
+
+test_bootstrap_nudge_skips_on_demand_closed_mate() {
+  local w c1 c2 fakebin out marker
+  # A marked mate whose session is open is nudged like any other.
+  w=$(new_world nudge-on-demand-open)
+  c1=$(head_of "$w/main")
+  add_sm_worktree "$w" sm-instr "$c1"
+  bump_primary "$w" instr
+  c2=$(head_of "$w/main")
+  printf -- '- sm-instr - test mate (home: %s/sm-instr; scope: test work; projects: alpha; added 2026-10-26; on-demand)\n' \
+    "$w" > "$w/home/data/secondmates.md"
+  fakebin=$(make_fake_toolchain "$w")
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$w/home" FM_ROOT_OVERRIDE="$w/main" \
+    FM_SEND_SETTLE=0 "$ROOT/bin/fm-bootstrap.sh" 2>/dev/null)
+  assert_contains "$out" "BOOTSTRAP_INFO: nudged fm-sm-instr with" \
+    "an open on-demand mate should still be nudged after an instruction change"
+
+  # A marked mate its owner closed has its home updated and no nudge sent.
+  w=$(new_world nudge-on-demand-closed)
+  c1=$(head_of "$w/main")
+  add_sm_worktree "$w" sm-instr "$c1"
+  bump_primary "$w" instr
+  c2=$(head_of "$w/main")
+  printf -- '- sm-instr - test mate (home: %s/sm-instr; scope: test work; projects: alpha; added 2026-10-26; on-demand)\n' \
+    "$w" > "$w/home/data/secondmates.md"
+  fakebin=$(make_fake_toolchain "$w")
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$w/home" FM_ROOT_OVERRIDE="$w/main" \
+    FM_SEND_SETTLE=0 FM_FAKE_PANE_COMMAND=zsh "$ROOT/bin/fm-bootstrap.sh" 2>/dev/null)
+  assert_not_contains "$out" "nudged" "a closed on-demand mate must not be nudged"
+  assert_not_contains "$out" "NUDGE_SECONDMATES:" "a closed on-demand mate must not raise a nudge failure"
+  assert_not_contains "$out" "SECONDMATE_LIVENESS:" "a closed on-demand mate must not be reported as dead"
+  assert_absent "$w/home/state/sm-instr.inbox" "a closed on-demand mate received a steering message"
+  assert_absent "$w/home/state/.secondmate-nudge-pending/sm-instr.pending" "a closed on-demand mate left a retry marker"
+  [ "$(head_of "$w/sm-instr")" = "$c2" ] || fail "a closed on-demand mate's home was not updated"
+
+  # A retry marker left from before the mate was closed is dropped, not retried.
+  mkdir -p "$w/home/state/.secondmate-nudge-pending"
+  marker="$w/home/state/.secondmate-nudge-pending/sm-instr.pending"
+  {
+    printf 'id=sm-instr\nselector=fm-sm-instr\nhome=%s/sm-instr\ncommit=%s\nremote=0\n' "$w" "$c2"
+    printf 'message=firstmate was updated to the latest - please re-read your AGENTS.md to pick up the new instructions.\n'
+  } > "$marker"
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$w/home" FM_ROOT_OVERRIDE="$w/main" \
+    FM_SEND_SETTLE=0 FM_FAKE_PANE_COMMAND=zsh "$ROOT/bin/fm-bootstrap.sh" 2>/dev/null)
+  assert_not_contains "$out" "nudged" "a closed on-demand mate's retry must not send"
+  assert_not_contains "$out" "NUDGE_SECONDMATES:" "a closed on-demand mate's retry must not fail"
+  assert_absent "$marker" "a closed on-demand mate kept its stale retry marker"
+  assert_absent "$w/home/state/sm-instr.inbox" "a closed on-demand mate's retry sent a steering message"
+  pass "T8e bootstrap skips the re-read nudge for a closed on-demand mate and keeps nudging an open one"
 }
 
 test_bootstrap_nudge_retry_refuses_changed_home() {
@@ -1439,6 +1489,7 @@ test_bootstrap_nudge_send_uses_state_override
 test_bootstrap_nudge_retry_rejects_malformed_marker_id
 test_bootstrap_nudge_failure_records_retry_marker
 test_bootstrap_nudge_retry_is_idempotent
+test_bootstrap_nudge_skips_on_demand_closed_mate
 test_bootstrap_nudge_retry_refuses_changed_home
 test_nudge_retry_uses_fresh_herdr_endpoint_after_respawn
 test_bootstrap_sweep_surfaces_skipped_home

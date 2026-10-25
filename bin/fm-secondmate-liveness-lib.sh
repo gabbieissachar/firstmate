@@ -19,6 +19,13 @@
 #   unverified  - the endpoint is recorded under a session this home does not
 #                 own, so probing is not authorized
 #
+# A route marked on-demand in data/secondmates.md (owner:
+# .agents/skills/secondmate-provisioning) is run only while its owner has it
+# open. Its `dead` or `missing` endpoint is not a recovery trigger: the probe
+# reports `closed` instead of `relaunchable`, so neither the sweep nor the tick
+# relaunches or escalates it. Every other verdict, and every unmarked route,
+# behaves as described here.
+#
 # Only `dead` and `missing` are recovery-authorizing states: they prove the
 # agent is not running, so relaunching cannot produce a duplicate endpoint.
 # `ambiguous`, `unreadable`, and `unverified` leave the endpoint untouched -
@@ -73,6 +80,8 @@ FM_SM_LIVE_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 . "$FM_SM_LIVE_LIB_DIR/fm-timeout-lib.sh"
 # shellcheck source=bin/fm-leader-label-lib.sh
 . "$FM_SM_LIVE_LIB_DIR/fm-leader-label-lib.sh"
+# shellcheck source=bin/fm-secondmate-registry-lib.sh
+. "$FM_SM_LIVE_LIB_DIR/fm-secondmate-registry-lib.sh"
 
 # Per-task probe+kill+relaunch serialization. A busy lock means another
 # supervisor (the other sweep, or a racing tick) is mid-episode on this mate;
@@ -204,11 +213,30 @@ fm_secondmate_liveness_adopt() {  # <meta> <id>
   return 0
 }
 
+# fm_secondmate_on_demand <id>
+#
+# Succeeds when this home's registry marks <id>'s route on-demand.
+fm_secondmate_on_demand() {  # <id>
+  secondmate_registry_on_demand "${FM_DATA_OVERRIDE:-${DATA:-$FM_HOME/data}}/secondmates.md" "$1"
+}
+
+# fm_secondmate_on_demand_closed <meta> <id>
+#
+# Succeeds when <id> is marked on-demand and its recorded endpoint is proven
+# not running, so a caller that would otherwise message or alert on it can skip
+# a session its owner has closed. Probes in poll mode, so it overwrites the
+# FM_SM_LIVE_* values.
+fm_secondmate_on_demand_closed() {  # <meta> <id>
+  fm_secondmate_on_demand "$2" || return 1
+  fm_secondmate_liveness_probe "$1" "$2" poll
+  [ "$FM_SM_LIVE_STATUS" = closed ]
+}
+
 # fm_secondmate_liveness_probe <meta> <id> <full|poll>
 #
 # Read-only probe of one registered secondmate's recorded endpoint. Populates:
 #
-#   FM_SM_LIVE_STATUS  silent | alive | relaunchable | adoptable | conflict | skipped
+#   FM_SM_LIVE_STATUS  silent | alive | closed | relaunchable | adoptable | conflict | skipped
 #   FM_SM_LIVE_STATE   the raw classifier/state word
 #   FM_SM_LIVE_KILL    1 when relaunch must first kill a confirmed-dead local
 #                      endpoint (its shell husk occupies the name); 0 when the
@@ -217,6 +245,8 @@ fm_secondmate_liveness_adopt() {  # <meta> <id>
 #   FM_SM_LIVE_WHERE   backend=<b> or host=<h>, on relaunchable; the adopted
 #                      pane's target, on adoptable
 #   FM_SM_LIVE_REASON  exact skip or park suffix, on skipped and conflict
+#   (closed)           an on-demand route whose endpoint is dead or missing;
+#                      FM_SM_LIVE_STATE keeps the raw word and nothing is recovered
 #   FM_SM_LIVE_LINE    verbose already-live line body, on alive
 #
 # `silent` means the meta records no endpoint at all - that shape is owned by
@@ -225,6 +255,15 @@ fm_secondmate_liveness_adopt() {  # <meta> <id>
 # The caller must hold fm_secondmate_liveness_lock for <id> whenever a
 # relaunchable verdict could be acted on.
 fm_secondmate_liveness_probe() {  # <meta> <id> <full|poll>
+  fm_secondmate_liveness_probe_endpoint "$@" || return $?
+  if [ "$FM_SM_LIVE_STATUS" = relaunchable ] && fm_secondmate_on_demand "$2"; then
+    FM_SM_LIVE_STATUS=closed
+    FM_SM_LIVE_KILL=0 FM_SM_LIVE_CAUSE='' FM_SM_LIVE_WHERE=''
+  fi
+  return 0
+}
+
+fm_secondmate_liveness_probe_endpoint() {  # <meta> <id> <full|poll>
   local meta=$1 id=$2 mode=$3
   FM_SM_LIVE_STATUS=skipped FM_SM_LIVE_STATE=unknown FM_SM_LIVE_KILL=0
   FM_SM_LIVE_CAUSE='' FM_SM_LIVE_WHERE='' FM_SM_LIVE_REASON='' FM_SM_LIVE_LINE=''
