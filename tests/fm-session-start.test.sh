@@ -1428,6 +1428,51 @@ EOF
   pass "herdr endpoint liveness is reported per task: alive, dead for exit 1, dead for any other probe status"
 }
 
+# A live endpoint whose worker process runs outside its recorded worktree reads
+# healthy on every other surface, so the digest must name it and offer the
+# relaunch that puts it back, while a worker inside its worktree stays quiet.
+# The fake Herdr hands each pane a real sleeping process under a harness name,
+# so the working directory the check reads is the kernel's.
+test_worker_outside_its_worktree_is_named_in_the_digest() {
+  local rec root home fakebin w out out_pid in_pid
+  command -v lsof >/dev/null 2>&1 || [ -d /proc/self ] || { echo "skip: neither lsof nor /proc can read a process cwd"; return 0; }
+  rec=$(new_world worker-outside)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  w=${root%/root}
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  mkdir -p "$w/wt" "$w/clone"
+  (cd "$w/clone" && exec sleep 60) >/dev/null 2>&1 &
+  out_pid=$!
+  (cd "$w/wt" && exec sleep 60) >/dev/null 2>&1 &
+  in_pid=$!
+  cat > "$fakebin/herdr" <<SH
+#!/usr/bin/env bash
+set -u
+pane=\${3:-}
+[ "\${2:-}" = process-info ] && pane=\${4:-}
+case "\$pane" in p-out) pid=$out_pid ;; p-in) pid=$in_pid ;; *) exit 1 ;; esac
+[ "\${2:-}" = get ] && exit 0
+printf '{"result":{"type":"pane_process_info","process_info":{"pane_id":"%s","shell_pid":2,"foreground_processes":[{"pid":%s,"name":"pi","argv":["pi"]}]}}}\n' "\$pane" "\$pid"
+SH
+  chmod +x "$fakebin/herdr"
+  printf 'window=sess:p-out\nkind=ship\nbackend=herdr\nworktree=%s\n' "$w/wt" > "$home/state/task-out.meta"
+  printf 'window=sess:p-in\nkind=ship\nbackend=herdr\nworktree=%s\n' "$w/wt" > "$home/state/task-in.meta"
+
+  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+  kill "$out_pid" "$in_pid" 2>/dev/null || true
+  assert_contains "$out" "WORKER_OUTSIDE_WORKTREE: task task-out:" \
+    "a live worker running in the project clone was not named in the digest"
+  assert_contains "$out" "bin/fm-control.sh task-out relaunch --note" \
+    "the digest did not offer the relaunch that puts the worker back"
+  assert_not_contains "$out" "WORKER_OUTSIDE_WORKTREE: task task-in:" \
+    "a worker running inside its worktree was named as misplaced"
+
+  pass "a worker running outside its recorded worktree is named in the digest with its relaunch command"
+}
+
 test_endpoint_read_death_is_isolated_and_reported() {
   local rec root home fakebin out status=0
   [ -r /proc/self/stat ] || { echo "skip: /proc not readable (the read-death shape needs process ancestry)"; return 0; }
@@ -3067,6 +3112,7 @@ test_status_tail_line_cap
 test_orphan_status_logs_are_printed
 test_endpoint_liveness_tmux
 test_endpoint_liveness_herdr
+test_worker_outside_its_worktree_is_named_in_the_digest
 test_endpoint_read_death_is_isolated_and_reported
 test_endpoint_read_hang_is_bounded_and_reported
 test_endpoint_bound_rejects_padded_zero

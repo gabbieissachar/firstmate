@@ -363,6 +363,28 @@ fm_backend_tmux_foreground_pids() {  # <target>
       done
 }
 
+# fm_backend_tmux_agent_pids: the pid of every verified harness process in
+# <target>'s pane tty foreground process group, one per line, empty on any
+# failure. It reads the same foreground group as the liveness probe and names
+# the same processes `agent`, so a caller that asks where the agent runs is
+# asking about the process the probe calls alive. Like its siblings it is a RAW
+# pane read, so callers confirm exact window membership first.
+fm_backend_tmux_agent_pids() {  # <target>
+  local target=$1 tty pid pgid tpgid comm args argv0
+  tty=$(tmux display-message -p -t "$target" '#{pane_tty}' 2>/dev/null) || return 0
+  [ -n "$tty" ] || return 0
+  LC_ALL=C ps -t "${tty#/dev/}" -o pid=,pgid=,tpgid=,comm= 2>/dev/null \
+    | while read -r pid pgid tpgid comm; do
+        [ -n "$comm" ] || continue
+        [ "$pgid" = "$tpgid" ] || continue
+        args=$(LC_ALL=C ps -p "$pid" -o args= 2>/dev/null) || continue
+        args=${args#"${args%%[![:space:]]*}"}
+        argv0=${args%%[[:space:]]*}
+        [ "$(fm_agent_process_classify "$comm" "$argv0" "$args" "$pid")" = agent ] || continue
+        printf '%s\n' "$pid"
+      done
+}
+
 fm_backend_tmux_foreground_argv0s() {  # <target>
   local target=$1 tty pid pgid tpgid comm args argv0
   tty=$(tmux display-message -p -t "$target" '#{pane_tty}' 2>/dev/null) || return 0

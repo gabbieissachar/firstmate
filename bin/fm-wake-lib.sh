@@ -1639,7 +1639,11 @@ fm_treehouse_pool_slot() {  # <project-dir> <worktree>
 # its own claim on top: one file naming the task that took the slot, written by
 # bin/fm-spawn.sh under the same project lock that allocates the slot and
 # released by bin/fm-teardown.sh when the slot goes back to the pool. Moving
-# crewmate spawns onto the durable lease is separate follow-up work.
+# crewmate spawns onto the durable lease is separate follow-up work. The claim
+# also works in the other direction: bin/fm-spawn.sh refuses a slot whose claim
+# names a task that is still running rather than replacing it, because a live
+# worker resumed outside its copy leaves its slot looking free to the pool
+# (bin/fm-worker-cwd.sh reports that worker at session start).
 #
 # The claim lives at <pool>/<slot>/.fm-slot-owner - a sibling of the repo
 # checkout rather than a file inside it - so claiming a slot can never dirty the

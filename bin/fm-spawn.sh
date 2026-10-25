@@ -181,7 +181,15 @@
 #   what lets teardown leave a slot reassigned since untouched; bin/fm-wake-lib.sh
 #   owns the claim and bin/fm-teardown.sh owns what it protects. A slot that
 #   cannot be claimed refuses the spawn rather than launching a worker whose slot
-#   could later be released out from under its successor. A spawn that aborts
+#   could later be released out from under its successor. So does a slot whose
+#   existing claim names another task that is still running (its record exists
+#   and its endpoint is alive): Treehouse reads a slot as free once its process
+#   lease lapses, which a live worker resumed outside its copy has, so the claim
+#   is never overwritten. The refusal names that task, closes the window this
+#   spawn opened so `treehouse get`'s shell gives the slot back untouched, and
+#   points at `bin/fm-control.sh <owner> relaunch`, which puts the worker back
+#   in its copy; a claim naming a task with no record or no endpoint is spent
+#   and is replaced as before. A spawn that aborts
 #   while it still holds the allocation lock drops its own claim; an abort after
 #   metadata publication has released that lock leaves the claim in place, and
 #   the next spawn's claim replaces it. A fresh polytoken spawn that fails and
@@ -3982,6 +3990,70 @@ spawn_endpoint_hint() {
   fi
 }
 
+# spawn_slot_owner_is_live: whether the slot's ownership claim names another
+# task that is still running. Sets SPAWN_SLOT_OWNER_ID and SPAWN_SLOT_OWNER_HOME
+# for the refusal. "Running" means the claimant's record exists and its recorded
+# endpoint is still there: a pane that exists but could not be classified counts
+# as there, because the only wrong answer that overwrites a live worker's claim
+# is a false "dead". A claim naming a task with no record, or whose endpoint is
+# gone, is spent, as is no claim at all or this task's own.
+# The claimant's record is looked up in this home first and then in the home the
+# claim names, because a claim outlives the home that wrote it moving.
+spawn_slot_owner_is_live() {  # <worktree>
+  local worktree=$1 owner dir meta backend target
+  SPAWN_SLOT_OWNER_ID=
+  SPAWN_SLOT_OWNER_HOME=
+  fm_treehouse_slot_owner_state "$worktree" "$ID"
+  [ "$FM_TREEHOUSE_SLOT_OWNER" = other ] || return 1
+  owner=$FM_TREEHOUSE_SLOT_OWNER_ID
+  case "$owner" in */* | .*) return 1 ;; esac
+  for dir in "$STATE" "${FM_TREEHOUSE_SLOT_OWNER_HOME:+$FM_TREEHOUSE_SLOT_OWNER_HOME/state}"; do
+    [ -n "$dir" ] || continue
+    meta=$dir/$owner.meta
+    [ -f "$meta" ] && [ ! -L "$meta" ] || continue
+    target=$(fm_backend_target_of_meta "$meta")
+    [ -n "$target" ] || continue
+    backend=$(fm_backend_of_meta "$meta")
+    if ! fm_backend_target_exists "$backend" "$target" "fm-$owner"; then
+      case "$(fm_backend_agent_state "$backend" "$target")" in
+        unreadable | ambiguous) ;;
+        *) continue ;;
+      esac
+    fi
+    SPAWN_SLOT_OWNER_ID=$owner
+    SPAWN_SLOT_OWNER_HOME=$FM_TREEHOUSE_SLOT_OWNER_HOME
+    return 0
+  done
+  return 1
+}
+
+# spawn_refuse_live_slot_owner: stop before this task takes a slot that a
+# running task still claims, and put the slot back. Treehouse reads a slot as
+# free once its process lease lapses, which happens to a live worker whose
+# process no longer runs inside its copy (bin/fm-session-start.sh reports such a
+# worker as WORKER_OUTSIDE_WORKTREE), so the pool can hand out a working copy
+# whose worker is still running. Closing the window this spawn opened ends the
+# subshell whose `treehouse get` took the slot, which is how the pool gets it
+# back; a copy holding uncommitted work stays as it is. A Herdr projection's
+# pane is closed by the abort cleanup instead.
+spawn_refuse_live_slot_owner() {  # <worktree>
+  local worktree=$1 closed="" tab_id=
+  spawn_slot_owner_is_live "$worktree" || return 0
+  if [ "${HERDR_PROJECTED:-0}" -eq 1 ]; then
+    closed="its window is closed on exit, returning the slot"
+  else
+    [ "$BACKEND" != zellij ] || tab_id=${ZELLIJ_TAB_ID:-}
+    if fm_backend_kill "$BACKEND" "$T" "$tab_id" "fm-$ID" 2>/dev/null; then
+      SPAWN_ENDPOINT_CLOSED=1
+      closed="window $T was closed, returning the slot"
+    else
+      closed="window $T could not be closed, so close it by hand to return the slot"
+    fi
+  fi
+  echo "error: Treehouse pool slot $worktree is still claimed by running task $SPAWN_SLOT_OWNER_ID${SPAWN_SLOT_OWNER_HOME:+ (home $SPAWN_SLOT_OWNER_HOME)}, whose endpoint is alive; refusing to launch task $ID into a live worker's working copy ($closed). Check bin/fm-crew-state.sh $SPAWN_SLOT_OWNER_ID; if its worker runs outside that copy, bin/fm-control.sh $SPAWN_SLOT_OWNER_ID relaunch --note <text> puts it back, then spawn $ID again." >&2
+  exit 1
+}
+
 validate_spawn_worktree() { # <source> <inspect-target>
   local source=$1 inspect_target=$2
   if ! spawn_worktree_isolated "$WT"; then
@@ -5226,6 +5298,7 @@ elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
   # Written under the Treehouse project lock held from before slot allocation
   # through metadata publication, so no other spawn or return sees a half-claim.
   if fm_treehouse_pool_slot "$PROJ_ABS" "$WT"; then
+    spawn_refuse_live_slot_owner "$WT"
     if ! fm_treehouse_slot_owner_claim "$WT" "$ID" "$FM_HOME"; then
       echo "error: could not claim Treehouse pool slot $WT for task $ID; refusing to launch a worker whose slot cannot later be proved to be its own; $(spawn_endpoint_hint)" >&2
       exit 1

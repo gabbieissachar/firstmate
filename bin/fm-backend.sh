@@ -1040,6 +1040,19 @@ fm_backend_agent_state() {  # <backend> <target>
   esac
 }
 
+# fm_backend_agent_pids: the pid of every verified harness process running in
+# <target>'s foreground, one per line, empty when none is found or the backend
+# cannot attribute processes (only tmux and Herdr can, like
+# fm_backend_agent_state). The caller has already confirmed the endpoint exists.
+fm_backend_agent_pids() {  # <backend> <target>
+  local backend=$1 target=$2
+  fm_backend_source "$backend" || return 0
+  case "$backend" in
+    tmux) fm_backend_tmux_agent_pids "$target" ;;
+    herdr) fm_backend_herdr_agent_pids "$target" ;;
+  esac
+}
+
 # Backward-compatible three-state view for existing callers. An
 # authoritatively missing endpoint is confidently not a live agent, while every
 # ambiguous, unreadable, or unverified result stays unknown.

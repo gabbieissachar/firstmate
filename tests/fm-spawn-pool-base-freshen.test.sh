@@ -806,7 +806,8 @@ case "$cmd" in
     rm -f "$world/$w.id" "$world/$w.path"
     ;;
   send-keys)
-    if [ "$text" = "treehouse get Enter" ]; then
+    # The spawn pins the pool root with a TREEHOUSE_ROOT=... prefix.
+    if [[ "$text" == *"treehouse get Enter" ]]; then
       w=$(window_name "$target")
       for slot in "$slots"/*/project; do
         grep -qxF -- "$slot" "$world"/*.path 2>/dev/null && continue
@@ -819,6 +820,75 @@ esac
 exit 0
 SH
   chmod +x "$fakebin/tmux"
+}
+
+# Write a task record for a worker some other spawn already launched, and give
+# it a window in the stand-in terminal unless the caller asks for a dead one.
+# The window's shell sits at <path>, which is outside every pool slot, so the
+# stand-in pool reads the claimed slot as free exactly as Treehouse does once a
+# live worker's process lease has lapsed.
+install_claimed_worker() {  # <home> <world> <owner-id> <slot-claim> <window-path> alive|dead
+  local home=$1 world=$2 owner=$3 claim=$4 where=$5 liveness=$6
+  printf 'task=%s\nhome=%s\n' "$owner" "$home" > "$claim"
+  printf 'kind=ship\nbackend=tmux\nwindow=firstmate:fm-%s\nworktree=%s\n' \
+    "$owner" "$(dirname "$claim")/project" > "$home/state/$owner.meta"
+  [ "$liveness" = alive ] || return 0
+  printf '@900\n' > "$world/fm-$owner.id"
+  printf '%s\n' "$where" > "$world/fm-$owner.path"
+}
+
+# A spawn must never take over the working copy of a worker that is still
+# running: the pool can hand one out after a host restart resumed the worker
+# from the project clone, and the old claim is the only record of whose it is.
+test_spawn_refuses_a_slot_a_running_task_still_claims() {
+  local rec id owner out status world slot_root claim
+  id='pool-live-owner-r1'
+  owner='pool-live-owner-worker'
+  rec=$(make_case live-owner "$id")
+  read_case_record "$rec"
+  slot_root="$CASE_DIR/slots"
+  lay_out_as_pool_slot
+  world="$CASE_DIR/tmux-world"
+  install_pool_world_tmux "$FAKEBIN_DIR" "$world" "$slot_root"
+  claim=$SLOT_CLAIM
+  install_claimed_worker "$HOME_DIR" "$world" "$owner" "$claim" "$PROJECT_DIR" alive
+
+  out=$(run_spawn "$id" --scout)
+  status=$?
+  [ "$status" -ne 0 ] || fail "spawn launched into a slot a running task still claims"$'\n'"$out"
+  assert_contains "$out" "claimed by running task $owner" \
+    "the refusal did not name the task that owns the slot"
+  assert_contains "$out" "bin/fm-control.sh $owner relaunch" \
+    "the refusal did not offer the relaunch that puts the owner back"
+  grep -Fxq -- "task=$owner" "$claim" \
+    || fail "the refused spawn overwrote the running task's claim: $(cat "$claim")"
+  [ ! -e "$HOME_DIR/state/$id.meta" ] || fail "the refused spawn published a task record"
+  [ ! -e "$world/fm-$id.id" ] \
+    || fail "the refused spawn left its window open, still leasing $(cat "$world/fm-$id.path")"
+  [ -e "$world/fm-$owner.id" ] || fail "the refused spawn closed the running task's window"
+
+  # Once the owner is gone the same claim is spent: the slot launches as today.
+  rm -f "$world/fm-$owner.id" "$world/fm-$owner.path"
+  out=$(run_spawn "$id" --scout)
+  status=$?
+  expect_code 0 "$status" "a claim naming a task whose endpoint is gone should not refuse"$'\n'"$out"
+  grep -Fxq -- "task=$id" "$claim" \
+    || fail "the spawn did not replace the spent claim: $(cat "$claim")"
+
+  id='pool-live-owner-r2'
+  rec=$(make_case live-owner-norecord "$id")
+  read_case_record "$rec"
+  slot_root="$CASE_DIR/slots"
+  lay_out_as_pool_slot
+  world="$CASE_DIR/tmux-world"
+  install_pool_world_tmux "$FAKEBIN_DIR" "$world" "$slot_root"
+  printf 'task=%s\nhome=%s\n' "$owner" "$HOME_DIR" > "$SLOT_CLAIM"
+  out=$(run_spawn "$id" --scout)
+  status=$?
+  expect_code 0 "$status" "a claim naming a task with no record should not refuse"$'\n'"$out"
+  grep -Fxq -- "task=$id" "$SLOT_CLAIM" \
+    || fail "the spawn did not replace the claim of a task with no record: $(cat "$SLOT_CLAIM")"
+  pass "a spawn refuses a slot a running task still claims, returns it, and replaces only spent claims"
 }
 
 # A launch refused after it claimed its slot must leave the pool and the task
@@ -1176,6 +1246,7 @@ test_scout_base_branch_refused_on_gerrit_forge() {
 
 test_remote_seeded_home_spawns_from_treehouse_pool
 test_pool_slot_claim_follows_the_spawn_outcome
+test_spawn_refuses_a_slot_a_running_task_still_claims
 test_refused_launch_leaves_the_pool_for_a_retry_and_a_second_task
 test_refused_launch_spares_per_id_paths_under_a_contended_spawn_lock
 test_non_polytoken_refused_launch_keeps_its_window

@@ -57,7 +57,10 @@
 #                       state/.afk daemon flag), and a cheap per-task
 #                       endpoint-liveness read, each bounded and crash-
 #                       isolated so one task's read can never abort the
-#                       digest: read-only, always runs. The per-task reads
+#                       digest: read-only, always runs. A task whose endpoint
+#                       is alive also gets bin/fm-worker-cwd.sh's one-line
+#                       WORKER_OUTSIDE_WORKTREE diagnostic when its worker runs
+#                       outside its recorded worktree, under the same bound. The per-task reads
 #                       run serially, so with a wedged backend the stage's
 #                       ceiling is tasks x the per-read bound
 #                       (FM_SESSION_START_ENDPOINT_TIMEOUT, default 10s) and
@@ -946,6 +949,13 @@ for meta in "$STATE"/*.meta; do
     # is the probe's own verdict that the endpoint is gone.
     if [ "$endpoint_rc" -eq 0 ]; then
       printf 'endpoint: alive (backend=%s window=%s)\n' "$backend" "$window"
+      # A live endpoint whose worker runs outside its recorded worktree reads
+      # healthy everywhere else, so this is the only place recovery sees it.
+      # The check is bounded and crash-isolated like the endpoint read, and only
+      # reports; the relaunch it offers is never run from here.
+      worker_cwd_report=$(FM_STATE_OVERRIDE="$STATE" fm_run_timed "$ENDPOINT_TIMEOUT" \
+        "$SCRIPT_DIR/fm-worker-cwd.sh" "$id" 2>/dev/null) || worker_cwd_report=
+      [ -z "$worker_cwd_report" ] || printf '%s\n' "$worker_cwd_report"
     elif [ "$endpoint_rc" -eq 124 ] || [ "$endpoint_rc" -ge 128 ]; then
       printf 'endpoint: error (backend=%s window=%s - the endpoint read died or hit its %ss bound; the digest continued past it)\n' \
         "$backend" "$window" "$ENDPOINT_TIMEOUT"
