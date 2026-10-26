@@ -544,7 +544,8 @@ cmd_report() {
     printf '\n'
   done >"$work/rows"
   if [ "$json" -eq 1 ]; then
-    grep -v '^$' "$work/rows"
+    # grep exits 1 when there are no rows; that is an empty report, not a failure.
+    grep -v '^$' "$work/rows" || [ $? -eq 1 ]
   else
     grep -v '^$' "$work/rows" | ctx_table
   fi

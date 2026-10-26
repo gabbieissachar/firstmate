@@ -163,6 +163,17 @@ test_report_reads_null_as_unknown_and_filters_unmapped() {
   pass "report reads a null percent as unknown and shows unmapped sessions only from the last day"
 }
 
+test_report_empty_home_is_an_empty_answer() {
+  local dir="$TMP_ROOT/report-empty" out
+  mkdir -p "$dir/home/state" "$dir/home/config" "$dir/user/.claude/projects"
+  printf 'window=herdr:w1\nworktree=%s\nharness=pi\nkind=ship\nspawn_gen=s100.1.1\n' "$dir/wt-pi" >"$dir/home/state/pi-1.meta"
+  out=$(report "$dir") || fail "empty json report must exit 0: $out"
+  [ -z "$out" ] || fail "empty json report must print nothing: $out"
+  out=$(HOME="$dir/user" CLAUDE_CONFIG_DIR='' FM_HOME="$dir/home" FM_BACKEND=tmux "$GAUGE" report) \
+    || fail "empty table report must exit 0: $out"
+  pass "report with no sessions to map exits 0 with an empty answer"
+}
+
 test_spawn_wires_gauge_for_crewmate_and_secondmate() {
   local case_dir="$TMP_ROOT/spawn-ship" home proj wt fakebin settings cmd out primary sm state
   home="$case_dir/home"; proj="$case_dir/project"; wt="$case_dir/wt"
@@ -212,4 +223,5 @@ test_writers_never_fail_the_session
 test_stop_reads_own_transcript_tail
 test_report_maps_sessions_and_falls_back_to_transcripts
 test_report_reads_null_as_unknown_and_filters_unmapped
+test_report_empty_home_is_an_empty_answer
 test_spawn_wires_gauge_for_crewmate_and_secondmate
