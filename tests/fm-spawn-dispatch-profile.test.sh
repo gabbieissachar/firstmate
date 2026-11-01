@@ -1540,7 +1540,11 @@ test_unverified_secondmate_harness_removes_a_generated_context() {
   "$ROOT/bin/fm-secondmate-context.sh" write "$SM" >/dev/null || fail "could not seed a generated context"
   assert_present "$SM/.agents/skills/.fdignore" "could not seed a generated skills trim"
 
-  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$SM" --secondmate)
+  # A 1.x install keeps the pre-gate launch: the OpenCode 2 delivery gate waits
+  # for a busy-state plugin the fake tmux only simulates in the worktree, and
+  # this case is about the generated context files, not turn delivery.
+  out=$(FM_TEST_OPENCODE_VERSION=1.18.32 \
+    run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$SM" --secondmate)
   status=$?
   expect_code 0 "$status" "opencode secondmate spawn should succeed"$'\n'"$out"
   assert_absent "$SM/AGENTS.override.md" "a harness not verified to load the trimmed context kept a stale copy"
