@@ -3256,7 +3256,13 @@ surface_nonterminal_stale() {  # <window> <hash> [dialog-name]
     throttled=0
   elif [ -n "$STALE_WAIT_DECLARATION" ]; then
     bounded=0
-    parked=$task
+    # An expired unknown-but-alive bound leaves its own token here. That pane is
+    # not a wait parked on a person, so it keeps the first-sight alarm and the
+    # parked-wait gate never absorbs it.
+    case $STALE_WAIT_DECLARATION in
+      unknown-alive:*) ;;
+      *) parked=$task ;;
+    esac
   fi
   PARKED_WAKE_NOTE=
   [ -z "$parked" ] || parked_gate_on || parked=
