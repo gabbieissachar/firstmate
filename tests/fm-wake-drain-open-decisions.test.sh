@@ -215,7 +215,26 @@ test_over_long_decision_note_is_capped_with_a_marker() {
   pass "an over-long open decision is cut to its per-item budget with the shared truncation marker"
 }
 
+test_help_prints_usage_and_touches_nothing() {
+  local dir state out flag
+  dir=$(make_case help)
+  state="$dir/state"
+  for flag in --help -h; do
+    out=$(FM_STATE_OVERRIDE="$state" "$DRAIN" "$flag" 2>"$dir/help.err") \
+      || fail "drain $flag exited nonzero"
+    case "$out" in
+      "Usage: fm-wake-drain.sh "*) ;;
+      *) fail "drain $flag did not lead with the usage block: $out" ;;
+    esac
+    grep -F -- '--ack-through' <<< "$out" >/dev/null || fail "drain $flag omitted the acknowledgement form"
+    [ ! -s "$dir/help.err" ] || fail "drain $flag wrote to stderr: $(cat "$dir/help.err")"
+  done
+  [ -z "$(ls -A "$state")" ] || fail "drain help touched the state directory: $(ls -A "$state")"
+  pass "drain --help and -h print the usage block with exit 0 and leave the state directory untouched"
+}
+
 test_buried_decision_still_surfaces
+test_help_prints_usage_and_touches_nothing
 test_over_long_decision_note_is_capped_with_a_marker
 test_explicit_resolution_closes_it
 test_later_unrelated_terminal_line_does_not_close_it

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Print the tail of a crewmate endpoint (bounded, for cheap diagnosis).
 # Usage: fm-peek.sh <target> [lines=40]
+#        fm-peek.sh --help
 #   <target> may be an exact task id, a legacy fm-<id> task label resolved
 #   through this home's state/<id>.meta, or an explicit backend target.
 # A selector whose meta records remote_host= is a remote secondmate: its pane
@@ -8,7 +9,16 @@
 # capture (fm-remote-secondmate-control.sh), clamped to that command's
 # 100-line cap. An unreachable host or unreadable endpoint fails loudly naming
 # the host; the local backend adapters are never asked to read a remote target.
+# A local capture with no visible text prints one "(empty pane: ...)" line after
+# whatever blank lines it held, so an empty tail is not mistaken for a failure.
 set -eu
+
+case "${1:-}" in
+  -h|--help)
+    awk '/^# Usage:/ { p = 1 } p { if ($0 !~ /^#/ || $0 == "#") exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
+    exit 0
+    ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
@@ -45,4 +55,12 @@ EXPECTED_LABEL=$(fm_backend_expected_label_of_selector "$RAW_TARGET" "$STATE")
 
 # The operator explicitly asks for a bounded terminal tail, which may include
 # rows just above the live viewport.
-fm_backend_capture "$BACKEND" "$T" "$N" "$EXPECTED_LABEL"
+PEEK_CAPTURE=$(mktemp "${TMPDIR:-/tmp}/fm-peek.XXXXXX")
+trap 'rm -f "$PEEK_CAPTURE"' EXIT
+PEEK_RC=0
+fm_backend_capture "$BACKEND" "$T" "$N" "$EXPECTED_LABEL" > "$PEEK_CAPTURE" || PEEK_RC=$?
+cat "$PEEK_CAPTURE"
+if [ "$PEEK_RC" -eq 0 ] && ! grep -q '[^[:space:]]' "$PEEK_CAPTURE"; then
+  echo "(empty pane: no visible text in the last $N lines of $RAW_TARGET)"
+fi
+exit "$PEEK_RC"

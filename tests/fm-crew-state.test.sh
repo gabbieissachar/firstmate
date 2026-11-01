@@ -6280,4 +6280,23 @@ test_newer_failed_run_is_not_hidden_by_older_live_run
 test_unverifiable_run_selection_reports_unknown
 test_legacy_conflicting_run_records_report_unknown
 
+test_help_prints_usage_and_reads_nothing() {
+  local out flag dir
+  dir="$TMP_ROOT/help"; mkdir -p "$dir/state"
+  for flag in --help -h; do
+    out=$(FM_STATE_OVERRIDE="$dir/state" "$CREW_STATE" "$flag" 2>"$dir/err") \
+      || fail "fm-crew-state $flag exited nonzero"
+    case "$out" in
+      "Usage: fm-crew-state.sh <id>"*) ;;
+      *) fail "fm-crew-state $flag did not lead with the usage block: $out" ;;
+    esac
+    assert_contains "$out" "state: <working|parked|done|blocked|paused|failed|unknown>" \
+      "help must name the output line"
+    [ ! -s "$dir/err" ] || fail "fm-crew-state $flag wrote to stderr: $(cat "$dir/err")"
+  done
+  pass "fm-crew-state --help and -h print the usage block with exit 0, never reading an id named --help"
+}
+
+test_help_prints_usage_and_reads_nothing
+
 echo "all fm-crew-state tests passed"

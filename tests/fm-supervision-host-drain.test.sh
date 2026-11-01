@@ -19,6 +19,24 @@ set -u
 
 # --- report surface -----------------------------------------------------------
 
+test_report_help_prints_usage_on_stdout_and_exits_zero() {
+  local home out rc flag
+  home="$TMP_ROOT/report-help"
+  mkdir -p "$home/state"
+  for flag in --help -h; do
+    out=$(FM_HOME="$home" "$REPORT" "$flag" 2>"$home/err"); rc=$?
+    expect_code 0 "$rc" "report $flag must exit 0"
+    assert_contains "$out" "fm-branch-report.sh --task <id|fleet> --verdict routine|captain" \
+      "report $flag must print the usage block on stdout"
+    [ ! -s "$home/err" ] || fail "report $flag wrote to stderr: $(cat "$home/err")"
+  done
+  out=$(FM_HOME="$home" "$REPORT" --bogus 2>&1 >/dev/null); rc=$?
+  expect_code 2 "$rc" "a bad invocation must keep exiting 2"
+  assert_contains "$out" "fm-branch-report.sh --task" "a bad invocation must keep printing usage on stderr"
+  [ ! -e "$home/state/.supervision-host-receipts" ] || fail "report help recorded a receipt"
+  pass "fm-branch-report --help and -h print usage on stdout with exit 0, while a bad invocation still exits 2 on stderr"
+}
+
 test_report_surface_enforces_actor_turn_and_scope() {
   local home state out rc
   home="$TMP_ROOT/report"
@@ -586,6 +604,7 @@ test_branch_outcomes_keep_a_drain_presented_outcome_across_an_index_repair() {
 }
 
 fm_test_run \
+  test_report_help_prints_usage_on_stdout_and_exits_zero \
   test_report_surface_enforces_actor_turn_and_scope \
   test_report_after_the_return_is_queued_for_main \
   test_dispatch_entry_scopes_rows_and_renders_the_away_tail \

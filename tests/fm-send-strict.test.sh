@@ -247,8 +247,24 @@ test_key_send_exit_status_follows_delivery() {
   pass "fm-send --key: exit status follows delivery, and an undelivered key never reports success"
 }
 
+test_help_prints_usage_without_a_home() {
+  local dir fb log out flag
+  dir="$TMP_ROOT/help"; mkdir -p "$dir"
+  fb=$(make_stubs "$dir"); log="$dir/tmux.log"; : > "$log"
+  for flag in --help -h; do
+    out=$(env -u FM_HOME PATH="$fb:$PATH" FM_ROOT_OVERRIDE="$dir" FM_TMUX_LOG="$log" \
+      "$SEND" "$flag" 2>"$dir/err") || fail "fm-send $flag exited nonzero"
+    assert_contains "$out" "Usage: fm-send.sh <target>" "fm-send $flag must print the usage line"
+    assert_contains "$out" "--resolve-key" "help must list the flags"
+    [ ! -s "$dir/err" ] || fail "fm-send $flag wrote to stderr: $(cat "$dir/err")"
+  done
+  [ ! -s "$log" ] || fail "fm-send help attempted a send"
+  pass "fm-send --help and -h print the usage block with exit 0, without FM_HOME and without sending"
+}
+
 test_exact_lane_id_send_still_works
 test_help_prints_usage
+test_help_prints_usage_without_a_home
 test_key_send_exit_status_follows_delivery
 test_unset_fm_home_fails
 test_unresolvable_target_does_not_tmux_fallback

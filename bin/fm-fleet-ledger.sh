@@ -6,7 +6,8 @@
 #
 # Off by default. Every producer guards its call with one file test on the
 # home's config/fleet-ledger flag, so while the flag is absent this script is
-# never run. It repeats that test so a direct invocation writes nothing.
+# never run. It repeats that test so a direct invocation writes nothing and
+# says so on stdout.
 #
 # Producers:
 #   bin/fm-brief.sh              appended (in every worker's status command,
@@ -27,6 +28,7 @@
 #   fm-fleet-ledger.sh cleaned_up <task>
 #   fm-fleet-ledger.sh capture
 #   fm-fleet-ledger.sh appended <config> <state>/<task>.status
+#   fm-fleet-ledger.sh --help
 #
 # capture appends one task.status record for every complete (newline-ended)
 # line added to a state/<task>.status log since that task's byte offset in
@@ -54,6 +56,13 @@
 set -u
 # Byte semantics for offsets and lengths; jq still reads the text as UTF-8.
 export LC_ALL=C
+
+case "${1:-}" in
+  -h|--help)
+    awk '/^# Usage:/ { p = 1 } p { if ($0 !~ /^#/ || $0 == "#") exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
+    exit 0
+    ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
@@ -97,7 +106,7 @@ case "$cmd" in
   *) usage ;;
 esac
 
-[ -e "$CONFIG/fleet-ledger" ] || exit 0
+[ -e "$CONFIG/fleet-ledger" ] || { echo "fleet ledger is off (no $CONFIG/fleet-ledger flag); nothing recorded"; exit 0; }
 [ -d "$STATE" ] && [ ! -L "$STATE" ] || exit 1
 
 offset_path() { printf '%s/.%s.fleet-ledger-offset' "$STATE" "$1"; }

@@ -288,6 +288,24 @@ test_flag_off_writes_nothing() {
   pass "flag off: the whole lifecycle leaves no ledger file, offset, or lock"
 }
 
+test_help_prints_usage_and_flag_off_says_so() {
+  local out leftovers flag
+  make_case help off
+  for flag in --help -h; do
+    out=$(in_home "$ROOT/bin/fm-fleet-ledger.sh" "$flag" 2>&1) || fail "ledger $flag exited nonzero: $out"
+    case "$out" in
+      "Usage:"*"fm-fleet-ledger.sh capture"*"fm-fleet-ledger.sh --help") ;;
+      *) fail "ledger $flag did not print the usage block: $out" ;;
+    esac
+  done
+  out=$(in_home "$ROOT/bin/fm-fleet-ledger.sh" capture 2>&1) || fail "off-state capture failed: $out"
+  assert_contains "$out" "fleet ledger is off" "a direct call with the flag absent must say so"
+  leftovers=$(cd "$HOME_DIR/state" && find . -name '*fleet-ledger*')
+  assert_equals "" "$leftovers" "ledger files after help and an off-state call"
+  pass "ledger --help prints usage with exit 0, and a direct call with the flag off says so and writes nothing"
+}
+
+test_help_prints_usage_and_flag_off_says_so
 test_flag_on_records_the_task_lifecycle
 test_flag_on_records_a_pr_merge_once
 test_flag_on_records_a_pr_registration

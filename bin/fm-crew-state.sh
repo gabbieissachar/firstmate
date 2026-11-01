@@ -162,7 +162,21 @@
 #
 # Read-only and side-effect free. Always exits 0 on a successful read regardless
 # of state; exit 2 only on a usage error (no id).
+#
+# Usage: fm-crew-state.sh <id>
+#        fm-crew-state.sh --help
+#   Prints one line: state: <working|parked|done|blocked|paused|failed|unknown>
+#   · source: <run-step|pane|status-log|remote-endpoint|none> · <detail>.
+#   An id with no recorded metadata reads "state: unknown · source: none".
+#   Exit: 0 read, 2 usage error.
 set -u
+
+case "${1:-}" in
+  -h|--help)
+    awk '/^# Usage:/ { p = 1 } p { if ($0 !~ /^#/ || $0 == "#") exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
+    exit 0
+    ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"

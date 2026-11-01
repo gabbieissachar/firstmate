@@ -16,7 +16,23 @@
 # locked drain rotates such leftovers away before doing anything else.
 # FM_STATUS_PRESENTATION_LOCK_TIMEOUT sets the positive whole-second wait for
 # presentation-path locks (default 10); queue mutation locks remain blocking.
+#
+# Usage: fm-wake-drain.sh [--ack-through SEQUENCE --recovery-generation GENERATION]
+#        fm-wake-drain.sh --help
+#   A plain drain prints each queued wake row (tab-separated epoch, sequence,
+#   kind, key, payload), then any status sections, and prints nothing when no
+#   wake is queued. When there is something to acknowledge it also prints a
+#   WAKE_ACK_REQUIRED line on stderr naming the exact --ack-through command to
+#   run after handling.
+#   Exit: 0 drained, 1 failure, 2 usage error.
 set -u
+
+case "${1:-}" in
+  -h|--help)
+    awk '/^# Usage:/ { p = 1 } p { if ($0 !~ /^#/ || $0 == "#") exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
+    exit 0
+    ;;
+esac
 
 SCRIPT_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)"
 # shellcheck source=bin/fm-wake-lib.sh

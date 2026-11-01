@@ -681,6 +681,48 @@ test_peek_output_is_escape_free() {
   pass "fm-peek output is escape-free (no raw -e bytes reach firstmate context)"
 }
 
+test_peek_help_prints_usage_without_a_target() {
+  local dir out flag
+  dir="$TMP_ROOT/peek-help"; mkdir -p "$dir/home/state"
+  for flag in --help -h; do
+    out=$(FM_HOME="$dir/home" "$PEEK" "$flag" 2>"$dir/err") || fail "fm-peek $flag exited nonzero"
+    case "$out" in
+      "Usage: fm-peek.sh <target> [lines=40]"*) ;;
+      *) fail "fm-peek $flag did not lead with the usage block: $out" ;;
+    esac
+    [ ! -s "$dir/err" ] || fail "fm-peek $flag wrote to stderr: $(cat "$dir/err")"
+  done
+  pass "fm-peek --help and -h print the usage block with exit 0 and no target"
+}
+
+test_peek_empty_pane_says_so() {
+  local dir fb capture home out rc
+  dir="$TMP_ROOT/peek-empty"; mkdir -p "$dir"
+  fb=$(make_fake_tmux "$dir")
+  capture="$dir/styled.txt"
+  home="$dir/home"; mkdir -p "$home/state"
+  : > "$capture"
+  out=$(PATH="$fb:$PATH" FM_HOME="$home" FM_FAKE_STYLED="$capture" \
+        "$PEEK" "sess:win" 5 2>/dev/null); rc=$?
+  [ "$rc" -eq 0 ] || fail "fm-peek of an empty pane exited $rc"
+  [ "$out" = "(empty pane: no visible text in the last 5 lines of sess:win)" ] \
+    || fail "fm-peek of an empty pane did not say so: '$out'"
+  # A pane holding only blank lines is just as empty, and keeps its blank lines.
+  printf '\n\n' > "$capture"
+  out=$(PATH="$fb:$PATH" FM_HOME="$home" FM_FAKE_STYLED="$capture" \
+        "$PEEK" "sess:win" 2>/dev/null)
+  [ "$out" = "$(printf '\n\n(empty pane: no visible text in the last 40 lines of sess:win)')" ] \
+    || fail "fm-peek of a blank pane changed its output: '$out'"
+  # A pane with text is printed exactly as before, with no empty-pane line.
+  printf 'real output\n\n\n' > "$capture"
+  out=$(PATH="$fb:$PATH" FM_HOME="$home" FM_FAKE_STYLED="$capture" \
+        "$PEEK" "sess:win" 2>/dev/null)
+  [ "$out" = "$(printf 'real output\n\n')" ] || fail "fm-peek changed a non-empty capture: '$out'"
+  pass "fm-peek says so on an empty pane and leaves a non-empty capture byte for byte"
+}
+
+test_peek_help_prints_usage_without_a_target
+test_peek_empty_pane_says_so
 test_strip_ghost_drops_dim_keeps_normal
 test_strip_ghost_handles_combined_and_boundary_codes
 test_strip_ghost_keeps_colored_text_with_2_payloads
