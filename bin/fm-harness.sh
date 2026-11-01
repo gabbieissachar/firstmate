@@ -1,24 +1,34 @@
 #!/usr/bin/env bash
 # Detect the agent harness this process tree runs on.
-# Usage: fm-harness.sh                  print own harness: claude|codex|opencode|pi|pi-signed|grok|kimi|cursor|gemini|muse|rovo|omp|agy|devin|commandcode|polytoken|unknown
+# Usage: fm-harness.sh                  print own harness: claude|codex|opencode|pi|pi-signed|grok|kimi|cursor|gemini|muse|rovo|omp|agy|devin|commandcode|polytoken|cortex|kiro|unknown
 #        fm-harness.sh crew             print the effective CREWMATE harness
 #                                        (config/crew-harness; "default" resolves to own)
-#        fm-harness.sh secondmate       print the harness the PRIMARY uses to launch
+#        fm-harness.sh secondmate [id]  print the harness the PRIMARY uses to launch
 #                                        SECONDMATE agents: config/secondmate-harness ->
 #                                        config/crew-harness -> own. "default" or absent
 #                                        defers to the crew resolution, so an unset
 #                                        secondmate-harness behaves exactly as the crew
-#                                        harness did before this knob existed.
-#        fm-harness.sh secondmate-model    print the optional MODEL token from
+#                                        harness did before this knob existed. With a
+#                                        secondmate id, a "mate <id>:" override line wins
+#                                        over the default line.
+#        fm-harness.sh secondmate-model [id]
+#                                        print the optional MODEL token from
 #                                        config/secondmate-harness, or empty when absent.
-#        fm-harness.sh secondmate-effort   print the optional EFFORT token from
+#                                        An id selects that mate's override line first.
+#        fm-harness.sh secondmate-effort [id]
+#                                        print the optional EFFORT token from
 #                                        config/secondmate-harness, or empty when absent.
-#        fm-harness.sh secondmate [<home>] / secondmate-model [<home>] /
-#                      secondmate-effort [<home>]
+#                                        An id selects that mate's override line first.
+#        fm-harness.sh secondmate [<id> [<home>]] / secondmate-model [<id> [<home>]] /
+#                      secondmate-effort [<id> [<home>]]
 #                                        with <home>, a valid <home>/config/harness-pin
-#                                        answers first (harness, model, effort), so every
-#                                        respawn of that secondmate lands on its pin; with
-#                                        no pin the chain above answers unchanged.
+#                                        answers first (harness, model, effort), then the
+#                                        id's "mate <id>:" line, then the default line, so
+#                                        every respawn of that secondmate lands on its pin.
+#                                        The id and home are two separate arguments: an id
+#                                        alone never reads a home's pin, and a home alone
+#                                        (empty id) skips the per-mate lines. With no pin
+#                                        the chain above answers unchanged.
 #        fm-harness.sh pin [<home>]       print the validated harness-pin line of <home>
 #                                        (default: this home's config dir), or nothing
 #                                        when no pin exists. A present but malformed pin
@@ -54,13 +64,10 @@
 #                                        so a caller that knows the terminal's foreground
 #                                        process group can keep a backgrounded process out
 #                                        of the selection.
-# config/secondmate-harness format: a single line "<harness> [<model>] [<effort>]",
-# whitespace-separated. A bare "<harness>" (today's format) behaves exactly as before:
-# harness only, no model/effort. Only the first non-empty, non-comment line is parsed.
-# Model/effort come ONLY from this file - config/crew-harness stays a bare adapter
-# name and is never parsed for a model.
-# config/harness-pin format: the same single line "<harness> [<model>] [<effort>]".
-# It is a HOME-LOCAL pin, deliberately absent from the inherited config set
+# docs/configuration.md "Choose the secondmate harness" owns the pin-file schema
+# and resolution contract; the usage above owns the resolver command arguments.
+# config/harness-pin takes the same single line "<harness> [<model>] [<effort>]". It
+# is a HOME-LOCAL pin, deliberately absent from the inherited config set
 # (bin/fm-config-inherit-lib.sh), so primary propagation never writes or removes
 # it. It governs two launches and nothing else: every crewmate or scout spawned
 # FROM the home holding it, and the launch OF that home's own secondmate agent by
@@ -167,7 +174,7 @@ harness_marker() {
   # identified, and any rule that must be RELIABLE under grok has to test the hook
   # markers too (see .claude/settings.json Stop entries, docs/turnend-guard.md).
   [ "${GROK_AGENT:-}" = "1" ] && { echo grok; return; }
-  # codex, opencode, kimi, muse, agy, devin, commandcode, and polytoken publish no harness-identity marker at all, so
+  # codex, opencode, kimi, muse, agy, devin, commandcode, polytoken, cortex, and kiro publish no harness-identity marker at all, so
   # they are never named here and are identified by ancestry alone. That is the
   # whole reason a foreign marker must not outrank ancestry: with markers winning
   # unconditionally, any retained CLAUDECODE would silently rename one of them.
@@ -276,11 +283,29 @@ harness_process_verdict() {  # <pid>
     # markers at its launch boundary as defense in depth.
     polytoken) echo "comm polytoken"; return ;;
     devin) echo "comm devin"; return ;;
+    # Cortex Code is a Bun-compiled single binary whose process name is exactly
+    # `cortex` (verified, cortex 1.1.104: /proc comm=cortex, exe=cortex). It
+    # publishes only CORTEX_* variables to its own hooks, never an identity
+    # marker a parent harness could not also carry, so like devin it is
+    # detected by anchored ancestry alone.
+    cortex) echo "comm cortex"; return ;;
     # Command Code runs as a node bundle that sets its own process title, so
     # the kernel process name is exactly `command-code` (verified, Command Code
     # 1.74.1: comm=command-code and the rewritten argv is the same word).
     # Anchored, so an unrelated command containing that fragment never matches.
     command-code) echo "comm commandcode"; return ;;
+    # kiro (Kiro CLI) publishes no harness-identity marker of its own (a live
+    # 2.21.4 tool subprocess carries no KIRO_* identity variable; KIRO_HOME is
+    # a firstmate-set config-relocation path, not an identity), so like muse
+    # and agy it is detected by ancestry alone. The installed command is a
+    # toolbox/aim-sandbox wrapper whose foreground process name is exactly
+    # `kiro-cli` (verified, kiro-cli 2.21.4: `ps -o comm=` and tmux
+    # #{pane_current_command} both report kiro-cli; the aim-sandbox and the
+    # compiled bun/node binary run as descendants). Anchored, never *kiro*, so
+    # unrelated commands cannot be misread as this harness. kiro is a
+    # crewmate/scout adapter only and is never a primary or secondmate, so
+    # this arm only lets a kiro crewmate identify its own harness.
+    kiro-cli) echo "comm kiro"; return ;;
     node*|python*)
       # Bare interpreter: match the harness name in its script path.
       args=$(ps -o args= -p "$pid" 2>/dev/null)
@@ -439,7 +464,7 @@ supervision_primary_pin() {
   local pin=${FM_SUPERVISION_PRIMARY_HARNESS:-}
   [ "${FM_SUPERVISION_ACTOR:-}" = branch ] && [ -n "$pin" ] || return 0
   case "$pin" in
-    claude|codex|opencode|pi|pi-signed|grok|kimi|cursor|gemini|muse|rovo|omp|agy|devin|commandcode|polytoken)
+    claude|codex|opencode|pi|pi-signed|grok|kimi|cursor|gemini|muse|rovo|omp|agy|devin|commandcode|polytoken|cortex)
       printf '%s\n' "$pin"
       ;;
     *)
@@ -595,29 +620,131 @@ pin_check() {
   fi
 }
 
-# Print the first non-empty, non-comment line of config/secondmate-harness
-# (leading/trailing whitespace trimmed), or nothing when the file is absent or
-# holds only blank/comment lines.
-secondmate_line() {
-  local line
-  [ -f "$CONFIG/secondmate-harness" ] || return 0
+# Preserve first-line-wins parsing unless the file declares a mate override.
+# A file that declares no "mate <secondmate-id>:" line is read exactly as it
+# was before this grammar existed: the first non-empty, non-comment line
+# supplies the default, later lines and extra tokens are ignored, and nothing
+# is refused. A file that does declare an override validates completely before
+# selecting a mate, so an invalid override cannot silently migrate that mate
+# onto the default runtime.
+# Fills SM_DEFAULT_LINE and the parallel SM_MATE_IDS, SM_MATE_VALS and
+# SM_MATE_LINES arrays for the reader below.
+secondmate_parse() {
+  local file="$CONFIG/secondmate-harness"
+  SM_DEFAULT_LINE=
+  SM_DEFAULT_LINE_NUM=
+  SM_MATE_IDS=()
+  SM_MATE_VALS=()
+  SM_MATE_LINES=()
+  [ -f "$file" ] || return 0
+  local line num=0 id rest i ntok
+  local override_pattern='^mate[[:space:]]+([^:[:space:]]+)[[:space:]]*:[[:space:]]*(.*)$'
+  # First pass: the legacy default line, and whether the file declares any
+  # override at all. A file that declares none stops here, so a home that never
+  # wrote an override keeps the legacy parse byte for byte.
+  local legacy_line='' legacy_num=0 declares_override=0
   while IFS= read -r line || [ -n "$line" ]; do
+    num=$((num + 1))
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -n "$line" ] || continue
+    case "$line" in '#'*) continue ;; esac
+    if [ -z "$legacy_line" ]; then legacy_line=$line; legacy_num=$num; fi
+    if [[ "$line" =~ $override_pattern ]]; then
+      declares_override=1
+      break
+    fi
+  done < "$file"
+  if [ "$declares_override" -eq 0 ]; then
+    SM_DEFAULT_LINE=$legacy_line
+    SM_DEFAULT_LINE_NUM=$legacy_num
+    return 0
+  fi
+  # Second pass: a file that declares an override. Every line is validated
+  # before any mate is selected, so an invalid override is never skipped in
+  # favor of the default runtime.
+  num=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    num=$((num + 1))
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
     [ -n "$line" ] || continue
     case "$line" in
       '#'*) continue ;;
     esac
-    printf '%s\n' "$line"
-    return 0
-  done < "$CONFIG/secondmate-harness"
+    if [[ "$line" =~ $override_pattern ]]; then
+      id=${BASH_REMATCH[1]}
+      rest=${BASH_REMATCH[2]}
+      if [[ ! "$id" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo "error: config/secondmate-harness line $num: 'mate $id:' names an invalid secondmate id (letters, digits, dot, underscore, hyphen)" >&2
+        return 1
+      fi
+      for i in "${!SM_MATE_IDS[@]}"; do
+        if [ "${SM_MATE_IDS[$i]}" = "$id" ]; then
+          echo "error: config/secondmate-harness line $num: duplicate 'mate $id:' override (already set on line ${SM_MATE_LINES[$i]})" >&2
+          return 1
+        fi
+      done
+      ntok=$(printf '%s\n' "$rest" | wc -w)
+      if [ "$ntok" -lt 1 ] || [ "$ntok" -gt 3 ]; then
+        echo "error: config/secondmate-harness line $num: 'mate $id:' needs '<harness> [<model>] [<effort>]' after the colon" >&2
+        return 1
+      fi
+      # shellcheck disable=SC2086  # deliberate word-splitting: tokenizing the override into fields
+      set -- $rest
+      SM_MATE_IDS+=("$id")
+      SM_MATE_VALS+=("$*")
+      SM_MATE_LINES+=("$num")
+      continue
+    fi
+    case "$line" in
+      mate|mate[[:space:]]*|mate:*)
+        echo "error: config/secondmate-harness line $num: malformed 'mate <secondmate-id>: ...' override" >&2
+        return 1 ;;
+    esac
+    if [ -n "$SM_DEFAULT_LINE" ]; then
+      echo "error: config/secondmate-harness line $num: '$line' is neither the default line (already set on line $SM_DEFAULT_LINE_NUM) nor a 'mate <secondmate-id>: ...' override" >&2
+      return 1
+    fi
+    ntok=$(printf '%s\n' "$line" | wc -w)
+    if [ "$ntok" -gt 3 ]; then
+      echo "error: config/secondmate-harness line $num: the default line takes '<harness> [<model>] [<effort>]', not $ntok tokens" >&2
+      return 1
+    fi
+    SM_DEFAULT_LINE=$line
+    SM_DEFAULT_LINE_NUM=$num
+  done < "$file"
+}
+
+# Echo the line that governs a secondmate id: its "mate <id>:" override when the
+# file names one, otherwise the file's default line. Nothing is echoed when the
+# file is absent or holds neither. A malformed override file errors on every
+# read path, whether or not an id was passed, so the refusal never depends on
+# the caller asking about the right mate. A file that declares no override is
+# never malformed here: it keeps the legacy first-line parse.
+secondmate_line() {
+  local id=${1:-} i
+  secondmate_parse || return 1
+  if [ -n "$id" ]; then
+    for i in "${!SM_MATE_IDS[@]}"; do
+      if [ "${SM_MATE_IDS[$i]}" = "$id" ]; then
+        printf '%s\n' "${SM_MATE_VALS[$i]}"
+        return 0
+      fi
+    done
+  fi
+  if [ -n "$SM_DEFAULT_LINE" ]; then
+    printf '%s\n' "$SM_DEFAULT_LINE"
+  fi
+  return 0
 }
 
 # Print the 1-based whitespace-separated token (1=harness, 2=model, 3=effort) of
 # the resolved secondmate_line, or nothing if the line or that field is absent.
+# The optional second argument is the secondmate id whose override wins.
 secondmate_field() {
-  local idx=$1 line
-  line=$(secondmate_line)
+  local idx=$1 id=${2:-} line
+  line=$(secondmate_line "$id") || return 1
   [ -n "$line" ] || return 0
   # shellcheck disable=SC2086  # deliberate word-splitting: tokenizing the line into fields
   set -- $line
@@ -634,44 +761,44 @@ secondmate_field() {
 # secondmate-harness behaves exactly as before this knob existed (a secondmate
 # launched on the crew harness). config/secondmate-harness is the PRIMARY's own
 # setting and is never inherited downstream - secondmates do not spawn secondmates.
-# With a <home> argument, that secondmate home's own config/harness-pin answers
-# first; the primary's own harness-pin never enters this chain.
+# An override line for the passed id replaces the default line outright. With a
+# <home> argument, that secondmate home's own config/harness-pin answers before
+# either line; the primary's own harness-pin never enters this chain.
 resolve_secondmate() {
-  local sm
-  if [ -n "${1:-}" ]; then
-    sm=$(pin_field "$1" 1) || return 2
+  local id=${1:-} home=${2:-} sm
+  if [ -n "$home" ] && [ "$home" != - ]; then
+    sm=$(pin_field "$home" 1) || return 2
     [ -z "$sm" ] || { printf '%s\n' "$sm"; return 0; }
   fi
-  sm=$(secondmate_field 1)
+  sm=$(secondmate_field 1 "$id") || return 1
   if [ -z "$sm" ] || [ "$sm" = "default" ]; then sm=$(resolve_crew_config) || exit; fi
   echo "$sm"
 }
 
-# Print the optional model token (2nd field) from config/secondmate-harness, or
-# empty when the harness token is absent/"default" (harness-only file, same as
-# today) or when no model token is present.
+# Print the optional model token (2nd field) for a secondmate id, or empty when
+# the resolved line is harness-only (the older format, so still empty) or when
+# its harness token defers to the crew chain.
 resolve_secondmate_model() {
-  local sm
-  if [ -n "${1:-}" ]; then
-    sm=$(pin_field "$1" 1) || return 2
-    [ -z "$sm" ] || { pin_field "$1" 2; return; }
+  local id=${1:-} home=${2:-} sm
+  if [ -n "$home" ] && [ "$home" != - ]; then
+    sm=$(pin_field "$home" 1) || return 2
+    [ -z "$sm" ] || { pin_field "$home" 2; return; }
   fi
-  sm=$(secondmate_field 1)
+  sm=$(secondmate_field 1 "$id") || return 1
   [ -n "$sm" ] && [ "$sm" != "default" ] || return 0
-  secondmate_field 2
+  secondmate_field 2 "$id"
 }
 
-# Print the optional effort token (3rd field) from config/secondmate-harness,
-# the same way.
+# Print the optional effort token (3rd field) for a secondmate id, the same way.
 resolve_secondmate_effort() {
-  local sm
-  if [ -n "${1:-}" ]; then
-    sm=$(pin_field "$1" 1) || return 2
-    [ -z "$sm" ] || { pin_field "$1" 3; return; }
+  local id=${1:-} home=${2:-} sm
+  if [ -n "$home" ] && [ "$home" != - ]; then
+    sm=$(pin_field "$home" 1) || return 2
+    [ -z "$sm" ] || { pin_field "$home" 3; return; }
   fi
-  sm=$(secondmate_field 1)
+  sm=$(secondmate_field 1 "$id") || return 1
   [ -n "$sm" ] && [ "$sm" != "default" ] || return 0
-  secondmate_field 3
+  secondmate_field 3 "$id"
 }
 
 validate_native_effort() {
@@ -706,9 +833,9 @@ case "${1:-}" in
     harness_ancestry_descent "$descent_pid" ${1+"$@"}
     ;;
   crew) resolve_crew ;;
-  secondmate) resolve_secondmate "${2:-}" ;;
-  secondmate-model) resolve_secondmate_model "${2:-}" ;;
-  secondmate-effort) resolve_secondmate_effort "${2:-}" ;;
+  secondmate) resolve_secondmate "${2:-}" "${3:-}" ;;
+  secondmate-model) resolve_secondmate_model "${2:-}" "${3:-}" ;;
+  secondmate-effort) resolve_secondmate_effort "${2:-}" "${3:-}" ;;
   pin) pin_line "$(pin_dir "${2:-}")" ;;
   pin-check) shift; pin_check "$@" ;;
   *) detect_own ;;

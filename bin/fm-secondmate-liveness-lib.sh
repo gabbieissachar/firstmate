@@ -6,13 +6,13 @@
 # library so classification handling and the guarded relaunch path stay
 # single-sourced here.
 #
-# A secondmate's recorded endpoint is the tmux window, herdr pane, or remote
-# peer it runs in. Probing classifies that endpoint through the owning backend
-# adapter's fm_backend_agent_state (local) or the remote control script's
+# A secondmate's recorded endpoint is the tmux window, herdr pane, T3 thread,
+# or remote peer it runs in. Probing classifies that endpoint through the owning
+# backend adapter's fm_backend_agent_state (local) or the remote control script's
 # state verb (remote), which returns one of:
 #
 #   alive       - a primary-agent runtime is positively running
-#   dead        - the endpoint exists, but no agent is running in it
+#   dead        - no agent remains in a pane, or T3 reports a failed run
 #   missing     - the endpoint itself is gone
 #   ambiguous   - backend inventory could not prove either way
 #   unreadable  - backend state exists but could not be parsed
@@ -26,8 +26,9 @@
 # relaunches or escalates it. Every other verdict, and every unmarked route,
 # behaves as described here.
 #
-# Only `dead` and `missing` are recovery-authorizing states: they prove the
-# agent is not running, so relaunching cannot produce a duplicate endpoint.
+# Only `dead` and `missing` authorize recovery. The probe and recovery functions
+# below own whether that means resuming the endpoint or proving its close before
+# replacement; docs/t3code-backend.md owns T3's native status meanings.
 # `ambiguous`, `unreadable`, and `unverified` leave the endpoint untouched -
 # relaunching on inconclusive evidence could create a second endpoint beside a
 # live one - and an unreachable remote host is never evidence of death, so a
@@ -43,7 +44,7 @@
 # match exists does recovery create a new endpoint, in the `leader-space`
 # workspace. An inventory that cannot be read leaves the endpoint untouched.
 #
-# Relaunch goes through `bin/fm-spawn.sh <id> --secondmate` with
+# Replacement relaunch goes through `bin/fm-spawn.sh <id> --secondmate` with
 # FM_SPAWN_NO_GUARD=1, the same guarded path every recovery uses. That path
 # re-resolves placement from the task's own metadata and registry route, so a
 # remote mate is relaunched on its recorded remote host through bin/fm-on.sh -
@@ -241,6 +242,10 @@ fm_secondmate_on_demand_closed() {  # <meta> <id>
 #   FM_SM_LIVE_KILL    1 when relaunch must first kill a confirmed-dead local
 #                      endpoint (its shell husk occupies the name); 0 when the
 #                      relaunch reuses an idle identity-matched pane
+#   FM_SM_LIVE_RESUME  1 when relaunch continues the endpoint in place instead
+#                      of replacing it: a T3 thread whose last run failed is
+#                      still readable and takes a new turn on its own
+#                      transcript, so it is resumed, never replaced
 #   FM_SM_LIVE_CAUSE   relaunch cause phrase, on relaunchable
 #   FM_SM_LIVE_WHERE   backend=<b> or host=<h>, on relaunchable; the adopted
 #                      pane's target, on adoptable
@@ -265,7 +270,7 @@ fm_secondmate_liveness_probe() {  # <meta> <id> <full|poll>
 
 fm_secondmate_liveness_probe_endpoint() {  # <meta> <id> <full|poll>
   local meta=$1 id=$2 mode=$3
-  FM_SM_LIVE_STATUS=skipped FM_SM_LIVE_STATE=unknown FM_SM_LIVE_KILL=0
+  FM_SM_LIVE_STATUS=skipped FM_SM_LIVE_STATE=unknown FM_SM_LIVE_KILL=0 FM_SM_LIVE_RESUME=0
   FM_SM_LIVE_CAUSE='' FM_SM_LIVE_WHERE='' FM_SM_LIVE_REASON='' FM_SM_LIVE_LINE=''
   local window harness remote_host remote_rc out agent_state readiness_reason route_out remote_backend
   window=$(fm_meta_get "$meta" window)
@@ -363,10 +368,17 @@ fm_secondmate_liveness_probe_endpoint() {  # <meta> <id> <full|poll>
       ;;
     dead|missing)
       FM_SM_LIVE_STATUS=relaunchable
-      if [ "$agent_state" = dead ]; then
+      if [ "$agent_state" = dead ] && [ "$backend" = t3code ]; then
+        FM_SM_LIVE_RESUME=1
+        FM_SM_LIVE_CAUSE="a failed run on its still-readable T3 thread, resumed in place"
+      elif [ "$agent_state" = dead ]; then
         FM_SM_LIVE_KILL=1
         FM_SM_LIVE_CAUSE="confirmed agent absence on existing endpoint"
       else
+        # A T3 thread reads missing once archived, which T3 may still be
+        # finishing; its idempotent kill re-proves the close before a
+        # replacement thread is launched.
+        [ "$backend" != t3code ] || FM_SM_LIVE_KILL=1
         FM_SM_LIVE_CAUSE="recorded endpoint confidently missing"
       fi
       FM_SM_LIVE_WHERE="backend=$backend"
@@ -395,6 +407,12 @@ fm_secondmate_liveness_probe_endpoint() {  # <meta> <id> <full|poll>
 # Acts on a `relaunchable` probe verdict for <id>: takes the per-home relaunch
 # lock, records the attempt, kills a confirmed-dead local endpoint if required
 # (FM_SM_LIVE_KILL), runs the guarded spawn, then records its outcome.
+# On t3code a close that cannot be proven stops there: the thread and its
+# metadata stay as recorded, the verdict becomes skipped, and nothing is
+# spawned, because a second thread beside a live one is the duplicate
+# supervisor recovery must never create. Other backends keep their existing
+# best-effort kill. FM_SM_LIVE_RESUME instead sends the endpoint's backend
+# resume turn and spawns nothing.
 # The header owns the lock-wait bounds. A positive timeout separately
 # wraps the spawn in fm_run_timed so a watcher poll stays bounded; 124/137 mean
 # the bound fired. Returns the spawn exit status; combined spawn output is in
@@ -436,7 +454,38 @@ fm_secondmate_liveness_relaunch() {  # <meta> <id> [timeout-secs]
       window=$(fm_meta_get "$meta" window)
       target=$window
     fi
-    [ -z "$target" ] || fm_backend_kill "$backend" "$target" 2>/dev/null || true
+    if [ "$backend" != t3code ]; then
+      if [ -n "$target" ]; then
+        if [ "$backend" = rex ]; then
+          local home
+          home=$(fm_meta_get "$meta" home)
+          [ -n "$home" ] || home=$(fm_meta_get "$meta" worktree)
+          ( unset FM_ROOT_OVERRIDE; FM_HOME="$home" FM_ROOT="$home" STATE="$home/state" fm_backend_kill "$backend" "$target" ) 2>/dev/null || true
+        else
+          fm_backend_kill "$backend" "$target" 2>/dev/null || true
+        fi
+      fi
+    elif [ -n "$target" ] && ! fm_backend_kill "$backend" "$target" 2>/dev/null; then
+      fm_secondmate_liveness_ledger_add "$id" failed || true
+      FM_SM_LIVE_STATUS=skipped
+      fm_lock_release "$relaunch_lock" || true
+      FM_SM_LIVE_REASON="could not prove the old $backend endpoint $target closed; it and its record are left in place, not replaced"
+      FM_SM_LIVE_RC=1
+      return 1
+    fi
+  fi
+  if [ "$FM_SM_LIVE_RESUME" = 1 ]; then
+    local target
+    target=$(fm_backend_target_of_meta "$meta")
+    if fm_backend_source t3code && FM_SM_LIVE_OUT=$(fm_backend_t3code_resume_failed "$target" 2>&1); then
+      fm_secondmate_liveness_ledger_add "$id" relaunched || true
+    else
+      rc=$?
+      FM_SM_LIVE_RC=$rc
+      fm_secondmate_liveness_ledger_add "$id" failed || true
+    fi
+    fm_lock_release "$relaunch_lock" || true
+    return "$rc"
   fi
   if [ -n "$timeout" ]; then
     FM_SM_LIVE_OUT=$(FM_SPAWN_NO_GUARD=1 fm_run_timed "$timeout" "$FM_ROOT/bin/fm-spawn.sh" "$id" --secondmate 2>&1) || rc=$?
