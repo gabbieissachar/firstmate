@@ -197,7 +197,7 @@ test_claude_launch_brief_publishes_record_doorbell() {
   status=$?
   expect_code 0 "$status" "claude spawn for the doorbell check should succeed"
   launch=$(cat "$LAUNCH_LOG")
-  doorbell=$(claude_launch_brief_arg "$launch")
+  doorbell=$(launch_brief_arg "$launch")
   case "$doorbell" in
     *'⁣'*) fail "the doorbell carries the U+2063 marker Claude strips: $doorbell" ;;
   esac
@@ -232,7 +232,7 @@ test_claude_secondmate_launch_brief_publishes_into_its_own_home() {
   status=$?
   expect_code 0 "$status" "secondmate claude spawn for the doorbell check should succeed"$'\n'"$out"
   launch=$(cat "$LAUNCH_LOG")
-  doorbell=$(claude_launch_brief_arg "$launch")
+  doorbell=$(launch_brief_arg "$launch")
   [ "$(printf '%s' "$doorbell" | "$ROOT/bin/fm-operational-input.sh" doorbell-kind)" = launch-brief ] \
     || fail "the secondmate record does not hold a launch-brief envelope: $doorbell"
   record=$(printf '%s' "$doorbell" | sed -n "s/.*: Firstmate operational input waiting: read '\([^']*\)'.*/\1/p")
@@ -262,6 +262,102 @@ test_claude_spawn_refuses_when_the_brief_record_cannot_publish() {
     "the refused spawn did not name the record publication failure"
   [ ! -s "$LAUNCH_LOG" ] || fail "a launch was sent despite the unpublished brief record: $(cat "$LAUNCH_LOG")"
   pass "a claude spawn whose launch-brief record cannot publish stops with a clear error and sends no launch"
+}
+
+# Codex installs as an npm shim, which is a node script, and an endpoint-security
+# agent that checks a node launch's arguments as paths kills the process with
+# SIGKILL once one argument joined to the working directory passes PATH_MAX
+# (1024 characters). A real launch brief is about 11 KB, so a codex launch must
+# not carry it: it publishes the envelope as a record in the receiving home's
+# operational inbox and passes only the printable doorbell. The brief here is
+# padded to a realistic size so the argument the staged launch hands the process
+# is measured, and the budget is the one the kill enforces.
+fill_launch_brief() {  # <home> <id>: pad the brief to about 12 KB
+  local line=0
+  while [ "$line" -lt 240 ]; do
+    line=$((line + 1))
+    printf 'Padding line %s so this brief is as long as a real launch brief.\n' "$line"
+  done >> "$1/data/$2/brief.md"
+}
+
+test_codex_launch_brief_rides_a_short_record_doorbell() {
+  local rec id out status launch doorbell record wt_real
+  id="codex-doorbell-z1"
+  rec=$(make_spawn_case codex-doorbell codex "$id")
+  read_case_record "$rec"
+  fill_launch_brief "$HOME_DIR" "$id"
+
+  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  status=$?
+  expect_code 0 "$status" "codex spawn for the doorbell check should succeed"$'\n'"$out"
+  [ "$(wc -c < "$HOME_DIR/data/$id/launch-brief.md")" -gt 8000 ] \
+    || fail "the padded launch brief is too short to prove the doorbell: $(wc -c < "$HOME_DIR/data/$id/launch-brief.md") bytes"
+  launch=$(cat "$LAUNCH_LOG")
+  doorbell=$(launch_brief_arg "$launch")
+  wt_real=$(cd "$WT_DIR" && pwd -P)
+  [ $(( ${#doorbell} + ${#wt_real} + 1 )) -le 1024 ] \
+    || fail "the codex launch argument is ${#doorbell} bytes; with the ${#wt_real}-byte working directory it passes the 1024-byte path limit an endpoint-security check kills a node launch at"
+  printf '%s' "$doorbell" | LC_ALL=C grep -q '[^[:print:]]' \
+    && fail "the codex doorbell is not one printable-ASCII line: $doorbell"
+  [ "$(printf '%s' "$doorbell" | "$ROOT/bin/fm-operational-input.sh" doorbell-kind)" = launch-brief ] \
+    || fail "the codex launch argument is not a launch-brief doorbell: $doorbell"
+  record=$(printf '%s' "$doorbell" | sed -n "s/.*: Firstmate operational input waiting: read '\([^']*\)'.*/\1/p")
+  [ -n "$record" ] || fail "the codex doorbell names no record: $doorbell"
+  [ "$(cd "$(dirname "$record")" && pwd -P)" = "$(cd "$HOME_DIR/state/operational-inbox" && pwd -P)" ] \
+    || fail "the codex launch record is not in this home's operational inbox: $record"
+  [ "$(printf '%s' "$doorbell" | FM_STATE_OVERRIDE="$HOME_DIR/state" "$ROOT/bin/fm-operational-input.sh" open "$record")" \
+    = "$(cat "$HOME_DIR/data/$id/launch-brief.md")" ] \
+    || fail "open did not return the whole launch brief the codex worker must read"
+  assert_contains "$launch" "--disable hooks" "the doorbell launch lost the codex hook-layer flag"
+  assert_contains "$launch" "touch '$(cd "$HOME_DIR/state" && pwd -P)/$id.turn-ended'" \
+    "the doorbell launch lost the codex turn-end signal"
+  pass "a codex launch publishes the brief as an operational-inbox record and passes only a short doorbell"
+}
+
+# A codex secondmate's brief belongs to the secondmate home its pane runs in.
+test_codex_secondmate_launch_brief_publishes_into_its_own_home() {
+  local rec id sm out status launch doorbell record
+  id="codex-doorbell-secondmate-z2"
+  rec=$(make_spawn_case codex-doorbell-secondmate codex "$id")
+  read_case_record "$rec"
+  sm="$CASE_DIR/secondmate-home"
+  make_seeded_secondmate_home "$sm" "$id"
+  fill_launch_brief "$HOME_DIR" "$id"
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$sm" --secondmate)
+  status=$?
+  expect_code 0 "$status" "secondmate codex spawn for the doorbell check should succeed"$'\n'"$out"
+  launch=$(cat "$LAUNCH_LOG")
+  doorbell=$(launch_brief_arg "$launch")
+  [ "$(printf '%s' "$doorbell" | "$ROOT/bin/fm-operational-input.sh" doorbell-kind)" = launch-brief ] \
+    || fail "the codex secondmate launch argument is not a launch-brief doorbell: $doorbell"
+  [ "${#doorbell}" -lt 512 ] || fail "the codex secondmate launch argument is ${#doorbell} bytes, not a short doorbell"
+  record=$(printf '%s' "$doorbell" | sed -n "s/.*: Firstmate operational input waiting: read '\([^']*\)'.*/\1/p")
+  [ -n "$record" ] || fail "the codex secondmate doorbell names no record: $doorbell"
+  [ "$(cd "$(dirname "$record")" && pwd -P)" = "$(cd "$sm/state/operational-inbox" && pwd -P)" ] \
+    || fail "the codex secondmate launch record did not publish into its own home: $record"
+  [ -z "$(find "$HOME_DIR/state/operational-inbox" -name '*.msg' -print -quit 2>/dev/null)" ] \
+    || fail "the codex secondmate launch record leaked into the primary's operational inbox"
+  pass "a secondmate codex launch publishes its brief record into the secondmate's own home"
+}
+
+# A codex worker that could not be handed its brief would start with nothing to
+# do, so a record that cannot publish stops the spawn before any launch is sent.
+test_codex_spawn_refuses_when_the_brief_record_cannot_publish() {
+  local rec id out status
+  id="codex-doorbell-refused-z3"
+  rec=$(make_spawn_case codex-doorbell-refused codex "$id")
+  read_case_record "$rec"
+  mkdir -p "$HOME_DIR/state"
+  : > "$HOME_DIR/state/operational-inbox"
+
+  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" 2>&1)
+  status=$?
+  [ "$status" -ne 0 ] || fail "a codex spawn whose launch-brief record cannot publish succeeded"$'\n'"$out"
+  assert_contains "$out" "could not publish the launch brief for $id" \
+    "the refused codex spawn did not name the record publication failure"
+  [ ! -s "$LAUNCH_LOG" ] || fail "a codex launch was sent despite the unpublished brief record: $(cat "$LAUNCH_LOG")"
+  pass "a codex spawn whose launch-brief record cannot publish stops with a clear error and sends no launch"
 }
 
 test_non_cursor_launch_clears_inherited_cursor_markers() {
@@ -2484,11 +2580,13 @@ SH
     expect_code 0 "$?" "$kind worker spawn failed: $out"
     launch=$(cat "$LAUNCH_LOG")
     envelope="$CASE_DIR/prompt-envelope"
-    encoded="$CASE_DIR/encoded-prompt"
     prompt="$CASE_DIR/prompt"
     FM_ROLE_PROMPT="$envelope" PATH="$FAKEBIN_DIR:$PATH" bash -c "$launch" || fail "could not consume $kind launch command"
-    sed -n '/FIRSTMATE_OP: v1 launch-brief:/,$p' "$envelope" > "$encoded"
-    "$ROOT/bin/fm-operational-input.sh" body < "$encoded" > "$prompt" ||
+    # A codex launch passes a record doorbell, so the prompt the worker acts on
+    # is the record that doorbell names, read the way the worker reads it.
+    record=$(sed -n "s/^: Firstmate operational input waiting: read '\([^']*\)'.*/\1/p" "$envelope" | head -1)
+    [ -n "$record" ] || fail "$kind launch command did not carry a launch-brief doorbell"
+    FM_STATE_OVERRIDE="$HOME_DIR/state" "$ROOT/bin/fm-operational-input.sh" open "$record" > "$prompt" ||
       fail "could not decode $kind launch-brief envelope"
     # The final prompt delivered to the harness is the generated interface.
     # The current identity must precede the authored task, because a Firstmate
@@ -2547,7 +2645,7 @@ claude_settings_json_arg() {  # <launch>
   return 1
 }
 
-claude_launch_brief_arg() {  # <launch>
+launch_brief_arg() {  # <launch>
   local command
   command=$(fm_test_launch_command "$1")
   (
@@ -2570,7 +2668,7 @@ claude_worker_add_dirs() {  # <home> <id>
 
 claude_expected_launch() {  # <launch> <home> <id> <permission-flag>
   local doorbell quoted
-  doorbell=$(claude_launch_brief_arg "$1")
+  doorbell=$(launch_brief_arg "$1")
   [ "$(printf '%s' "$doorbell" | "$ROOT/bin/fm-operational-input.sh" doorbell-kind)" = launch-brief ] \
     || doorbell="not a launch-brief doorbell"
   quoted="'$(printf '%s' "$doorbell" | sed "s/'/'\\\\''/g")'"
@@ -2842,6 +2940,9 @@ test_no_profile_keeps_claude_profile_defaults
 test_claude_launch_brief_publishes_record_doorbell
 test_claude_secondmate_launch_brief_publishes_into_its_own_home
 test_claude_spawn_refuses_when_the_brief_record_cannot_publish
+test_codex_launch_brief_rides_a_short_record_doorbell
+test_codex_secondmate_launch_brief_publishes_into_its_own_home
+test_codex_spawn_refuses_when_the_brief_record_cannot_publish
 test_non_cursor_launch_clears_inherited_cursor_markers
 test_relative_home_overrides_launch_with_absolute_cross_process_paths
 test_home_defaults_preserve_absolute_or_resolve_relative_paths

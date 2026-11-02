@@ -578,6 +578,7 @@
 #     __OPINPUT__   absolute path to the canonical operational-input encoder
 #     __BRIEFDOORBELL__ quoted printable doorbell naming the launch-brief record this
 #                  script published into the receiving home's operational inbox
+#                  (claude and codex launches; the template comments say why)
 #     __WORKTREE__  absolute path to the task worktree
 #     __CURSORBIN__ resolved, cursor-verified executable for a cursor launch
 #     __GEMINISETTINGS__ firstmate-owned per-task gemini settings file (busy-state hooks)
@@ -2821,11 +2822,20 @@ launch_template() {
   # session-start digest, and cd/arm seatbelts are exactly those project hooks
   # (docs/turnend-guard.md, docs/sessionstart-nudge.md, docs/cd-guard.md), so the
   # secondmate launch deliberately keeps hooks on but shares this approval posture.
+  # The brief never rides the Codex launch argument. Codex installs as an npm shim,
+  # which is a node script, and an endpoint-security agent that checks a node
+  # launch's arguments as paths blocks the process (SIGKILL, rc 137, before Codex
+  # draws anything) once one argument joined to the working directory passes
+  # PATH_MAX (1024), as a brief of about 11 KB always does. So, like claude, the
+  # full envelope is published as a record in the receiving home's
+  # state/operational-inbox and only the printable doorbell naming it (a few
+  # hundred bytes) is passed; the worker reads the record on its first turn, as it
+  # reads a steering record. Keep every other Codex launch argument short too.
   codex)
     if [ "$kind" = secondmate ]; then
-      printf '%s' 'codex __MODELFLAG____EFFORTFLAG____CODEXSMSKILLS____CODEXAPPROVALFLAG__ "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+      printf '%s' 'codex __MODELFLAG____EFFORTFLAG____CODEXSMSKILLS____CODEXAPPROVALFLAG__ __BRIEFDOORBELL__'
     else
-      printf '%s' 'codex __MODELFLAG____EFFORTFLAG____CODEXAPPROVALFLAG__ --disable hooks -c "notify=[\"bash\",\"-c\",\"touch __TURNEND__\"]" "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+      printf '%s' 'codex __MODELFLAG____EFFORTFLAG____CODEXAPPROVALFLAG__ --disable hooks -c "notify=[\"bash\",\"-c\",\"touch __TURNEND__\"]" __BRIEFDOORBELL__'
     fi
     ;;
   opencode) printf '%s' 'OPENCODE_CONFIG_CONTENT='\''{"permission":{"*":"allow"}__EFFORTFLAG__}'\'' __OPENCODEBIN__ __MODELFLAG__--prompt "$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
@@ -7628,7 +7638,7 @@ case "$LAUNCH" in
     *) brief_opstate=$STATE ;;
   esac
   brief_doorbell=$(FM_STATE_OVERRIDE="$brief_opstate" "$FM_ROOT/bin/fm-operational-input.sh" record launch-brief <"$BRIEF") || {
-    echo "error: could not publish the launch brief for $ID as an operational-inbox record under $brief_opstate; $HARNESS strips the typed operational marker, so the worker was not launched" >&2
+    echo "error: could not publish the launch brief for $ID as an operational-inbox record under $brief_opstate; a $HARNESS launch carries only the record's doorbell, so the worker was not launched" >&2
     exit 1
   }
   LAUNCH=${LAUNCH//__BRIEFDOORBELL__/"$(shell_quote "$brief_doorbell")"}

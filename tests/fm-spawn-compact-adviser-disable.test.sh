@@ -262,7 +262,7 @@ case "${1:-}" in
       printf '%s\n' "$payload" >> "$D/literal"
       case "$payload" in
         /exit|/quit) printf 'zsh' > "$D/command" ;;
-        *'encode launch-brief'*) printf 'codex' > "$D/command" ;;
+        *'encode launch-brief'* | *'Firstmate operational input waiting: read'*) printf 'codex' > "$D/command" ;;
       esac
     else
       printf '%s\n' "$payload" >> "$D/keys"
@@ -333,7 +333,7 @@ test_relaunch_rebuilds_the_switch() {
 
     grep -qx 'export COMPACT_ADVISER_DISABLE=1' "$dir/fake/keys" \
       || fail "relaunch with allowlist=$setting did not re-export the compact-adviser switch into the pane"
-    launch=$(grep 'encode launch-brief' "$dir/fake/literal" | tail -1)
+    launch=$(grep -E 'encode launch-brief|Firstmate operational input waiting: read' "$dir/fake/literal" | tail -1)
     [ -n "$launch" ] || fail "relaunch with allowlist=$setting sent no replacement launch command"
     install_env_probe "$dir/fakebin" codex
     preamble=$(grep '^export ' "$dir/fake/keys")
@@ -382,11 +382,14 @@ SH
   pass "a compound raw launch-command still starts its agent with the compact-adviser switch on"
 }
 
+# Grok carries the typed launch brief as its last argument. Codex and claude
+# carry a record doorbell, which cannot name a home whose path holds a single
+# quote, so they are not the harness to prove literal path preservation with.
 test_launch_preserves_literal_home_and_brief_paths() {
   local name rec id out status seen want brief
   for name in normal literal; do
     id="path-$name-a1"
-    rec=$(make_case "path-$name" codex "$id")
+    rec=$(make_case "path-$name" grok "$id")
     read_case "$rec"
     if [ "$name" = literal ]; then
       mv "$HOME_DIR" "$CASE_DIR/R&D \"double\" 'single' home"
@@ -396,13 +399,13 @@ test_launch_preserves_literal_home_and_brief_paths() {
     status=$?
     expect_code 0 "$status" "$name path spawn should succeed: $out"
     # Capture the environment and final prompt received by the fake agent.
-    cat > "$FAKEBIN_DIR/codex" <<'SH'
+    cat > "$FAKEBIN_DIR/grok" <<'SH'
 #!/bin/sh
 printf '%s\n' "$FM_TASK_INBOX"
 for arg do :; done
 printf '%s\n' "$arg"
 SH
-    chmod +x "$FAKEBIN_DIR/codex"
+    chmod +x "$FAKEBIN_DIR/grok"
     seen=$(emitted_launch_env "$FAKEBIN_DIR" "$LAUNCH_LOG" "$PANE_LOG") \
       || fail "$name path: the emitted launch failed to run"
     brief=$("$ROOT/bin/fm-operational-input.sh" encode launch-brief < "$HOME_DIR/data/$id/launch-brief.md")

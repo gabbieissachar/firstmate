@@ -23,6 +23,15 @@ A directory trust dialog appears on the first run for a repository root: "Do you
 Accept it with Enter and verify the instructions begin processing.
 The decision persists for the repository, so later worktrees of the same project skip it.
 
+## Launch brief
+
+A Codex launch carries the brief as a record doorbell, never as the typed launch argument.
+`codex` installs as an npm shim, which is a node script, and an endpoint-security agent that checks a node launch's arguments as paths can kill it with SIGKILL (exit 137, shown in the pane as `zsh: killed ... codex --model`) before Codex draws anything.
+Verified on 2026-11-02 with codex-cli 0.160.0 on macOS 26.4: the kill fires when one argument joined to the working directory passes 1024 characters, so a brief of about 11 KB always died while a launch with a short argument started.
+`bin/fm-spawn.sh`'s codex launch template owns the doorbell, and the worker reads the record from `state/operational-inbox` on its first turn, as it reads a steering record.
+Keep every other Codex launch argument short for the same reason.
+`node --version "$(printf 'a%.0s' $(seq 1100))"` exits 137 on a host where the rule applies and 0 elsewhere.
+
 ## Hook trust
 
 A second dialog, "Hooks need review - N hooks are new or changed", appears whenever the machine's `~/.codex/hooks.json` or a project's own `.codex/hooks.json` carries a hook Codex has not persisted trust for.
