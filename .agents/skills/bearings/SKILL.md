@@ -50,6 +50,10 @@ For a contribution wake or linked-issue filing, go directly to Contribution foll
    A `live` hold appears in Captain's Call; `blocked`, `dated`, and `aged` holds appear as disclosed Charted Next gates stating their structured reason.
    Use `--all-decisions` to reveal every captain hold available within the bounded snapshot and remove each revealed gate from Charted Next so the buckets remain exclusive.
    Aging is only a presentation safety net, and re-holding with `--until` remains the durable deferral.
+   A crew listed in the snapshot's `captain_driven` is one the captain works with directly in its own window (`bin/fm-driver.sh`).
+   Its Underway row already opens its `doing` with "you drive this", and from seven days of silence adds the idle days; keep that tag.
+   Never move a captain-driven crew's waiting, parked, blocked, or ready-to-land state into Captain's Call: only a real captain hold in `decisions_open` is the captain's call.
+   Name a captain-driven crew idle for seven days or more (`idle_days`) in one line for the captain to decide, even when it is not an Underway row, and never take it back yourself.
    Do not scrape reports, visual-review artifacts, raw status-event tails, or visible conversation history to supplement current state.
    A queued item under `gates` only becomes "next work" when its blocker is gone and its time/date gate has arrived.
    Until then it stays queued with the reason.

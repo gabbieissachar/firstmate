@@ -580,6 +580,8 @@ A leftover `state/.afk` flag declines nothing.
   Supervision continuity is the safety property, and the return brief's health section reads any gap.
 - The wake message ends with a fixed `POSTURE: AWAY` tail plus the record's read-back verbatim (`bin/fm-afk-contract.sh readback`).
   The branch therefore has the captain's away words, the spend cap, the expected return, and the reach line in front of it at execution time, without any prefix change.
+- While any crew carries the captain-driven mark, the wake message also carries a `CAPTAIN-DRIVEN TASKS` line, placed before the away tail, that names those tasks and narrows the verdict rules for them: routine, and captain only for a failure, a lost window, or a credential need ([Captain-driven crews](configuration.md#captain-driven-crews-driver-in-the-task-record)).
+  It is read from the task records at each wake, so the prompt prefix stays byte-stable and an unmarked home's wake text is unchanged.
 - Captain-verdict outcomes accumulate unprocessed in the outcome store.
   Their visible entries still persist, but no processing turn opens on the parked main.
   The request is re-checked against the record immediately before it would open and at every run boundary, so a request pending when the record appears is cancelled rather than delivered.

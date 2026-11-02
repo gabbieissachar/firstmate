@@ -6573,7 +6573,17 @@ BUSY_GEN=
       j_stop=$(json_escape "${stop_turnend}$busy_cmd_prefix idle $busy_suffix --event stop 2>/dev/null || true")
       stop_entry="\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stop\"},$gauge_stop_hook]}],"
     fi
-    hooks_json="\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_submit\"}]}],${stop_entry}\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stopfail\"}]}],\"SessionEnd\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sessionend\"}]}]}"
+    # The typing detector (bin/fm-captain-typed.sh) rides the same event as a
+    # second command. It reads the submitted prompt from the hook's stdin, only
+    # ever touches state/<id>.captain-typed, and prints nothing, because a
+    # UserPromptSubmit hook's output joins the conversation. A secondmate is a
+    # home the captain talks to as a matter of course, so it gets none.
+    submit_hooks="{\"type\":\"command\",\"command\":\"$j_submit\"}"
+    if [ "$KIND" != secondmate ]; then
+      j_typed=$(json_escape "$(shell_quote "$FM_ROOT/bin/fm-captain-typed.sh") $(shell_quote "$STATE_REAL") $(shell_quote "$ID") >/dev/null 2>&1 || true")
+      submit_hooks="$submit_hooks,{\"type\":\"command\",\"command\":\"$j_typed\"}"
+    fi
+    hooks_json="\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[$submit_hooks]}],${stop_entry}\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stopfail\"}]}],\"SessionEnd\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sessionend\"}]}]}"
     if [ "$KIND" = secondmate ]; then
       session_keys='"feedbackDrafts":"off",'
       if [ "$KEEP_AI_TRAILERS" != 1 ]; then

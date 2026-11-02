@@ -860,6 +860,95 @@ test_teardown_manual_backend_leaves_the_backlog_to_the_operator() {
   pass "teardown honors config/backlog-backend=manual and still finishes cleanly"
 }
 
+# A captain-driven crew (bin/fm-driver.sh) is one the captain works with in its
+# own window, and cleanup closes that window, so only the captain's word ends it:
+# teardown refuses a marked crew before it touches anything, --force does not lift
+# that refusal (it is the authority to discard unlanded work, a different word),
+# and --captain-released, the captain's word that the session is finished, does.
+# Typing evidence goes with the rest of the task's volatile state.
+test_captain_driven_crew_is_refused_until_the_captain_releases_it() {
+  local case_dir rc
+  case_dir=$(make_case captain-driven)
+  write_meta "$case_dir" no-mistakes ship
+  printf '%s\n' 'pr=https://github.com/example/repo/pull/7' 'driver=captain' 'driver_since=1793000000' 'driver_by=captain' \
+    >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+  : > "$case_dir/state/task-x1.captain-typed"
+
+  set +e
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  expect_code 1 "$rc" "captain-driven: teardown should refuse"
+  grep -q 'REFUSED: task task-x1 is captain-driven' "$case_dir/stderr" || fail "captain-driven: no refusal naming the mark: $(cat "$case_dir/stderr")"
+  grep -q -- '--captain-released' "$case_dir/stderr" || fail "captain-driven: the refusal must name the flag that carries the captain's word"
+  grep -q 'nothing was changed' "$case_dir/stderr" || fail "captain-driven: the refusal must say nothing was changed"
+  assert_present "$case_dir/state/task-x1.meta" "a refused teardown must keep the task record"
+  assert_present "$case_dir/state/task-x1.captain-typed" "a refused teardown must keep the typing evidence"
+  [ "$(backlog_row_state "$case_dir")" != "done" ] || fail "a refused teardown closed the backlog item"
+
+  set +e
+  run_teardown "$case_dir" --force > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  expect_code 1 "$rc" "captain-driven: --force alone must not lift the refusal"
+  grep -q 'REFUSED: task task-x1 is captain-driven' "$case_dir/stderr" || fail "captain-driven: --force changed the refusal: $(cat "$case_dir/stderr")"
+  assert_present "$case_dir/state/task-x1.meta" "a forced but refused teardown must keep the task record"
+
+  # The supervision branch never carries the captain's word: it is refused when
+  # it passes the flag, and its refusal for a marked crew does not offer it.
+  set +e
+  FM_SUPERVISION_ACTOR=branch run_teardown "$case_dir" --captain-released > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  expect_code 6 "$rc" "captain-driven: the supervision branch must not pass --captain-released"
+  grep -q 'only through main' "$case_dir/stderr" || fail "captain-driven: the branch refusal must say only main carries the word: $(cat "$case_dir/stderr")"
+  assert_present "$case_dir/state/task-x1.meta" "a branch attempt at --captain-released must keep the task record"
+  set +e
+  FM_SUPERVISION_ACTOR=branch run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  expect_code 1 "$rc" "captain-driven: the supervision branch's plain teardown should refuse"
+  grep -q 'REFUSED: task task-x1 is captain-driven' "$case_dir/stderr" || fail "captain-driven: the branch must read the mark refusal: $(cat "$case_dir/stderr")"
+  grep -q -- '--captain-released' "$case_dir/stderr" && fail "captain-driven: the branch's refusal must not offer the captain's-word flag"
+  assert_present "$case_dir/state/task-x1.meta" "a branch refusal must keep the task record"
+
+  run_teardown "$case_dir" --captain-released > "$case_dir/stdout" 2> "$case_dir/stderr" \
+    || fail "captain-driven: --captain-released must let a landed crew tear down: $(cat "$case_dir/stderr")"
+  assert_absent "$case_dir/state/task-x1.meta" "the released teardown must remove the task record"
+  assert_absent "$case_dir/state/task-x1.captain-typed" "the released teardown must remove the typing evidence"
+  [ "$(backlog_row_state "$case_dir")" = "done" ] || fail "the released teardown must close the backlog item"
+  pass "teardown refuses a captain-driven crew, --force does not lift it, and --captain-released ends it and removes its typing evidence"
+}
+
+test_captain_released_never_authorizes_discarding_unlanded_work() {
+  local case_dir rc
+  case_dir=$(make_case captain-released-unlanded)
+  write_meta "$case_dir" local-only ship
+  printf '%s\n' 'driver=captain' 'driver_since=1793000000' 'driver_by=captain' >> "$case_dir/state/task-x1.meta"
+  wt_commit "$case_dir" "unpushed work"
+
+  set +e
+  run_teardown "$case_dir" --captain-released > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  expect_code 1 "$rc" "captain-released: unlanded work must still refuse"
+  grep -q 'REFUSED' "$case_dir/stderr" || fail "captain-released: no REFUSED line for the unlanded work"
+  grep -q 'is captain-driven' "$case_dir/stderr" && fail "captain-released: the mark refusal must be lifted by the flag"
+  assert_present "$case_dir/state/task-x1.meta" "an unlanded refusal must keep the task record"
+
+  # An unmarked crew ignores the flag.
+  case_dir=$(make_case captain-released-unmarked)
+  write_meta "$case_dir" local-only ship
+  wt_commit "$case_dir" "unpushed work"
+  set +e
+  run_teardown "$case_dir" --captain-released > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  expect_code 1 "$rc" "captain-released: an unmarked crew's unlanded work must still refuse"
+  pass "--captain-released lifts only the mark's refusal: unlanded work still refuses, and an unmarked crew ignores the flag"
+}
+
 test_local_only_truly_unpushed_refuses() {
   local case_dir rc
   case_dir=$(make_case truly-unpushed)
@@ -6048,6 +6137,8 @@ test_forced_secondmate_child_scout_nested_clone_returns_clean
 test_forced_secondmate_dirty_child_return_warns_and_completes
 test_return_that_removes_copy_warns_cannot_verify
 test_scout_ignored_files_survive_scratch_clean
+test_captain_driven_crew_is_refused_until_the_captain_releases_it
+test_captain_released_never_authorizes_discarding_unlanded_work
 test_gh_error_and_content_absent_refuses
 test_legacy_record_without_the_flag_refuses
 test_windowless_legacy_record_with_gone_worktree_tears_down

@@ -487,6 +487,123 @@ test_crew_absorb_class_classifier() {
   pass "crew_absorb_class: working/paused/none from one read; crew_is_paused and crew_is_provably_working agree"
 }
 
+# A crew carrying the captain-driven mark (bin/fm-driver.sh) idles between
+# exchanges with the captain by design: for it, crew_absorb_class reads `paused`
+# for every idle reading that is neither a failure nor a lost window. Unmarked
+# crews, and a caller with no state directory, read exactly as before.
+test_captain_driven_crew_absorb_class() {
+  local dir fakebin state
+  dir=$(make_case driven-absorb-class); fakebin="$dir/fakebin"; state="$dir/state"
+  printf 'window=test:fm-driven\nkind=ship\ndriver=captain\n' > "$state/driven.meta"
+  printf 'window=test:fm-plain\nkind=ship\n' > "$state/plain.meta"
+  export FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh"
+  export FM_FAKE_CREW_STATE
+  STATE="$state"
+  FM_FAKE_CREW_STATE='state: working · source: status-log · working: waiting on a reply'
+  [ "$(crew_absorb_class driven)" = paused ] || fail "an idle marked crew with a working log was not parked"
+  [ "$(crew_absorb_class plain)" = none ] || fail "an unmarked crew with the same reading must still surface"
+  FM_FAKE_CREW_STATE='state: parked · source: status-log · needs-decision'
+  [ "$(crew_absorb_class driven)" = paused ] || fail "a parked marked crew was not parked"
+  FM_FAKE_CREW_STATE='state: done · source: status-log · report written'
+  [ "$(crew_absorb_class driven)" = paused ] || fail "a finished marked crew was not parked"
+  FM_FAKE_CREW_STATE='state: paused · source: status-log · waiting for the captain in this window'
+  [ "$(crew_absorb_class driven)" = paused ] || fail "a declared pause stopped reading paused"
+  FM_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
+  [ "$(crew_absorb_class driven)" = paused ] || fail "a live marked endpoint with no usable log was not parked"
+  [ "$(crew_absorb_class plain)" = none ] || fail "an unmarked crew with no usable log must still surface"
+  FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
+  [ "$(crew_absorb_class driven)" = working ] || fail "a running step must still read working for a marked crew"
+  FM_FAKE_CREW_STATE='state: working · source: pane · harness busy'
+  [ "$(crew_absorb_class driven)" = working ] || fail "a busy pane must still read working for a marked crew"
+
+  FM_FAKE_CREW_STATE='state: failed · source: run-step · run failed'
+  [ "$(crew_absorb_class driven)" = none ] || fail "a failed marked crew was parked instead of surfaced"
+  FM_FAKE_CREW_STATE='state: blocked · source: status-log · credential expired'
+  [ "$(crew_absorb_class driven)" = none ] || fail "a blocked marked crew was parked instead of surfaced"
+  FM_FAKE_CREW_STATE='state: unknown · source: none · backend target gone: test:fm-driven'
+  [ "$(crew_absorb_class driven)" = none ] || fail "a lost window was parked instead of surfaced"
+  FM_FAKE_CREW_STATE='state: unknown · source: none · backend unreachable (tmux endpoint state: unknown)'
+  [ "$(crew_absorb_class driven)" = none ] || fail "an unreachable endpoint was parked instead of surfaced"
+  FM_FAKE_CREW_STATE='state: unknown · source: none · worktree gone (torn down?)'
+  [ "$(crew_absorb_class driven)" = none ] || fail "a torn-down marked crew was parked instead of surfaced"
+  FM_FAKE_CREW_STATE='state: unknown · source: pane · harness state unavailable (unknown)'
+  [ "$(crew_absorb_class driven)" = none ] || fail "an unreadable harness state was parked instead of surfaced"
+
+  FM_FAKE_CREW_STATE='state: working · source: status-log · working: waiting on a reply'
+  STATE=
+  [ "$(crew_absorb_class driven)" = none ] || fail "a caller with no state directory must read nothing as marked"
+  STATE="$state"
+  printf 'window=test:fm-driven\nkind=ship\n' > "$state/driven.meta"
+  [ "$(crew_absorb_class driven)" = none ] || fail "a cleared mark must stop parking the crew"
+  unset STATE FM_FAKE_CREW_STATE
+  pass "crew_absorb_class: a marked crew's idle readings park it, and failure, lost windows, and unreadable states still surface"
+}
+
+# A bare turn-end is absorbed for a marked idle crew and for nobody else; a
+# failed marked crew, or a batch carrying any other idle crew, still surfaces.
+test_signal_crew_provably_working_absorbs_a_captain_driven_idle_crew() {
+  local dir fakebin state
+  dir=$(make_case driven-signal-classifier); fakebin="$dir/fakebin"; state="$dir/state"
+  printf 'window=test:fm-d\nkind=ship\ndriver=captain\n' > "$state/d.meta"
+  printf 'window=test:fm-p\nkind=ship\n' > "$state/p.meta"
+  export FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh"
+  export FM_FAKE_CREW_STATE_d='state: working · source: status-log · working: waiting on a reply'
+  export FM_FAKE_CREW_STATE_p='state: working · source: status-log · working: waiting on a reply'
+  STATE="$state"
+  signal_crew_provably_working "$state/d.turn-ended" \
+    || fail "a marked idle crew's bare turn-end was not benign"
+  signal_crew_provably_working "$state/d.status" "$state/d.turn-ended" \
+    || fail "a marked idle crew's status and turn-end pair was not benign"
+  ! signal_crew_provably_working "$state/p.turn-ended" \
+    || fail "an unmarked idle crew's bare turn-end was treated as benign"
+  ! signal_crew_provably_working "$state/d.turn-ended" "$state/p.turn-ended" \
+    || fail "a batch carrying an unmarked idle crew was treated as benign"
+  export FM_FAKE_CREW_STATE_d='state: failed · source: run-step · run failed'
+  ! signal_crew_provably_working "$state/d.turn-ended" \
+    || fail "a failed marked crew's turn-end was treated as benign"
+  export FM_FAKE_CREW_STATE_d='state: unknown · source: none · backend target gone: test:fm-d'
+  ! signal_crew_provably_working "$state/d.turn-ended" \
+    || fail "a marked crew whose window is gone was treated as benign"
+  export FM_FAKE_CREW_STATE_d='state: working · source: run-step · running'
+  signal_crew_provably_working "$state/d.turn-ended" \
+    || fail "a marked crew with a running step stopped being provably working"
+  unset STATE FM_FAKE_CREW_STATE_d FM_FAKE_CREW_STATE_p
+  pass "signal_crew_provably_working: a marked idle crew's turn-end is benign, an unmarked one's is not, and failure and a lost window still surface"
+}
+
+# The watcher end to end: a bare turn-end from a marked crew that is idle between
+# exchanges is absorbed with no wake, while the same turn-end surfaces once the
+# crew has failed.
+test_turn_ended_for_a_captain_driven_idle_crew_absorbed_until_it_fails() {
+  local dir state fakebin out drain_out pid
+  dir=$(make_case turn-ended-driven-idle); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"
+  printf 'window=test:fm-task\nkind=ship\ndriver=captain\ndriver_since=1793000000\ndriver_by=captain\n' > "$state/task.meta"
+  : > "$state/task.turn-ended"
+  export FM_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  if ! wait_poll_cycle "$state" "$pid"; then
+    reap "$pid"; fail "watcher exited for a marked idle crew's bare turn-end (should absorb): $(cat "$out")"
+  fi
+  [ ! -s "$out" ] || fail "a marked idle crew's turn-end printed a wake reason: $(cat "$out")"
+  [ ! -s "$state/.wake-queue" ] || fail "a marked idle crew's turn-end enqueued a wake record"
+  reap "$pid"
+
+  dir=$(make_case turn-ended-driven-failed); state="$dir/state"; fakebin="$dir/fakebin"
+  out="$dir/watch.out"; drain_out="$dir/drain.out"
+  printf 'window=test:fm-task\nkind=ship\ndriver=captain\ndriver_since=1793000000\ndriver_by=captain\n' > "$state/task.meta"
+  : > "$state/task.turn-ended"
+  export FM_FAKE_CREW_STATE='state: failed · source: run-step · run failed'
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  wait_for_exit "$pid" 100 || fail "watcher did not surface a failed marked crew's turn-end"
+  grep -F "signal: $state/task.turn-ended" "$out" >/dev/null || fail "the failed marked crew's turn-end was not printed"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || fail "drain after the surfaced turn-end failed"
+  grep "$(printf '\tsignal\t')" "$drain_out" | grep -F "$state/task.turn-ended" >/dev/null || fail "the failed marked crew's turn-end was not queued"
+  pass "a marked idle crew's bare turn-end is absorbed with no wake, and surfaces once the crew has failed"
+}
+
 # The wedge detector's third liveness input: writes inside the crew's own recorded
 # worktree. Every negative outcome must report "no evidence" so the caller keeps
 # its existing escalation schedule, and a supervisor-side git read (which touches
@@ -5363,11 +5480,14 @@ fm_test_run \
   test_crew_is_provably_working_classifier \
   test_status_is_paused_classifier \
   test_crew_absorb_class_classifier \
+  test_captain_driven_crew_absorb_class \
   test_crew_worktree_written_since_classifier \
   test_empty_write_prune_widens_the_probe \
   test_empty_write_prune_from_the_environment_widens_the_probe \
   test_worktree_write_probe_is_wall_clock_bounded \
   test_signal_crew_provably_working_classifier \
+  test_signal_crew_provably_working_absorbs_a_captain_driven_idle_crew \
+  test_turn_ended_for_a_captain_driven_idle_crew_absorbed_until_it_fails \
   test_secondmate_status_routine_absorbed_routed_surfaced_classifier \
   test_provably_working_signal_absorbed \
   test_turn_ended_provably_working_absorbed \

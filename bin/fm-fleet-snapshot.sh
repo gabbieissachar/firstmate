@@ -64,6 +64,13 @@
 #     fm-classify-lib.sh's authoritative status_open_decisions fold and reconciled
 #     against current_state; hints.pending_decision and hints.blocked_event are
 #     booleans derived from that set.
+#     driver is null for a task the supervisors drive, and {since,by,typed_at}
+#     for one carrying the captain-driven mark (bin/fm-driver.sh): the record's
+#     driver_since and driver_by, and the typing detector's last evidence
+#     (state/<id>.captain-typed, bin/fm-captain-typed.sh), each null when absent.
+#     A structured-home summary lists its marked tasks, working or not, as
+#     captain_driven[] ({id,since,by,typed_at}) beside active_children, so a
+#     parent can tag them.
 #     endpoint.exists is the cheap local backend endpoint-presence read.
 #     endpoint.agent_alive is populated for local secondmates only, where it is
 #     useful return-channel supervision data; remote secondmates use "unknown"
@@ -764,6 +771,20 @@ task_json_lines() {
     projects=$(meta_value "$meta" projects)
     spawn_gen=$(meta_value "$meta" spawn_gen)
     branch=$(meta_value "$meta" branch)
+    # The captain-driven mark (bin/fm-driver.sh): the task record's three
+    # driver lines, plus the typing detector's last evidence (the mtime of
+    # state/<id>.captain-typed, read live because the evidence is not part of
+    # the captured record). Unmarked tasks carry driver:null.
+    driver_json=null
+    if [ "$(meta_value "$meta" driver)" = captain ]; then
+      driver_json=$(jq -n \
+        --arg since "$(meta_value "$meta" driver_since)" \
+        --arg by "$(meta_value "$meta" driver_by)" \
+        --arg typed "$(fm_driver_typed_epoch "$STATE" "$id" 2>/dev/null || true)" '
+        {since:(if ($since | test("^[0-9]+$")) then ($since | tonumber) else null end),
+         by:(if $by == "" then null else $by end),
+         typed_at:(if ($typed | test("^[0-9]+$")) then ($typed | tonumber) else null end)}') || driver_json=null
+    fi
     remote_host=$(meta_value "$meta" remote_host)
     remote_root=$(meta_value "$meta" remote_root)
     if [ -n "$remote_host" ]; then
@@ -887,10 +908,12 @@ task_json_lines() {
       --argjson pending_decision "$(bool_json "$pending_decision")" \
       --argjson blocked_event "$(bool_json "$blocked_event")" \
       --argjson report_present "$(bool_json "$report_present")" \
+      --argjson driver "$driver_json" \
       '{
         id:$id,
         kind:$kind,
         harness:($harness // ""),
+        driver:$driver,
         mode:($mode // ""),
         yolo:($yolo // ""),
         branch:($branch | if . == "" then null else . end),
@@ -1018,6 +1041,8 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
             report_path:((.report_path // null) | if . == null then null else trunc(500) end),
             local_note:((.local_note // null) | if . == null then null else trunc(120) end),completion} ]
        | sort_by([(.completion.date // ""), .id]) | reverse) as $landed_all
+    | ([ $tasks[] | select(.driver != null)
+         | {id,since:.driver.since,by:.driver.by,typed_at:.driver.typed_at} ]) as $driven_all
     | ([ $tasks[] | select(.current_state.state == "unknown") ]) as $unknown_children
     | ([ $owned_in_flight[]
          | select(.requires_child_metadata)
@@ -1111,6 +1136,7 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
         invalidity:$invalidity,
         state:$state,
         active_children:$active_all[:$child_n],
+        captain_driven:$driven_all[:$child_n],
         decisions_open:$decisions_all[:$decisions_n],
         holds:$holds_all[:$queued_n],
         queued:([$queued_all[] | {id:(.id | trunc(120)),title:(.title | trunc(120)),
@@ -1143,6 +1169,7 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
         },
         omitted:[
           (if ($active_all | length) > $child_n then {surface:"active_children",count:(($active_all | length) - $child_n)} else empty end),
+          (if ($driven_all | length) > $child_n then {surface:"captain_driven",count:(($driven_all | length) - $child_n)} else empty end),
           (if ($decisions_all | length) > $decisions_n then {surface:"decisions_open",count:(($decisions_all | length) - $decisions_n)} else empty end),
           (if ($queued_all | length) > $queued_n then {surface:"queued",count:(($queued_all | length) - $queued_n)} else empty end),
           (if ($tasks | length) > $child_n then {surface:"endpoints",count:(($tasks | length) - $child_n)} else empty end),
@@ -1890,6 +1917,7 @@ secondmate_current_json() {  # <parent-tasks-json-file> <output-file>
            trust:(if $summary_valid then "complete" else "partial-structured" end),parent_event_role:"historical-only"},
          freshness:{status:$summary_freshness,observed_at:$observed,age_seconds:$summary_age},
          active_children:$summary.active_children,
+         captain_driven:($summary.captain_driven // []),
          decisions_open:$summary.decisions_open,holds:$summary.holds,queued:$summary.queued,
          contributions:($summary.contributions // null),
          landed:$summary.landed,endpoints:$summary.endpoints,counts:$summary.counts,omitted:$summary.omitted,

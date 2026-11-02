@@ -11,6 +11,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Task windows and worker tools | [Runtime backend](#runtime-backend-configbackend--fm_backend) and [harness support](#harness-support) |
 | Worker permissions, accounts, or environment | [Codex approval review](#codex-automatic-approval-review), [Claude permission mode](#claude-permission-mode-configclaude-permission-mode), [Codex permission mode](#codex-permission-mode-configcodex-permission-mode), [persistent managed-policy failover](#persistent-managed-policy-failover), [worker account pin](#worker-account-pin-configclaude-account-configpi-account), [worker tool exclusions](#worker-tool-exclusions-configcrew-exclude-tools), [worker launch environment](#worker-launch-environment-configlaunch-env-allowlist), and its [Orca environment source](#orca-environment-source-configlaunch-env-tmux-session) |
 | Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), and [startup memory budget](#startup-memory-budget-configstartup-memory-budget) |
+| Crews the captain works with directly | [Captain-driven crews](#captain-driven-crews-driver-in-the-task-record) |
 | Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [parked-wait wake gate](#parked-wait-wake-gate-configparked-wake-gate-off), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), and [Calm preference](#calm-preference-configcalm) |
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) and [context rollover](#context-rollover-configrollover-live-configrollover-crew-live-configrollover-off-configrollover) |
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
@@ -620,6 +621,8 @@ Task meta records `backend=` only for a non-default backend; an absent `backend=
 
 - A tern task additionally records `tern_session_id=`, `tern_tab_id=`, and `tern_block_id=`.
 - An hc task additionally records `hc_session=` and `hc_terminal=`, with `window=<hc_session>:<hc_terminal>`.
+
+- A captain-driven task additionally records `driver=captain`, `driver_since=<epoch>`, and `driver_by=<captain|leader|spawn|crew>`; see [Captain-driven crews](#captain-driven-crews-driver-in-the-task-record).
 
 ### Task selectors
 
@@ -1671,6 +1674,41 @@ When the file is absent, worker launches do not add a board address and retain t
 Malformed or unreadable values refuse the launch before the worker starts.
 The address selects the existing shared server; it does not authorize starting or stopping the server, and the Lavish startup crash remains a vendor-tool concern.
 
+## Captain-driven crews (driver= in the task record)
+
+Some crews the captain works with directly, in their own windows, and the supervisors should not stand between them.
+`bin/fm-driver.sh` marks such a crew with three lines in `state/<id>.meta`: `driver=captain`, `driver_since=<epoch>`, and `driver_by=<captain|leader|spawn|crew>`.
+Without the mark the supervisors drive the crew, as always; there is no third value.
+The record survives a relaunch and a context rollover, because `bin/fm-spawn.sh` keeps every key it does not own, and teardown removes it with the rest of the record.
+`bin/fm-driver.sh set|clear|show|list` owns writing it and its header owns the exit codes: `set` and `clear` rewrite the record under its lock through the atomic task-record transition, and the supervision branch may do neither.
+
+### Who sets and clears the mark
+
+The captain's word, a spawn request that says the captain works with the crew, or a leader reading the crew's own report that the captain typed to it set the mark, and `--by` records which.
+Only the captain's word, or the end of the task, clears it.
+Nothing clears a mark by time: a marked crew the captain has left for seven days is shown on the Bearings board as idle for the captain to decide.
+The generated brief tells every crew to append `working [key=captain-driven]` the first time a turn in its window is not a Firstmate doorbell, and to wait in that window without raising a decision the captain can already see; the generated secondmate charter carries the leader's half.
+
+### What the mark changes
+
+| Where | With the mark |
+| --- | --- |
+| Drain | `bin/fm-wake-drain.sh` prints a CAPTAIN-DRIVEN CREWS section on every drain while any crew is marked, with the rule for handling them, and keeps a marked crew's routine outcomes in a separate no-relay block; a captain outcome for one is tagged so main relays only a failure, a lost window, or a credential need. |
+| Supervision session | `.pi/extensions/lib/fm-branch-dispatch.ts` appends a CAPTAIN-DRIVEN TASKS line to each wake while any crew is marked: report them routine, and captain only for a failure, a lost window, or a credential need, while an unmarked home's wake text is unchanged. |
+| Watcher | `bin/fm-classify-lib.sh` reads a marked crew's idle states as parked, so its bare turn-ends are absorbed and its idle-pane rechecks take the long cadence through the parked-wait gate instead of waking anyone, and `bin/fm-watch.sh` ages that wait from the captain's last engagement, never from its status log, while a failed crew, a window that is gone or unreachable, and a harness state that cannot be read still surface. |
+| Rollover | `bin/fm-rollover.sh` skips a marked crew while the captain has engaged it within the last day. |
+| Teardown | `bin/fm-teardown.sh` refuses a marked crew, and `--check` reports that refusal, unless main passes the captain's word as `--captain-released`; `--force` does not lift the refusal, the supervision branch cannot pass the flag, and the flag does not authorize discarding unlanded work. |
+| Bearings | `driver` on each fleet snapshot task, `captain_driven[]` on a secondmate home summary and on the bearings projection, and "you drive this" on the Underway row; a marked crew's waiting state never enters Captain's Call, only a real captain hold does. |
+| Parent channel | Unchanged: the done, failed, ready, merged, and final lines the scripts publish stay as they are. |
+
+### Evidence from the captain's typing
+
+On a Claude crewmate or scout, `bin/fm-spawn.sh` wires `bin/fm-captain-typed.sh` as a second `UserPromptSubmit` hook command.
+It touches `state/<id>.captain-typed` when the prompt is not Firstmate's own input, and does nothing else: it never marks or clears a crew and never wakes anyone.
+The file's mtime feeds the one-day bounds below and the drain's CAPTAIN-DRIVEN PROPOSED line, which names unmarked crews the captain typed to, or whose own status log reports it, within the last day; a leader reads it and decides.
+A harness with no prompt-submit hook leaves no typing evidence, which reads as unknown, so its crews rely on the crew's own report.
+`FM_DRIVER_ENGAGED_SECS` (default 86400) is the one definition of "within the last day" shared by the watcher recheck, the rollover skip, and the proposals.
+
 ## Home brief include (config/brief-include.md)
 
 The optional local, gitignored `config/brief-include.md` adds standing worker instructions to every ship and scout brief.
@@ -1679,6 +1717,7 @@ When the file exists, `bin/fm-brief.sh` appends its text verbatim as the scaffol
 
 An absent or blank file changes nothing, while a present path that is not a readable regular file, or text carrying its own `Delivery contract: mode=` line, stops the scaffold before anything is written.
 The text is static and never executed or expanded; secondmate charters never take it, and the file is local to each home rather than part of secondmate inherited configuration.
+The generated brief already carries the captain-driven session rule ([Captain-driven crews](#captain-driven-crews-driver-in-the-task-record)), so a home include does not need to repeat it.
 
 `bin/fm-brief.sh`'s header owns the placement rule and its safety argument.
 

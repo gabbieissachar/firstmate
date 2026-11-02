@@ -179,6 +179,46 @@ test_dispatch_entry_scopes_rows_and_renders_the_away_tail() {
 }
 
 
+# The supervision session loads no home memory, so the captain-driven mark reaches
+# it as a tail line on the wake itself: named tasks, the verdict rule that
+# narrows the prompt's own rules for them, and what still reaches the captain.
+# Unmarked homes keep the exact wake text they always had, and the away record's
+# read-back stays the last thing in the message.
+test_wake_prompt_names_the_captain_driven_tasks() {
+  local home state plain marked away
+  home="$TMP_ROOT/wake-tail"
+  state="$home/state"
+  mkdir -p "$state"
+  printf 'project=demo\nwindow=fm-demo\n' > "$state/demo.meta"
+  plain=$(printf 'signal: demo.status\n' | FM_HOME="$home" node "$DISPATCH" wake-prompt --report 'the bin/fm-branch-report.sh command')
+  assert_not_contains "$plain" "CAPTAIN-DRIVEN TASKS" "an unmarked home's wake prompt must carry no captain-driven line"
+
+  printf 'project=demo\nwindow=fm-lane\ndriver=captain\ndriver_since=1793000000\ndriver_by=captain\n' > "$state/lane.meta"
+  printf 'project=demo\nwindow=fm-docs\ndriver=captain\n' > "$state/docs.meta"
+  printf 'project=demo\nwindow=fm-old\ndriver=captain\ndriver=leader\n' > "$state/old.meta"
+  ln -s "$state/lane.meta" "$state/link.meta"
+  marked=$(printf 'signal: demo.status\n' | FM_HOME="$home" node "$DISPATCH" wake-prompt --report 'the bin/fm-branch-report.sh command')
+  assert_contains "$marked" "finish with the bin/fm-branch-report.sh command.
+
+CAPTAIN-DRIVEN TASKS: docs, lane. The captain works with these crews directly in their own windows" \
+    "a marked home's wake prompt must name its tasks sorted, after the report surface and with the symlinked and cleared records left out"
+  assert_contains "$marked" "report verdict captain only for a failure, a window that is gone, or a needed credential" "the line must name the three things that still reach the captain"
+  assert_contains "$marked" "narrows the verdict rules in your prompt for these tasks only" "the line must say it narrows the prompt's rules for the named tasks only"
+  assert_contains "$marked" "bin/fm-teardown.sh refuses it without the captain's word" "the line must say the supervision session cannot clean a marked crew up"
+  assert_not_contains "$marked" "old," "a record whose last driver line is not captain must not be named"
+  assert_equals "${plain%$'\n'}" "${marked%%$'\n\n'CAPTAIN-DRIVEN TASKS*}" "the marked prompt is the unmarked one plus the tail line"
+
+  printf 'Away posture (recorded):\n  your words (verbatim):\n    merge nothing\n' > "$home/readback"
+  away=$(printf 'signal: demo.status\n' | FM_HOME="$home" node "$DISPATCH" wake-prompt --report 'the bin/fm-branch-report.sh command' --away --readback-file "$home/readback")
+  [ "$(printf '%s\n' "$away" | grep -n 'CAPTAIN-DRIVEN TASKS' | cut -d: -f1)" -lt "$(printf '%s\n' "$away" | grep -n 'POSTURE: AWAY' | cut -d: -f1)" ] \
+    || fail "the captain-driven line must come before the away tail"
+  case "$away" in
+    *"    merge nothing") ;;
+    *) fail "the away record's read-back must stay the last thing in the message: $away" ;;
+  esac
+  pass "wake prompt: marked crews are named in a tail line before the away tail, and an unmarked home's prompt is unchanged"
+}
+
 # --- host loop ----------------------------------------------------------------
 
 
@@ -220,6 +260,47 @@ test_branch_outcomes_only_on_a_host_home_off_pi() {
   pass "drain: BRANCH OUTCOMES runs on a Claude home by default and on another primary with the file, never with off, and never on Pi"
 }
 
+
+# A crew the captain works with directly (bin/fm-driver.sh): a captain outcome for
+# it still reaches main, tagged so main relays only a failure, a lost window, or a
+# credential need; its routine outcomes leave the ordinary routine list and get a
+# block of their own that asks for no relay. Other tasks are listed as before.
+test_branch_outcomes_tag_captain_driven_crews_and_keep_their_routine_outcomes_apart() {
+  local home drained
+  home="$TMP_ROOT/drain-driven"
+  mkdir -p "$home/state" "$home/config"
+  : > "$home/config/supervision-host"
+  printf 'project=demo\nwindow=fm-lane\ndriver=captain\ndriver_since=1793000000\ndriver_by=captain\n' > "$home/state/lane.meta"
+  printf 'project=demo\nwindow=fm-plain\n' > "$home/state/plain.meta"
+  FM_HOME="$home" "$ROOT/bin/fm-branch-outcome.sh" append --task lane --verdict routine --summary 'lane draft saved' >/dev/null || fail "fixture: routine lane outcome"
+  FM_HOME="$home" "$ROOT/bin/fm-branch-outcome.sh" append --task plain --verdict routine --summary 'plain crew rebased' >/dev/null || fail "fixture: routine plain outcome"
+  FM_HOME="$home" "$ROOT/bin/fm-branch-outcome.sh" append --task lane --verdict captain --summary 'lane window is gone' >/dev/null || fail "fixture: captain lane outcome"
+  FM_HOME="$home" "$ROOT/bin/fm-branch-outcome.sh" append --task plain --verdict captain --summary 'plain PR is ready' >/dev/null || fail "fixture: captain plain outcome"
+
+  drained=$(FM_HOME="$home" "$FAKE_CLAUDE" -c '"$0" 2>&1' "$ROOT/bin/fm-wake-drain.sh")
+  assert_contains "$drained" "[seq 3, captain-driven crew: relay only a failure, a lost window or a credential need, recorded 0m ago] lane: lane window is gone" \
+    "a captain outcome for a marked crew must carry the relay rule"
+  assert_contains "$drained" "[seq 4, recorded 0m ago] plain: plain PR is ready" "a captain outcome for an unmarked crew must read as before"
+  assert_not_contains "$drained" "plain: plain PR is ready (captain-driven" "the tag must not leak onto an unmarked crew"
+  assert_contains "$drained" "BRANCH OUTCOMES, ROUTINE (handled by the supervision session since your last drain; for your awareness, nothing to acknowledge):
+[seq 2] plain: plain crew rebased" "an unmarked crew's routine outcome stays in the ordinary routine block"
+  assert_not_contains "$drained" "ROUTINE (handled by the supervision session since your last drain; for your awareness, nothing to acknowledge):
+[seq 2] plain: plain crew rebased
+[seq 1]" "the marked crew's routine outcome must not join the ordinary routine block"
+  assert_contains "$drained" "BRANCH OUTCOMES, CAPTAIN-DRIVEN CREWS (routine outcomes for crews the captain works with directly; no relay: nothing to tell the captain and nothing to acknowledge):
+[seq 1] lane: lane draft saved" "a marked crew's routine outcome gets its own no-relay block"
+  FM_HOME="$home" "$ROOT/bin/fm-branch-outcome.sh" mark-processed --through 4 >/dev/null 2>&1 || fail "main's acknowledgement was refused"
+  drained=$(FM_HOME="$home" "$FAKE_CLAUDE" -c '"$0" 2>&1' "$ROOT/bin/fm-wake-drain.sh")
+  assert_not_contains "$drained" "BRANCH OUTCOMES" "the routine outcomes are shown once, and an acknowledged store presents nothing"
+
+  # With no mark anywhere the section is exactly what it was.
+  printf 'project=demo\nwindow=fm-lane\n' > "$home/state/lane.meta"
+  FM_HOME="$home" "$ROOT/bin/fm-branch-outcome.sh" append --task lane --verdict routine --summary 'lane draft saved again' >/dev/null || fail "fixture: routine lane outcome 5"
+  drained=$(FM_HOME="$home" "$FAKE_CLAUDE" -c '"$0" 2>&1' "$ROOT/bin/fm-wake-drain.sh")
+  assert_contains "$drained" "[seq 5] lane: lane draft saved again" "a cleared mark returns the crew's routine outcomes to the ordinary list"
+  assert_not_contains "$drained" "CAPTAIN-DRIVEN" "an unmarked home's drain names no captain-driven crew"
+  pass "drain: a marked crew's captain outcomes carry the relay rule and its routine outcomes stay in a no-relay block of their own"
+}
 
 # A fresh captain outcome is never hidden behind older routine outcomes: the
 # captain rows come first whatever the routine backlog, the newest routine
@@ -608,8 +689,10 @@ fm_test_run \
   test_report_surface_enforces_actor_turn_and_scope \
   test_report_after_the_return_is_queued_for_main \
   test_dispatch_entry_scopes_rows_and_renders_the_away_tail \
+  test_wake_prompt_names_the_captain_driven_tasks \
   test_branch_outcomes_only_on_a_host_home_off_pi \
   test_branch_outcomes_put_captain_first_and_collapse_routine_overflow \
+  test_branch_outcomes_tag_captain_driven_crews_and_keep_their_routine_outcomes_apart \
   test_branch_outcomes_collapse_repeated_captain_outcomes_per_task \
   test_branch_outcomes_present_a_long_away_window_once \
   test_branch_outcomes_budgets_count_bytes \

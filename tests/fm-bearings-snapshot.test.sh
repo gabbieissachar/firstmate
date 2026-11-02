@@ -1081,6 +1081,65 @@ test_default_is_bounded_and_local_only() {
   pass "default output is bounded, local-only, and marks omitted surfaces"
 }
 
+# Crews the captain works with directly (bin/fm-driver.sh): the canonical snapshot
+# carries each task's driver object, a secondmate home summary lists its marked
+# tasks, and the bearings projection tags the Underway row "you drive this" and
+# lists every marked crew in captain_driven[] with its idle days. A marked crew's
+# waiting state never becomes a captain call, and an unmarked fleet projects
+# exactly as before.
+test_captain_driven_crews_are_tagged_and_never_become_captain_calls() {
+  local home fakebin mate json toon canon now since
+  home=$(make_home driven); write_fixture "$home"
+  fakebin=$(make_fakebin "$home")
+  mate=$(fixture_mate_home "$home")
+  now=1783792800
+  since=$((now - 10 * 86400))
+
+  json=$(run "$home" "$fakebin" --json)
+  printf '%s' "$json" | jq -e 'has("captain_driven") | not' >/dev/null \
+    || fail "an unmarked fleet must project no captain_driven list"
+  printf '%s' "$json" | jq -e '[.in_flight[].doing | select(startswith("you drive this"))] | length == 0' >/dev/null \
+    || fail "an unmarked fleet must tag no Underway row"
+
+  # Marked: a working main crew the captain typed to an hour ago, an idle main crew
+  # last typed to ten days ago, and an idle child of the secondmate home.
+  printf 'driver=captain\ndriver_since=%s\ndriver_by=captain\n' "$since" >> "$home/state/ship-task.meta"
+  : > "$home/state/ship-task.captain-typed"
+  fm_touch_epoch $((now - 3600)) "$home/state/ship-task.captain-typed"
+  printf 'driver=captain\ndriver_since=%s\ndriver_by=crew\n' "$since" >> "$home/state/external-wait.meta"
+  printf 'needs-decision [key=pick]: choose the route\n' >> "$home/state/ship-task.status"
+  printf 'driver=captain\ndriver_since=%s\ndriver_by=leader\n' "$since" >> "$mate/state/mate.meta"
+
+  canon=$(PATH="$fakebin:$PATH" FM_HOME="$home" FM_SNAPSHOT_NOW=2026-07-11T18:00:00Z "$ROOT/bin/fm-fleet-snapshot.sh" --json)
+  printf '%s' "$canon" | jq -e --argjson since "$since" '
+    (.tasks[] | select(.id == "ship-task") | .driver.since == $since and .driver.by == "captain" and (.driver.typed_at | type) == "number")
+    and ((.tasks[] | select(.id == "scout-x") | .driver) == null)
+  ' >/dev/null || fail "the canonical snapshot must carry each task's driver object, and null for an unmarked task: $(printf '%s' "$canon" | jq -c '[.tasks[] | {id, driver}]')"
+
+  json=$(run "$home" "$fakebin" --json)
+  printf '%s' "$json" | jq -e '
+    ([.captain_driven[] | select(.id == "ship-task")][0]) as $a
+    | ([.captain_driven[] | select(.id == "external-wait")][0]) as $b
+    | ([.captain_driven[] | select(.id == "mate/mate")][0]) as $c
+    | ($a.owner == "(main)" and $a.idle_days == 0 and $a.by == "captain")
+      and ($b.idle_days == 10 and $b.by == "crew")
+      and ($c.owner == "mate" and $c.idle_days == 10 and $c.by == "leader")
+  ' >/dev/null || fail "captain_driven must list main and secondmate-home crews with their idle days: $(printf '%s' "$json" | jq -c '.captain_driven')"
+  printf '%s' "$json" | jq -e '
+    (.in_flight[] | select(.id == "ship-task") | .doing | startswith("you drive this: "))
+    and (.in_flight[] | select(.id == "external-wait") | .doing | startswith("you drive this, idle 10 days: "))
+    and ([.in_flight[] | select(.id == "scout-x") | .doing | startswith("you drive this")] | any | not)
+  ' >/dev/null || fail "Underway rows must carry the tag, name a week of silence, and leave unmarked crews alone: $(printf '%s' "$json" | jq -c '[.in_flight[] | {id, doing}]')"
+  printf '%s' "$json" | jq -e '
+    ([.decisions_open[] | select(.id == "ship-task" or .id == "external-wait" or .id == "mate/mate")] | length) == 0
+  ' >/dev/null || fail "a marked crew's waiting state must never become a captain call: $(printf '%s' "$json" | jq -c '.decisions_open')"
+
+  toon=$(run "$home" "$fakebin")
+  assert_contains "$toon" 'captain_driven[3]{id,owner,since,by,idle_days}:' "the TOON projection must carry the captain_driven table"
+  assert_contains "$toon" 'you drive this' "the TOON projection must carry the tag"
+  pass "bearings: marked crews are tagged and listed with idle days from the main home and a secondmate home, and never become captain calls"
+}
+
 test_toon_json_parity() {
   local home fakebin toon json keys k
   home=$(make_home parity); write_fixture "$home"
@@ -3379,6 +3438,7 @@ fm_test_run \
   test_registry_unavailability_and_bounds_are_explicit \
   test_current_landed_baseline_is_repeatable_and_prior_report_independent \
   test_default_is_bounded_and_local_only \
+  test_captain_driven_crews_are_tagged_and_never_become_captain_calls \
   test_toon_json_parity \
   test_landed_includes_secondmate_home_merges \
   test_landed_accepts_only_kind_owned_delivery_artifacts \

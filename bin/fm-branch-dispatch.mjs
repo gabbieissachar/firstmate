@@ -34,7 +34,9 @@
 //     feed adds nothing, and a feed that cannot be read exits 3 with no
 //     prompt, so the host hands the wake to main. --away appends the away tail with the
 //     record read-back from <path>; a missing or empty read-back prints the
-//     tail's fixed unavailable notice instead.
+//     tail's fixed unavailable notice instead. While any crew carries the
+//     captain-driven mark (bin/fm-driver.sh), a CAPTAIN-DRIVEN TASKS line names
+//     them just before the away tail; with none marked the prompt is unchanged.
 //
 // The state directory is FM_STATE_OVERRIDE, else $FM_HOME/state, else the
 // repository's own state/. Exit 0 on success, 2 on invalid use, 3 when a
@@ -125,7 +127,8 @@ if (command === "scope") {
     }
   }
   const tail = away ? dispatch.awayPostureTailFor(readOptional(readbackFile)) : "";
-  process.stdout.write(`${dispatch.branchWakePrompt(message, report, tail, mirror)}\n`);
+  const drivenTail = dispatch.captainDrivenTailFor(dispatch.captainDrivenTasks(stateDir()));
+  process.stdout.write(`${dispatch.branchWakePrompt(message, report, tail, mirror, drivenTail)}\n`);
 } else {
   usage();
 }

@@ -51,6 +51,17 @@
 # date keep their input order after dated gates. The synthetic (return-catchup)
 # posture row is reserved ahead of that ordering and bound so it always surfaces.
 #
+# Captain-driven crews (bin/fm-driver.sh) are crews the captain works with
+# directly in their own windows. An Underway row for one opens its `doing` with
+# "you drive this" (and ", idle N days" from seven days of silence), and
+# captain_driven[] - present only while a crew is marked, from the main home and
+# from every readable secondmate home - lists each with owner, since, by, and
+# idle_days, including crews that are idle and so are not Underway rows. The
+# digest never moves a marked crew's waiting, parked, or ready-to-land state into
+# Captain's Call; only a real captain hold in decisions_open is the captain's
+# call. A marked crew idle for seven days is a line for the captain to decide,
+# because nothing takes a crew back by time.
+#
 # Main-home inventory validity comes from the canonical snapshot's main_inventory
 # object (orphan structured in-flight without meta, unstructured current rows).
 # Bearings never invents Underway rows from backlog-only ids; it discloses those
@@ -389,6 +400,22 @@ MODEL=$(printf '%s' "$SNAP" | jq \
       elif length > $n then (if $n == 1 then "…" else (.[:($n - 1)] + "…") end)
       else . end;
   def live_captain_call: .hold_bucket == "live";
+  # The captain-driven mark (bin/fm-driver.sh), projected from the driver
+  # objects of the canonical snapshot. idle_days counts from the later of the
+  # last time the captain typed to the crew (the detector evidence) and the mark
+  # itself; null when neither is known. A marked row says so in plain words where
+  # it is read, and a week of silence is named, because nothing takes a marked
+  # crew back by time.
+  def driver_idle_days($driver):
+    ([($driver.typed_at // 0), ($driver.since // 0)] | max) as $last
+    | if $last > 0 then ((($now | fromdateiso8601) - $last) / 86400 | floor) else null end;
+  def drive_doing($driver):
+    if $driver == null then .
+    else (driver_idle_days($driver)) as $idle
+      | ((if $idle != null and $idle >= 7 then "you drive this, idle \($idle) days"
+          else "you drive this" end) as $tag
+         | if . == "" then $tag else "\($tag): \(.)" end)
+    end;
   def projected_deferred_hold:
     .hold_bucket != null and .hold_bucket != "live";
   def bounded_blocker_note($n):
@@ -509,8 +536,10 @@ MODEL=$(printf '%s' "$SNAP" | jq \
         repo:(.backlog.repo // .project // null),
         name:((.backlog.title // "") as $name
               | (if ($name | test("[^[:space:]]")) then $name else .id end) | trunc(70)),
-        doing: ((.current_state.detail // "") as $d
-                | (if $d != "" then $d else (.hints.last_event_text // "") end) | trunc(90))
+        doing: (. as $t
+                | ((.current_state.detail // "") as $d
+                   | (if $d != "" then $d else (.hints.last_event_text // "") end))
+                | drive_doing($t.driver) | trunc(90))
       } ]
      + [ $secondmate_views[] as $m
          | $m.active_children[]?
@@ -521,7 +550,15 @@ MODEL=$(printf '%s' "$SNAP" | jq \
             name:((.name // "") as $name
                   | (if (($name | type) == "string" and ($name | test("[^[:space:]]")))
                      then $name else ($m.id + "/" + .id) end) | trunc(70)),
-            doing:((.doing // .state) | trunc(90))} ]) as $in_flight_all
+            doing:(. as $c
+                   | (([($m.captain_driven // [])[] | select(.id == $c.id)] | .[0]) as $driver
+                      | ((.doing // .state) | drive_doing($driver) | trunc(90))))} ]) as $in_flight_all
+  | ([ .tasks[] | select(.kind != "secondmate" and .driver != null)
+       | {id, owner:"(main)", since:.driver.since, by:.driver.by,
+          idle_days:driver_idle_days(.driver)} ]
+     + [ $secondmate_views[] as $m | ($m.captain_driven // [])[]
+         | {id:($m.id + "/" + .id), owner:$m.id, since:.since, by:.by,
+            idle_days:driver_idle_days(.)} ]) as $driven_all
   | ([ .backlog.records[]
          | . as $record
          | select(.structured and .hold_bucket != null)
@@ -652,6 +689,9 @@ MODEL=$(printf '%s' "$SNAP" | jq \
   | . + (if ($unhealthy_all | length) > 0 then
            {unhealthy_endpoints:(if $all_unhealthy == 1 then $unhealthy_all else $unhealthy_all[:$unhealthy_n] end)}
          else {} end)
+  | . + (if ($driven_all | length) > 0 then
+           {captain_driven:(if $all_in_flight == 1 then $driven_all else $driven_all[:$in_flight_n] end)}
+         else {} end)
   | . + (if $include_prs == 1 then {candidate_prs:$candidate_prs} else {} end)
   | . + (if $f_bodies then {bodies:[ $snap.backlog.records[] | select(.structured and (.state == "queued" or .state == "done")) | {id, body:((.body_excerpt // .raw // "-") | trunc(200))} ]} else {} end)
   | . + (if $f_paths then {paths:[ $snap.tasks[] | {id, worktree:(.paths.worktree.path // "-"), home:(.paths.home.path // "-"), status:.paths.status_log.path, report:.paths.report.path} ]} else {} end)
@@ -672,6 +712,7 @@ MODEL=$(printf '%s' "$SNAP" | jq \
         ((($snap.main_inventory.unstructured_current_count // 0)) as $n
          | if $n > 0 then {surface:("main unstructured current backlog row(s): \($n)"), reveal:"inspect main data/backlog.md In flight and Queued free-form rows"} else empty end),
         (if $all_in_flight == 0 and ($in_flight_all | length) > $in_flight_n then {surface:("in_flight showing \($in_flight_n) of \($in_flight_all | length)"), reveal:"--all-in-flight"} else empty end),
+        (if $all_in_flight == 0 and ($driven_all | length) > $in_flight_n then {surface:("captain_driven showing \($in_flight_n) of \($driven_all | length)"), reveal:"--all-in-flight"} else empty end),
         (($snap.secondmate_current.records // [])[] as $m
          | ([($m.omitted // [])[] | select(.surface == "active_children") | .count] | add // 0) as $n
          | if $n > 0 then {surface:("secondmate " + $m.id + " active children omitted by snapshot bound: \($n)"), reveal:"raise FM_SNAPSHOT_SECONDMATE_CHILDREN"} else empty end),

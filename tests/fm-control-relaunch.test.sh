@@ -475,6 +475,7 @@ test_relaunch_preserves_durable_task_metadata() {
   {
     printf '%s\n' 'x_request=request-19'
     printf '%s\n' 'decisions_reviewed=1'
+    printf '%s\n' 'driver=captain' 'driver_since=1793000000' 'driver_by=captain'
     printf '%s\n' 'pr=https://github.com/example/repo/pull/19'
     printf '%s\n' 'pr_head=0123456789012345678901234567890123456789'
   } >> "$dir/home/state/rl19.meta"
@@ -497,6 +498,12 @@ test_relaunch_preserves_durable_task_metadata() {
     || fail "the task X request must survive relaunch"
   [ "$(meta_field "$dir" rl19 decisions_reviewed)" = 1 ] \
     || fail "the task decision state must survive relaunch"
+  [ "$(meta_field "$dir" rl19 driver)" = captain ] \
+    || fail "the captain-driven mark must survive relaunch"
+  [ "$(meta_field "$dir" rl19 driver_since)" = 1793000000 ] \
+    || fail "the captain-driven mark's stamp must survive relaunch"
+  [ "$(meta_field "$dir" rl19 driver_by)" = captain ] \
+    || fail "the captain-driven mark's setter must survive relaunch"
   fm_pr_poll_artifacts_valid "$dir/home/state" rl19 "$ROOT/bin/fm-pr-poll.sh" \
     || fail "relaunch must keep an armed PR poll authenticated"
   pass "fm-control relaunch: an armed PR poll survives replacement launch publication"

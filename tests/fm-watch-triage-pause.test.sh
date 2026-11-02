@@ -128,6 +128,126 @@ test_nonterminal_stale_paused_absorbed_then_resurfaced() {
   pass "a declared pause is absorbed on first sight, then re-surfaced as a recheck past the threshold, never wedge-escalated"
 }
 
+# --- a captain-driven crew's idle pane is parked by the mark ------------------
+# bin/fm-driver.sh marks a crew the captain works with directly, and every
+# exchange with the captain ends a turn and leaves an idle pane. Without the mark
+# such a pane is a possible wedge that surfaces at once (the first test in this
+# file); with it the pane is parked: absorbed on first sight with no wake and no
+# wedge timer, its bookkeeping surviving later polls, and rechecked only once the
+# captain has left the crew for a day. A failure or a lost window still surfaces.
+driven_stale_case() {  # <name> <crew-state-line> [extra meta lines...]
+  local name=$1 crew_state=$2 dir state key sig
+  shift 2
+  dir=$(make_case "$name"); state="$dir/state"
+  DRIVEN_WINDOW="test:fm-driven"
+  DRIVEN_KEY=$(printf '%s' "$DRIVEN_WINDOW" | tr ':/.' '___')
+  printf 'idle prompt, waiting for the captain' > "$dir/pane.txt"
+  printf 'window=%s\nkind=ship\ndriver=captain\ndriver_by=captain\n' "$DRIVEN_WINDOW" > "$state/driven.meta"
+  for sig in "$@"; do printf '%s\n' "$sig" >> "$state/driven.meta"; done
+  printf 'working: implementing\n' > "$state/driven.status"
+  sig=$(seen_sig "$state/driven.status"); printf '%s' "$sig" > "$state/.seen-driven_status"
+  key=$DRIVEN_KEY
+  printf '%s' "$(hash_text "idle prompt, waiting for the captain")" > "$state/.hash-$key"
+  printf '1\n' > "$state/.count-$key"
+  export FM_FAKE_CREW_STATE=$crew_state
+  DRIVEN_DIR=$dir
+}
+
+test_captain_driven_idle_pane_is_parked_not_surfaced() {
+  local dir state fakebin out pid key pane_hash i reads_after_first reads_after_third
+  driven_stale_case driven-idle-parked 'state: unknown · source: none · no current-state source available' "driver_since=$(date +%s)"
+  dir=$DRIVEN_DIR; state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"; key=$DRIVEN_KEY
+  pane_hash=$(hash_text "idle prompt, waiting for the captain")
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$DRIVEN_WINDOW" FM_FAKE_TMUX_CAPTURE="$dir/pane.txt" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=zsh FM_FAKE_CREW_STATE_LOG="$dir/crew-state.log" \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 FM_STALE_ESCALATE_SECS=999 "$WATCH" > "$out" &
+  pid=$!
+  # Three whole polls: the mark must hold across them, not only on first sight,
+  # and the costly crew-state read must not repeat on every poll of a parked window.
+  for i in 1 2 3; do
+    if ! wait_poll_cycle "$state" "$pid"; then
+      reap "$pid"; fail "watcher exited for a marked crew's idle pane (should park it) on poll $i: $(cat "$out")"
+    fi
+    [ "$i" -ne 1 ] || reads_after_first=$(wc -l < "$dir/crew-state.log" 2>/dev/null | tr -d ' ')
+  done
+  reads_after_third=$(wc -l < "$dir/crew-state.log" 2>/dev/null | tr -d ' ')
+  [ "${reads_after_first:-0}" -ge 1 ] || fail "the first sight must read the crew's state at least once"
+  [ "$reads_after_third" = "$reads_after_first" ] \
+    || fail "a parked marked window re-read the crew state on later polls ($reads_after_first reads after poll 1, $reads_after_third after poll 3)"
+  [ ! -s "$out" ] || fail "a marked crew's idle pane printed a wake reason: $(cat "$out")"
+  [ ! -s "$state/.wake-queue" ] || fail "a marked crew's idle pane enqueued a wake"
+  [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" = "$pane_hash" ] || fail "the stale suppressor was not advanced when the pane was parked"
+  [ -e "$state/.paused-$key" ] || fail "the parked flag was not recorded, or a later poll cleared it"
+  [ ! -e "$state/.stale-since-$key" ] || fail "a parked marked crew must not start the wedge timer"
+  reap "$pid"
+  pass "a marked crew's idle pane is parked on first sight and stays parked across polls, with no wake and no wedge timer"
+}
+
+test_captain_driven_failure_and_lost_window_still_surface() {
+  local dir state fakebin out drain_out pid crew_state n=0
+  for crew_state in \
+    'state: failed · source: run-step · run failed' \
+    'state: unknown · source: none · backend target gone: test:fm-driven'; do
+    n=$((n + 1))
+    driven_stale_case "driven-idle-surfaces-$n" "$crew_state" "driver_since=$(date +%s)"
+    dir=$DRIVEN_DIR; state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"; drain_out="$dir/drain.out"
+    PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$DRIVEN_WINDOW" FM_FAKE_TMUX_CAPTURE="$dir/pane.txt" \
+      FM_FAKE_TMUX_CURRENT_COMMAND=zsh \
+      FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_POLL=1 FM_SIGNAL_GRACE=1 \
+      FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+    pid=$!
+    wait_for_exit "$pid" 100 || fail "watcher did not surface a marked crew whose state is '$crew_state': $(cat "$state/.watch-triage.log" 2>/dev/null)"
+    grep -Fx "stale: $DRIVEN_WINDOW" "$out" >/dev/null || fail "the marked crew's surfaced stale was not printed for '$crew_state': $(cat "$out")"
+    FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || fail "drain after the surfaced stale failed"
+    grep "$(printf '\tstale\t')" "$drain_out" | grep -F "$DRIVEN_WINDOW" >/dev/null || fail "the surfaced stale was not queued for '$crew_state'"
+  done
+  pass "a marked crew that failed, or whose window is gone, still surfaces at once"
+}
+
+test_captain_driven_recheck_waits_for_a_day_of_silence() {
+  local dir state fakebin out drain_out pid back
+  back=$(( $(date +%s) - 3600 ))
+  # The captain typed to the crew just now: not due, whatever the age of its log.
+  driven_stale_case driven-recheck-engaged 'state: working · source: status-log · working: implementing' "driver_since=$back"
+  dir=$DRIVEN_DIR; state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"
+  if [ "$(uname)" = Darwin ]; then touch -mt "$(date -r "$back" '+%Y%m%d%H%M.%S')" "$state/driven.status"
+  else touch -m -d "@$back" "$state/driven.status"; fi
+  sig=$(seen_sig "$state/driven.status"); printf '%s' "$sig" > "$state/.seen-driven_status"
+  touch "$state/driven.captain-typed"
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$DRIVEN_WINDOW" FM_FAKE_TMUX_CAPTURE="$dir/pane.txt" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=zsh FM_DRIVER_ENGAGED_SECS=1800 FM_PAUSE_RESURFACE_SECS=240 \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  if ! wait_poll_cycle "$state" "$pid"; then
+    reap "$pid"; fail "watcher exited for a marked crew the captain just typed to (should stay parked): $(cat "$out")"
+  fi
+  [ ! -s "$out" ] || fail "a recently engaged marked crew was rechecked: $(cat "$out")"
+  [ ! -s "$state/.wake-queue" ] || fail "a recently engaged marked crew enqueued a recheck"
+  reap "$pid"
+
+  # No typing for longer than the bound, and a log older than it: one recheck, named for what it is.
+  driven_stale_case driven-recheck-silent 'state: working · source: status-log · working: implementing' "driver_since=$back"
+  dir=$DRIVEN_DIR; state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"; drain_out="$dir/drain.out"
+  if [ "$(uname)" = Darwin ]; then touch -mt "$(date -r "$back" '+%Y%m%d%H%M.%S')" "$state/driven.status"
+  else touch -m -d "@$back" "$state/driven.status"; fi
+  sig=$(seen_sig "$state/driven.status"); printf '%s' "$sig" > "$state/.seen-driven_status"
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$DRIVEN_WINDOW" FM_FAKE_TMUX_CAPTURE="$dir/pane.txt" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=zsh FM_DRIVER_ENGAGED_SECS=1800 FM_PAUSE_RESURFACE_SECS=240 \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_POLL=1 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  wait_for_exit "$pid" 100 || fail "watcher did not recheck a marked crew the captain left for longer than the bound"
+  grep -F "stale: $DRIVEN_WINDOW" "$out" >/dev/null || fail "the recheck did not print a stale wake"
+  grep -F "captain-driven" "$out" >/dev/null || fail "the recheck was not worded as a captain-driven one: $(cat "$out")"
+  grep -F "possible wedge" "$out" >/dev/null && fail "a marked crew's recheck was mislabeled a possible wedge"
+  [ ! -e "$state/.stale-since-$DRIVEN_KEY" ] || fail "a marked crew's recheck must not use the wedge timer"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || fail "drain after the recheck failed"
+  grep "$(printf '\tstale\t')" "$drain_out" | grep -F "$DRIVEN_WINDOW" >/dev/null || fail "the recheck was not queued"
+  pass "a marked crew is rechecked only after the captain has left it past the bound, and the recheck names itself and never claims a wedge"
+}
+
 # Own background work is a declared wait using the same existing paused verb.
 # This intentionally keeps the first-sight alert, then uses the long cadence.
 # The backend/current-state fixtures are not live-harness evidence.
@@ -1750,6 +1870,9 @@ fm_test_run \
   test_required_captain_hold_tests_fail_without_tasks_axi \
   test_nonterminal_stale_not_working_surfaced \
   test_nonterminal_stale_paused_absorbed_then_resurfaced \
+  test_captain_driven_idle_pane_is_parked_not_surfaced \
+  test_captain_driven_failure_and_lost_window_still_surface \
+  test_captain_driven_recheck_waits_for_a_day_of_silence \
   test_exited_declared_pause_is_bounded_but_live_gate_surfaces \
   test_own_work_wait_keeps_first_alert_then_long_cadence \
   test_absorbed_replacement_wait_does_not_inherit_the_old_throttle \

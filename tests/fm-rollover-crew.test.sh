@@ -368,6 +368,41 @@ test_ship_mid_pipeline_and_finished_worker() {
   pass "refuses a ship mid-pipeline and a worker whose task is over"
 }
 
+# A captain-driven crew (bin/fm-driver.sh) is in conversation with the captain,
+# and a roll would interrupt it: it is skipped while the captain engaged it (typed
+# to it, or marked it) within the last day, and judged like any other worker after.
+test_captain_driven_worker_is_skipped_while_the_captain_is_engaged() {
+  local dir id now typed
+  dir=$(new_case driven)
+  id=$(cat "$dir/id")
+  now=$(date +%s)
+  rollover "$dir" check "$id" >/dev/null || fail "fixture: the worker should be eligible before it is marked"
+
+  printf 'driver=captain\ndriver_since=%s\ndriver_by=captain\n' "$now" >> "$dir/home/state/$id.meta"
+  expect_refusal "$dir" "it is captain-driven and the captain engaged it within the last day, so a roll would interrupt that conversation" \
+    "a freshly marked worker must not roll"
+
+  # The mark is old, and the captain last typed to the crew two days ago.
+  fm_write_meta "$dir/home/state/$id.meta" \
+    "window=fmses:fm-$id" "endpoint_task_id=$id" "worktree=$(cat "$dir/fake/cwd")" "project=$dir/proj" \
+    "harness=claude" "kind=ship" "mode=no-mistakes" "yolo=off" "branch=task-$id" \
+    "model=default" "effort=default" "spawn_gen=s$((now - 3600)).1.1" \
+    "driver=captain" "driver_since=$((now - 259200))" "driver_by=captain"
+  typed="$dir/home/state/$id.captain-typed"
+  : > "$typed"
+  fm_touch_epoch $((now - 172800)) "$typed"
+  rollover "$dir" check "$id" >/dev/null || fail "a marked worker the captain left two days ago should be eligible"
+
+  touch "$typed"
+  expect_refusal "$dir" "it is captain-driven and the captain engaged it within the last day" "typing within the day must hold the roll"
+  fm_write_meta "$dir/home/state/$id.meta" \
+    "window=fmses:fm-$id" "endpoint_task_id=$id" "worktree=$(cat "$dir/fake/cwd")" "project=$dir/proj" \
+    "harness=claude" "kind=ship" "mode=no-mistakes" "yolo=off" "branch=task-$id" \
+    "model=default" "effort=default" "spawn_gen=s$((now - 3600)).1.1"
+  rollover "$dir" check "$id" >/dev/null || fail "a cleared mark must stop holding the roll even with typing evidence on file"
+  pass "a captain-driven worker is not rolled while the captain engaged it within the last day, and rolls like any other afterwards"
+}
+
 test_scout_with_unwritten_report_is_held_and_told() {
   local dir id audit
   dir=$(new_case report scout)
@@ -617,6 +652,7 @@ test_eligible_at_the_worker_threshold
 test_same_refusals_as_the_secondmate_path
 test_background_tasks_no_longer_block_eligibility
 test_ship_mid_pipeline_and_finished_worker
+test_captain_driven_worker_is_skipped_while_the_captain_is_engaged
 test_scout_with_unwritten_report_is_held_and_told
 test_worker_live_switch_is_separate
 test_no_answer_means_no_restart

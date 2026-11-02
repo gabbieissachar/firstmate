@@ -45,6 +45,10 @@
 #        read immediately: bin/fm-control.sh relaunch interrupts a busy agent,
 #        so never-mid-turn is this caller's job.
 #
+# A captain-driven crew (bin/fm-driver.sh) is skipped while the captain has
+# engaged it within the last day, because a roll would interrupt that
+# conversation; judge_scope owns the check.
+#
 # Scope: Claude second mates, crewmates, and scouts of this home, and the
 # primary (below). A secondmate home's own session (its parent rolls it),
 # other harnesses (Pi and Codex are deferred), and remote second mates (their
@@ -220,6 +224,8 @@ esac
 . "$SCRIPT_DIR/fm-task-inbox-lib.sh"
 # shellcheck source=bin/fm-secondmate-restart-lib.sh
 . "$SCRIPT_DIR/fm-secondmate-restart-lib.sh"
+# shellcheck source=bin/fm-driver-lib.sh
+. "$SCRIPT_DIR/fm-driver-lib.sh"
 
 IDLE_WAIT=${FM_ROLLOVER_IDLE_WAIT:-600}
 VERIFY_WAIT=${FM_ROLLOVER_VERIFY_WAIT:-1200}
@@ -497,6 +503,14 @@ judge_scope() {  # <id>
     fi
     RV_DIR=$RV_HOME
     return 0
+  fi
+  # A captain-driven crew (bin/fm-driver.sh) is in conversation with the
+  # captain, and a roll asks it to write everything down and restarts it, which
+  # would interrupt that conversation. It is left alone while the captain has
+  # engaged it - typed to it (bin/fm-captain-typed.sh) or marked it - within
+  # fm_driver_engaged_secs, a day unless FM_DRIVER_ENGAGED_SECS says otherwise.
+  if fm_driver_marked "$STATE" "$id" && fm_driver_engaged_within "$STATE" "$id" "$(fm_driver_engaged_secs)"; then
+    rv ineligible "it is captain-driven and the captain engaged it within the last day, so a roll would interrupt that conversation"; return 1
   fi
   wt=$(fm_meta_get "$meta" worktree)
   if [ -z "$wt" ] || [ ! -d "$wt" ]; then

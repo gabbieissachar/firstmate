@@ -2764,6 +2764,7 @@ busy_stream_snapshot_current() {  # <task> <observed snapshot>
 # no declaring verb left on the log, keeps the external-wait wording it always had.
 handle_paused_stale() {  # <window> <task> <hash>
   local win=$1 task=$2 h=$3 key statusf mtime age detail reason declaration last until now min_age parked
+  local driven=0 engaged
   key=$(window_key "$win")
   printf '%s' "$h" > "$STATE/.stale-$key"
   : > "$STATE/.paused-$key"
@@ -2773,11 +2774,25 @@ handle_paused_stale() {  # <window> <task> <hash>
   mtime=$(stat_mtime "$statusf")
   case "$mtime" in ''|*[!0-9]*) mtime=$(date +%s) ;; esac
   now=$(date +%s)
-  age=$(( now - mtime ))
   last=$(status_declared_wait_line "$statusf")
+  # A captain-driven crew with no declared wait idles between exchanges with the
+  # captain. What ages it is the captain's last engagement (the typing detector's
+  # evidence, or the mark itself), never the status log, which such a crew
+  # appends to rarely, and it is rechecked only once the captain has left it for
+  # a day (fm_driver_engaged_secs) and then only through the parked-wait gate.
+  if ! status_is_paused_or_captain_held "$last" && crew_is_captain_driven "$task"; then
+    driven=1
+    engaged=$(fm_driver_engaged_epoch "$STATE" "$task" 2>/dev/null) || engaged=
+    case "$engaged" in ''|*[!0-9]*) ;; *) [ "$engaged" -le "$mtime" ] || mtime=$engaged ;; esac
+  fi
+  age=$(( now - mtime ))
   min_age=$PAUSE_RESURFACE_SECS
   declaration="declared:$(fm_wake_signal_sig "$statusf" || true)"
-  if status_is_captain_held "$last"; then
+  if [ "$driven" -eq 1 ]; then
+    min_age=$(fm_driver_engaged_secs)
+    detail="captain-driven, idle"
+    reason="captain-driven, the captain last engaged ${age}s ago - the captain works with this crew directly, rechecked on a long cadence not a wedge; nothing to do unless its window is gone"
+  elif status_is_captain_held "$last"; then
     if away_record_present; then
       triage_log "absorbed stale (captain-held, never rechecked while the away-posture record exists): $win"
       return 0
@@ -2804,7 +2819,7 @@ handle_paused_stale() {  # <window> <task> <hash>
     reason="paused ${age}s, awaiting external - declared pause, rechecked on a long cadence not a wedge; confirm the wait still holds"
   fi
   parked=
-  parked_wait_line "$last" && parked=$task
+  if [ "$driven" -eq 1 ] || parked_wait_line "$last"; then parked=$task; fi
   resurface_absorbed "$win" "$STATE/.paused-resurfaced-$key" "$age" "stale: $win ($reason)" \
     "$declaration" "$min_age" "$parked" || return 0
   triage_log "absorbed stale ($detail, age ${age}s): $win"
@@ -2958,6 +2973,28 @@ clear_pause_tracking() {  # <window-key>
 pause_state_class() {  # <window> <task>
   local win=$1 task=$2 key last recheck_file class agent_alive kind
   key=$(window_key "$win")
+  # A captain-driven crew (bin/fm-driver.sh) is parked by the mark itself,
+  # declared wait or not: crew_absorb_class reads `paused` for it whenever it is
+  # idle and neither failed nor gone, and that verdict is final here. Anything
+  # else - a failure, a lost window, an unreadable state - falls through to the
+  # ordinary reading below, which surfaces it exactly as for any other crew.
+  # The crew-state read is the costly one (it may make a bounded no-mistakes
+  # call), so a parked window is read again only once per STALE_ESCALATE_SECS,
+  # the way a declared wait is below; a failure reaches the watcher as a status
+  # event in between, and a lost window as a failed capture.
+  if crew_is_captain_driven "$task"; then
+    recheck_file="$STATE/.paused-rechecked-$key"
+    if [ -e "$STATE/.paused-$key" ] && [ "$(age_of "$recheck_file")" -lt "$STALE_ESCALATE_SECS" ]; then
+      printf 'paused'
+      return
+    fi
+    class=$(crew_absorb_class "$task")
+    case "$class" in
+      working) rm -f "$recheck_file"; printf 'working'; return ;;
+      paused) date +%s > "$recheck_file"; printf 'paused'; return ;;
+    esac
+    rm -f "$recheck_file"
+  fi
   last=$(status_declared_wait_line "$STATE/$task.status")
   recheck_file="$STATE/.paused-rechecked-$key"
   if ! status_is_paused_or_captain_held "$last"; then
@@ -4607,7 +4644,11 @@ EOF
     [ -z "$task" ] || inbox_steer_check "$w" "$task"
     key=$(window_key "$w")
     last=$(status_declared_wait_line "$STATE/$task.status")
-    if ! status_is_paused_or_captain_held "$last" && [ -e "$STATE/.paused-$key" ]; then
+    # A captain-driven crew's idle-window bookkeeping (handle_paused_stale) is
+    # held by the mark the way a declared wait holds it, so it is not cleared
+    # here on every poll for want of a declaration.
+    if ! status_is_paused_or_captain_held "$last" && [ -e "$STATE/.paused-$key" ] \
+      && ! crew_is_captain_driven "$task"; then
       clear_pause_tracking "$key"
     fi
     # An idle secondmate endpoint is healthy by design, so a mate is admitted to

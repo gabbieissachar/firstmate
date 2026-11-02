@@ -444,7 +444,7 @@ run_claude_hook() {  # <settings.json> <hook-event>
 }
 
 test_claude_hooks_semantic_lifecycle() {
-  local rec id=busy-cl-1 out state settings
+  local rec id=busy-cl-1 out state settings typed_cmd
   rec=$(make_spawn_case claude-lifecycle claude "$id")
   read_case_record "$rec"
   out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$id" "$PROJ_DIR")
@@ -469,6 +469,23 @@ test_claude_hooks_semantic_lifecycle() {
   run_claude_hook "$settings" UserPromptSubmit || fail "UserPromptSubmit hook command failed"
   out=$(classify claude "$id" "$state")
   [ "$out" = "busy claude-hook" ] || fail "UserPromptSubmit must classify 'busy claude-hook', got '$out'"
+
+  # The typing detector (bin/fm-captain-typed.sh) is the second UserPromptSubmit
+  # command. It prints nothing, touches only the evidence file, and ignores
+  # Firstmate's own steering doorbell.
+  typed_cmd=$(jq -r '.hooks.UserPromptSubmit[0].hooks[1].command' "$settings")
+  [ -n "$typed_cmd" ] && [ "$typed_cmd" != null ] || fail "a claude crew must carry the typing detector as its second UserPromptSubmit command"
+  jq -e '.hooks.UserPromptSubmit[0].hooks[0].command | contains("fm-busy-event.sh")' "$settings" >/dev/null \
+    || fail "the busy hook must stay the first UserPromptSubmit command"
+  assert_absent "$state/$id.captain-typed" "no typing evidence exists before the captain types"
+  # shellcheck disable=SC2016  # the doorbell's "$FM_TASK_INBOX" is literal text
+  out=$(printf '{"prompt":": Firstmate instruction waiting: list \\"$FM_TASK_INBOX\\"/*.msg"}' | sh -c "$typed_cmd" 2>&1) \
+    || fail "the typing detector command failed on a doorbell"
+  assert_absent "$state/$id.captain-typed" "the steering doorbell must not count as the captain typing"
+  out=$(printf '{"prompt":"how is the sweep going?"}' | sh -c "$typed_cmd" 2>&1) \
+    || fail "the typing detector command failed on a typed prompt"
+  [ -z "$out" ] || fail "the typing detector must print nothing, because a hook's output joins the conversation, got '$out'"
+  assert_present "$state/$id.captain-typed" "a typed prompt must leave typing evidence"
 
   run_claude_hook "$settings" StopFailure || fail "StopFailure hook command failed"
   out=$(classify claude "$id" "$state")
@@ -969,6 +986,9 @@ test_secondmate_claude_spawn_leaves_local_settings_untouched() {
   jq -e '.hooks.UserPromptSubmit and .feedbackDrafts == "off"' \
     "$state/$id.claude-settings.json" >/dev/null \
     || fail "busy hooks were not written to the state settings file"
+  jq -e '(.hooks.UserPromptSubmit | length) == 1 and (.hooks.UserPromptSubmit[0].hooks | length) == 1' \
+    "$state/$id.claude-settings.json" >/dev/null \
+    || fail "a secondmate is a home the captain talks to, so it must get no typing detector hook"
   pass "a claude secondmate spawn leaves an existing settings.local.json untouched"
 }
 

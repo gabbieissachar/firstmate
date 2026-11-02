@@ -5,7 +5,10 @@
 # informational status lines, latest captain-facing statuses not covered by a
 # newer branch outcome, OPEN DECISIONS, captain-call record divergence, and on
 # a supervision-host home the supervision session's new and unprocessed
-# outcomes (BRANCH OUTCOMES), then assert liveness.
+# outcomes (BRANCH OUTCOMES), then assert liveness. While any crew carries the
+# captain-driven mark (bin/fm-driver.sh), a CAPTAIN-DRIVEN CREWS section names
+# them with the rule for handling them, and BRANCH OUTCOMES keeps their routine
+# outcomes in a separate no-relay block.
 #
 # Keep sequence-bound row consumption independent from generation-bound episode
 # retirement; docs/watcher-continuity.md owns the recovery contract.
@@ -49,6 +52,8 @@ SCRIPT_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd
 . "$SCRIPT_DIR/fm-supervision-engine-lib.sh"
 # shellcheck source=bin/fm-afk-contract.sh
 . "$SCRIPT_DIR/fm-afk-contract.sh"
+# shellcheck source=bin/fm-driver-lib.sh
+. "$SCRIPT_DIR/fm-driver-lib.sh"
 
 DRAIN_TMP=
 DRAIN_VIEW_TMP=
@@ -593,6 +598,71 @@ EOF
   printf 'RECORD DIVERGENCE: reconcile each one - record the captain'"'"'s own words with bin/fm-captain-hold.sh answer <task> --decision-file <path>, or re-open the status decision when that resolution was not the captain'"'"'s word.\n' || return 1
 }
 
+# Print CAPTAIN-DRIVEN CREWS: every crew whose task record carries the
+# captain-driven mark (bin/fm-driver.sh), with the rule for handling them. It
+# prints on every drain, because the actor that handles a notice reads the rule
+# where it is already looking instead of remembering it, and the supervision
+# session, which loads no memory of its own, gets the same rule on its wake
+# message (.pi/extensions/lib/fm-branch-dispatch.ts owns that tail line). The
+# rule is deliberately the whole of what a mark changes for the model: the
+# captain works with these crews in their own windows, so nothing about their
+# questions, drafts, progress or waiting states goes up, nothing the captain says
+# there is forwarded in, and only a failure, a lost window or a credential need
+# is the captain's to hear. The facts the scripts publish on the parent channel
+# are not the model's to suppress and stay as they are. A second line,
+# CAPTAIN-DRIVEN PROPOSED, names unmarked crews the typing detector
+# (bin/fm-captain-typed.sh) saw the captain type to within the last day: it is
+# evidence offered for a leader to read, and nothing here ever marks a crew.
+# Bounded and silent: nothing prints while no crew is marked or proposed, which
+# is the common case.
+print_captain_driven_section() {
+  local id since by stamp item output='' used=0 shown=0 omitted=0 bytes global_bytes=1500
+  local proposed='' proposed_output='' proposed_used=0 proposed_omitted=0 marked_ids proposed_ids
+  marked_ids=$(fm_driver_marked_ids "$STATE")
+  proposed_ids=$(fm_driver_proposed_ids "$STATE")
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    since=$(fm_driver_get "$STATE" "$id" driver_since)
+    by=$(fm_driver_get "$STATE" "$id" driver_by)
+    stamp=
+    case "$since" in
+      ''|*[!0-9]*) ;;
+      *) stamp=$(date -u -r "$since" +%Y-%m-%d 2>/dev/null || date -u -d "@$since" +%Y-%m-%d 2>/dev/null) || stamp= ;;
+    esac
+    item="$id (since ${stamp:-unknown}, by ${by:-unknown})"
+    bytes=$(( ${#item} + 2 ))
+    if [ $((used + bytes)) -gt "$global_bytes" ]; then
+      omitted=$((omitted + 1))
+      continue
+    fi
+    output="${output:+$output, }$item"
+    used=$((used + bytes))
+    shown=$((shown + 1))
+  done <<EOF
+$marked_ids
+EOF
+  if [ "$shown" -gt 0 ] || [ "$omitted" -gt 0 ]; then
+    [ "$omitted" -eq 0 ] || output="$output, and $omitted more (bin/fm-driver.sh list names them all)"
+    printf 'CAPTAIN-DRIVEN CREWS (the captain works with these crews directly in their own windows: read them for context and answer when asked, but do not relay their questions, drafts, progress or waiting states, do not forward answers into them, acknowledge their outcomes without comment, and tell the captain only of a failure, a window that is gone or a credential need; landing and teardown wait for the captain'"'"'s word): %s\n' "$output" || return 1
+  fi
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    bytes=$(( ${#id} + 2 ))
+    if [ $((proposed_used + bytes)) -gt "$global_bytes" ]; then
+      proposed_omitted=$((proposed_omitted + 1))
+      continue
+    fi
+    proposed_output="${proposed_output:+$proposed_output, }$id"
+    proposed_used=$((proposed_used + bytes))
+    proposed=1
+  done <<EOF
+$proposed_ids
+EOF
+  [ -n "$proposed" ] || return 0
+  [ "$proposed_omitted" -eq 0 ] || proposed_output="$proposed_output, and $proposed_omitted more (bin/fm-driver.sh list --proposed names them all)"
+  printf 'CAPTAIN-DRIVEN PROPOSED (the captain typed to these unmarked crews within the last day; this is evidence, not a mark - mark one with bin/fm-driver.sh set <id> --by leader only when the captain works with it directly): %s\n' "$proposed_output" || return 1
+}
+
 # Print BRANCH OUTCOMES: what the supervision host's session recorded since
 # main last drained (docs/supervision-host.md "Captain outcomes"). Off Pi this
 # presentation is what the Pi branch's transcript entries are. It runs only for
@@ -636,7 +706,7 @@ EOF
 print_branch_outcomes_section() {
   local config rows through captain routine line seq task task_line target i
   local text='' used=0 shown=0 held=0 bytes item_bytes=600 captain_bytes=4000 routine_bytes=2000
-  local routine_lines='' routine_count=0 routine_shown=0
+  local driven_json driven
   local -a captain_tasks=() captain_lines=() captain_line_bytes=()
   [ "$ACTOR" = main ] || return 0
   config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config}
@@ -652,14 +722,22 @@ print_branch_outcomes_section() {
     return 1
   fi
   [ -n "$rows" ] || return 0
+  # The crews the captain works with directly (bin/fm-driver.sh): a captain
+  # outcome for one still reaches main, tagged so main relays only what the mark
+  # leaves the captain's to hear, and its routine outcomes go in a block of
+  # their own that asks for no relay.
+  driven_json=$(fm_driver_marked_ids "$STATE" | jq -R . | jq -sc .) || driven_json='[]'
+  [ -n "$driven_json" ] || driven_json='[]'
   if ! through=$(printf '%s\n' "$rows" | jq -s 'map(select(.unread) | .seq) | max // 0' 2>/dev/null) \
-    || ! captain=$(printf '%s\n' "$rows" | jq -rs '
+    || ! captain=$(printf '%s\n' "$rows" | jq -rs --argjson driven "$driven_json" '
       map(select(.verdict == "captain")) | sort_by(.seq)
       | reduce .[] as $r ({count: {}, lines: []};
           .count[$r.task] += 1
-          | .lines += ["\($r.seq)\t\($r.task)\t[seq \($r.seq)\(if .count[$r.task] > 1 then ", newest of \(.count[$r.task]) for this task" else "" end), recorded \($r.recordedAgo) ago] \($r.task): \($r.summary | gsub("[\t\n\r]"; " "))"])
+          | .lines += ["\($r.seq)\t\($r.task)\t[seq \($r.seq)\(if .count[$r.task] > 1 then ", newest of \(.count[$r.task]) for this task" else "" end)\(if ($driven | index($r.task)) != null then ", captain-driven crew: relay only a failure, a lost window or a credential need" else "" end), recorded \($r.recordedAgo) ago] \($r.task): \($r.summary | gsub("[\t\n\r]"; " "))"])
       | .lines[]' 2>/dev/null) \
-    || ! routine=$(printf '%s\n' "$rows" | jq -rs 'map(select(.unread and .verdict == "routine" and .silent != true)) | sort_by(.seq) | reverse | .[]
+    || ! routine=$(printf '%s\n' "$rows" | jq -rs --argjson driven "$driven_json" 'map(select(.unread and .verdict == "routine" and .silent != true and (. as $r | ($driven | index($r.task)) == null))) | sort_by(.seq) | reverse | .[]
+      | "[seq \(.seq)] \(.task): \(.summary | gsub("[\t\n\r]"; " "))"' 2>/dev/null) \
+    || ! driven=$(printf '%s\n' "$rows" | jq -rs --argjson driven "$driven_json" 'map(select(.unread and .verdict == "routine" and .silent != true and (. as $r | ($driven | index($r.task)) != null))) | sort_by(.seq) | reverse | .[]
       | "[seq \(.seq)] \(.task): \(.summary | gsub("[\t\n\r]"; " "))"' 2>/dev/null) \
     || case "$through" in ''|*[!0-9]*) true ;; *) false ;; esac; then
     printf 'BRANCH OUTCOMES SKIPPED: the outcome store could not be projected safely; nothing was marked read, so these outcomes are presented again on the next drain.\n' >&2
@@ -704,32 +782,21 @@ ROWS
 "
   fi
 
-  used=0
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    routine_count=$((routine_count + 1))
-  done <<ROWS
-$routine
-ROWS
-  # Newest first against the cap, printed oldest first.
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    cap_outcome_line "$line" $((item_bytes - 1))
-    bytes=$(( OUTCOME_LINE_BYTES + 1 ))
-    [ $((used + bytes)) -le "$routine_bytes" ] || break
-    routine_lines="$OUTCOME_LINE
-$routine_lines"
-    used=$((used + bytes))
-    routine_shown=$((routine_shown + 1))
-  done <<ROWS
-$routine
-ROWS
-  if [ "$routine_count" -gt 0 ]; then
+  format_routine_block "$routine" "$item_bytes" "$routine_bytes"
+  if [ "$ROUTINE_COUNT" -gt 0 ]; then
     text="${text}BRANCH OUTCOMES, ROUTINE (handled by the supervision session since your last drain; for your awareness, nothing to acknowledge):
 "
-    [ "$routine_shown" -eq "$routine_count" ] || text="${text}($((routine_count - routine_shown)) earlier routine outcome(s) not shown; bin/fm-branch-outcome.sh list keeps them)
+    [ "$ROUTINE_SHOWN" -eq "$ROUTINE_COUNT" ] || text="${text}($((ROUTINE_COUNT - ROUTINE_SHOWN)) earlier routine outcome(s) not shown; bin/fm-branch-outcome.sh list keeps them)
 "
-    text="$text$routine_lines"
+    text="$text$ROUTINE_LINES"
+  fi
+  format_routine_block "$driven" "$item_bytes" 1200
+  if [ "$ROUTINE_COUNT" -gt 0 ]; then
+    text="${text}BRANCH OUTCOMES, CAPTAIN-DRIVEN CREWS (routine outcomes for crews the captain works with directly; no relay: nothing to tell the captain and nothing to acknowledge):
+"
+    [ "$ROUTINE_SHOWN" -eq "$ROUTINE_COUNT" ] || text="${text}($((ROUTINE_COUNT - ROUTINE_SHOWN)) earlier captain-driven outcome(s) not shown; bin/fm-branch-outcome.sh list keeps them)
+"
+    text="$text$ROUTINE_LINES"
   fi
   if [ -n "$text" ]; then
     printf '%s' "$text" || return 1
@@ -739,6 +806,33 @@ ROWS
     printf 'BRANCH OUTCOMES: the store could not record this presentation, so these outcomes are presented again on the next drain and an acknowledgement above is refused until then.\n' >&2
     return 1
   fi
+}
+
+# One routine block of BRANCH OUTCOMES: <rows> are newest first, one per line.
+# Sets ROUTINE_COUNT (every row), ROUTINE_SHOWN (the newest that fit the byte
+# budget) and ROUTINE_LINES (those, printed oldest first).
+format_routine_block() {  # <rows> <item-max-bytes> <block-budget-bytes>
+  local rows=$1 item_bytes=$2 budget=$3 line bytes used=0
+  ROUTINE_COUNT=0 ROUTINE_SHOWN=0 ROUTINE_LINES=''
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    ROUTINE_COUNT=$((ROUTINE_COUNT + 1))
+  done <<ROWS
+$rows
+ROWS
+  # Newest first against the cap, printed oldest first.
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    cap_outcome_line "$line" $((item_bytes - 1))
+    bytes=$(( OUTCOME_LINE_BYTES + 1 ))
+    [ $((used + bytes)) -le "$budget" ] || break
+    ROUTINE_LINES="$OUTCOME_LINE
+$ROUTINE_LINES"
+    used=$((used + bytes))
+    ROUTINE_SHOWN=$((ROUTINE_SHOWN + 1))
+  done <<ROWS
+$rows
+ROWS
 }
 
 # BRANCH OUTCOMES' per-item cut: the shared digest marker in place of the
@@ -779,7 +873,8 @@ print_status_sections() {
     print_unread_status_section "$snapshot" \
       && print_status_outcome_backstop_section "$snapshot" \
       && print_open_decisions_section "$snapshot" \
-      && print_record_divergence_section
+      && print_record_divergence_section \
+      && print_captain_driven_section
   } > "$prepared"; then
     rm -f -- "$prepared"
     return 1

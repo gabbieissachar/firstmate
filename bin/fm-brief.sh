@@ -505,6 +505,67 @@ if [ -e "$CONFIG/wait-no-turns" ]; then
   WAIT_BLOCK="$WAIT_SECTION"$'\n\n'
 fi
 
+# How a crewmate or scout behaves once the captain works with it directly. The
+# mark that tells the supervisors the same thing (bin/fm-driver.sh, `driver=captain`
+# in the task record) is set by firstmate, so the crew's part is to report once,
+# answer in its own window, and wait there without raising a decision the captain
+# can already see. A turn is told from a doorbell by its constant text (the
+# steering doorbell, bin/fm-task-inbox-lib.sh; the operational-input doorbell,
+# bin/fm-operational-input.sh), so nothing here needs the detector. Every kind
+# gets the same text but for the one sentence on when to report done.
+captain_driven_block() {  # <ship|scout>
+  local done_line
+  # shellcheck disable=SC2016  # the backticks are literal brief text
+  case "$1" in
+    scout) done_line='For a scout, append `done` only when the report exists and the captain has nothing more to ask here.' ;;
+    *) done_line='For a ship, append `done` only when the branch is ready.' ;;
+  esac
+  cat <<EOF
+# Captain-driven sessions
+A turn in your window that is not a Firstmate doorbell line (a line starting \`: Firstmate instruction waiting\` or \`: Firstmate operational input waiting\`) and not a system notice was typed by the captain.
+After the first such turn, or when your instructions say the captain works with you directly, this session is captain-driven.
+Append \`working [key=captain-driven] [at=<epoch>]: the captain works with this session directly\` once, before your next wait, so firstmate marks you.
+Answer the captain in this window.
+The captain's answers here are authoritative, and nobody relays them to you or asks the captain anything for you.
+A doorbell steer is information from firstmate.
+If it conflicts with what the captain told you here, follow the captain and say so in one status line.
+When you wait for the captain, append one \`$PAUSED_VERB [at=<epoch>]: waiting for the captain in this window\` and stop.
+Do not use \`needs-decision\` or \`blocked\` for a question the captain can already see in this window, and do not repeat the line.
+Run to the final output and report once.
+$done_line
+Do not exit, clean up or close this window; the captain ends the session.
+EOF
+}
+
+# The charter section a leader reads about crews the captain works with
+# directly. bin/fm-driver.sh owns the mark and docs/configuration.md "Captain-driven
+# crews" owns what it changes; this is the leader's half, in the charter because a
+# leader acts on it from memory between drains. A home's own paragraph about which
+# of its crews are usually driven stays in that home's private charter text.
+IFS= read -r -d '' CAPTAIN_DRIVEN_CHARTER <<'EOF' || true
+# Crews the captain works with directly
+The captain works with some of your crews directly, in their own windows, and with you about the rest.
+A crew is captain-driven when `bin/fm-driver.sh show <task>` says so.
+Mark a crew with `bin/fm-driver.sh set <task>` when the captain says the captain will work with it, when the captain's request says live, with me, teach, grill or design with me, or when the crew reports that the captain typed to it: its `working [key=captain-driven]` line, or a CAPTAIN-DRIVEN PROPOSED line in your drain.
+Say so in one line on the parent channel when you mark one.
+Only the captain's word, or the end of the task, clears the mark.
+For a captain-driven crew:
+- Do not relay its questions, drafts, progress or waiting state to the captain, and do not forward the captain's answers into it.
+  Pass a message in only when the captain asks you to, and say so in the steer.
+- Acknowledge its outcome notices as routine and say nothing.
+  Do not ask the captain anything on its behalf.
+- Its idle window is not stuck.
+  Send no recovery steer, no relaunch and no context rollover while the captain has typed to it within a day.
+  A window that is gone is still yours to report in one line, because nobody can answer in a window that does not exist.
+- Keep reading it: its window, status lines, commits and `data/<task>/` files, so you stay aware of the domain and can answer "what is it doing?".
+  Read only; write nothing to it.
+- Land when the captain says land and do not ask.
+  Tear it down only when the captain says the session is finished: `bin/fm-teardown.sh` refuses it without `--captain-released`.
+- The facts your machinery publishes on the parent channel stay as they are: done, failed, PR ready, merged and the final line.
+  Add no commentary to them.
+EOF
+CAPTAIN_DRIVEN_CHARTER=${CAPTAIN_DRIVEN_CHARTER%$'\n'}
+
 if [ "$KIND" = secondmate ]; then
 SECONDMATE_PROJECTS=""
 idx=1
@@ -552,6 +613,8 @@ Nobody reads this chat: the captain and the main firstmate see only what is appe
 That file is your parent channel, and in this home it IS the captain: every sentence you would say to the captain, and every outcome the local AGENTS.md tells a firstmate to bring to the captain, is one appended line there, never chat.
 Your own machinery publishes the durable facts about your crew's work for you (\`bin/fm-parent-channel-lib.sh\`): a child's terminal done or failed line with its note and PR on every supervision poll, a PR-ready line when you register a PR, a task you hold for the captain and its answer, a merge, and a child's final line at cleanup all reach the parent channel from the scripts that record them, whether or not you append anything.
 What only you can append is judgement: the answer to a marked request below, a recommendation or caveat on a delivered outcome, a blocker or failure of your own, and anything else you would otherwise say to the captain.
+
+$CAPTAIN_DRIVEN_CHARTER
 
 # Requests from the main firstmate
 You are a firstmate in your own home, so an incoming message reaches you in your own chat.
@@ -740,6 +803,8 @@ $SHARED_NO_CD_RULE
 
 $WAIT_BLOCK$INBOX_SECTION
 
+$(captain_driven_block scout)
+
 # Definition of done
 Write your findings to \`$DATA/$ID/report.md\`.
 The report must stand alone: what you did, what you found, the evidence (commands run, output, file:line references), and what you recommend.
@@ -824,6 +889,8 @@ $SHARED_INFRA_RULE
 $SHARED_NO_CD_RULE
 
 $WAIT_BLOCK$INBOX_SECTION
+
+$(captain_driven_block ship)
 
 # Project memory
 A project's \`AGENTS.md\` or \`CLAUDE.md\` is loaded into every agent session in that project, so edit it only to correct information that is factually wrong - including information your own change made wrong - and never to add knowledge because it is missing.

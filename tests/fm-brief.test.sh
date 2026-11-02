@@ -1164,6 +1164,72 @@ ROWS
   pass "fm-brief.sh: scout Lavish hosting follows the bootstrap lavish-axi floor"
 }
 
+# The captain-driven rule (bin/fm-driver.sh): every crew brief teaches the crew
+# how to behave once the captain works with it directly, and the secondmate
+# charter carries the leader's half. A ship and a scout differ only in when they
+# report done; the pause verb follows the home's override; no sentence addresses
+# the captain in the second person or gendered pronouns.
+# shellcheck disable=SC2016  # the backticks in the patterns are literal brief text
+test_captain_driven_sections_in_crew_briefs_and_the_charter() {
+  local ship scout charter brief
+  FM_HOME="$BRIEF_HOME" "$ROOT/bin/fm-brief.sh" brief-driven-ship alpha --mode local-only >/dev/null 2>&1 \
+    || fail "fm-brief.sh ship scaffold exited non-zero"
+  FM_HOME="$BRIEF_HOME" "$ROOT/bin/fm-brief.sh" brief-driven-scout alpha --scout >/dev/null 2>&1 \
+    || fail "fm-brief.sh scout scaffold exited non-zero"
+  FM_SECONDMATE_CHARTER='Supervise the alpha domain.' \
+    FM_HOME="$BRIEF_HOME" "$ROOT/bin/fm-brief.sh" brief-driven-sm --secondmate alpha >/dev/null 2>&1 \
+    || fail "fm-brief.sh secondmate scaffold exited non-zero"
+  ship="$BRIEF_HOME/data/brief-driven-ship/brief.md"
+  scout="$BRIEF_HOME/data/brief-driven-scout/brief.md"
+  charter="$BRIEF_HOME/data/brief-driven-sm/brief.md"
+
+  for brief in "$ship" "$scout"; do
+    assert_grep '# Captain-driven sessions' "$brief" "a crew brief must carry the captain-driven section"
+    assert_grep 'A turn in your window that is not a Firstmate doorbell line' "$brief" "the section must teach the crew to tell the captain from a doorbell"
+    assert_grep '`: Firstmate instruction waiting`' "$brief" "the section must name the steering doorbell"
+    assert_grep '`: Firstmate operational input waiting`' "$brief" "the section must name the operational-input doorbell"
+    assert_grep 'Append `working [key=captain-driven] [at=<epoch>]: the captain works with this session directly` once, before your next wait, so firstmate marks you.' "$brief" \
+      "the section must carry the one-time self-report"
+    assert_grep 'If it conflicts with what the captain told you here, follow the captain and say so in one status line.' "$brief" "a conflicting steer must lose to the captain"
+    assert_grep 'append one `paused [at=<epoch>]: waiting for the captain in this window` and stop.' "$brief" "the section must teach the one paused line"
+    assert_grep 'Do not use `needs-decision` or `blocked` for a question the captain can already see in this window' "$brief" "the section must keep visible questions out of decisions"
+    assert_grep 'Do not exit, clean up or close this window; the captain ends the session.' "$brief" "the crew must leave the session to the captain"
+    ! sed -n '/^# Captain-driven sessions/,/^# [A-Z]/p' "$brief" | grep -Eiw 'he|his|him|she|her|hers' >/dev/null \
+      || fail "the captain-driven section must not use a gendered pronoun for the captain"
+  done
+  assert_grep 'For a ship, append `done` only when the branch is ready.' "$ship" "a ship reports done at a ready branch"
+  assert_no_grep 'For a scout, append `done`' "$ship" "a ship brief must not carry the scout sentence"
+  assert_grep 'For a scout, append `done` only when the report exists and the captain has nothing more to ask here.' "$scout" "a scout reports done once its report exists"
+  assert_no_grep 'For a ship, append `done`' "$scout" "a scout brief must not carry the ship sentence"
+
+  # The section sits before the definition of done, never inside the task or
+  # the home additions, so the task headings the intent contract reads are intact.
+  [ "$(grep -n '^# Captain-driven sessions' "$ship" | cut -d: -f1)" -lt "$(grep -n '^# Project memory' "$ship" | cut -d: -f1)" ] \
+    || fail "the captain-driven section must come before the project memory section"
+  [ "$(grep -n '^# Captain-driven sessions' "$scout" | cut -d: -f1)" -lt "$(grep -n '^# Definition of done' "$scout" | cut -d: -f1)" ] \
+    || fail "the captain-driven section must come before the scout definition of done"
+
+  FM_CLASSIFY_PAUSED_VERB=awaiting FM_HOME="$BRIEF_HOME" "$ROOT/bin/fm-brief.sh" brief-driven-verb alpha --scout >/dev/null 2>&1 \
+    || fail "fm-brief.sh scout scaffold with a pause verb override exited non-zero"
+  assert_grep 'append one `awaiting [at=<epoch>]: waiting for the captain in this window` and stop.' "$BRIEF_HOME/data/brief-driven-verb/brief.md" \
+    "the section must follow the home's pause verb"
+
+  assert_grep '# Crews the captain works with directly' "$charter" "the secondmate charter must carry the captain-driven section"
+  assert_grep 'A crew is captain-driven when `bin/fm-driver.sh show <task>` says so.' "$charter" "the charter must name the owner of the mark"
+  assert_grep 'Mark a crew with `bin/fm-driver.sh set <task>`' "$charter" "the charter must say how to mark a crew"
+  assert_grep 'a CAPTAIN-DRIVEN PROPOSED line in your drain' "$charter" "the charter must point at the drain's proposals"
+  assert_grep 'Only the captain'"'"'s word, or the end of the task, clears the mark.' "$charter" "the charter must keep clearing with the captain"
+  assert_grep 'Do not relay its questions, drafts, progress or waiting state to the captain' "$charter" "the charter must carry the no-relay rule"
+  assert_grep 'Send no recovery steer, no relaunch and no context rollover while the captain has typed to it within a day.' "$charter" "the charter must carry the one-day bound"
+  assert_grep '`bin/fm-teardown.sh` refuses it without `--captain-released`' "$charter" "the charter must name the teardown flag"
+  assert_grep 'The facts your machinery publishes on the parent channel stay as they are' "$charter" "the charter must leave the parent-channel facts alone"
+  ! sed -n '/^# Crews the captain works with directly/,/^# Requests from the main firstmate/p' "$charter" | grep -Eiw 'he|his|him|she|her|hers' >/dev/null \
+    || fail "the charter's captain-driven section must not use a gendered pronoun for the captain"
+  [ "$(grep -n '^# Crews the captain works with directly' "$charter" | cut -d: -f1)" -lt "$(grep -n '^# Requests from the main firstmate' "$charter" | cut -d: -f1)" ] \
+    || fail "the captain-driven charter section must follow the parent-channel section and precede the requests section"
+  pass "fm-brief: crew briefs teach the captain-driven session rule, a ship and a scout differ only in done, and the charter carries the leader's half"
+}
+
 # Scout and secondmate paths still scaffold well-formed briefs.
 test_scout_and_secondmate_scaffold() {
   local brief
@@ -1717,6 +1783,7 @@ test_pause_verb_override_renders_all_brief_scaffolds
 test_ship_and_scout_teach_validation_round_pause
 test_scout_and_secondmate_load_decision_hold_policy
 test_scout_completion_write_exception_is_task_scoped
+test_captain_driven_sections_in_crew_briefs_and_the_charter
 test_scout_and_secondmate_scaffold
 test_scout_lavish_line_follows_presentation_floor
 test_inbox_listing_command_is_safe_on_empty_inbox

@@ -73,6 +73,12 @@ case $- in *u*) _fm_classify_nounset=on ;; *) _fm_classify_nounset=off ;; esac
 [ "$_fm_classify_nounset" = on ] || set +u
 unset _fm_classify_nounset
 
+# The captain-driven mark's readers (bin/fm-driver.sh owns the mark). The
+# watcher's wake bound below asks whether a crew carries it.
+# shellcheck source=bin/fm-driver-lib.sh
+# shellcheck disable=SC1091
+. "$_FM_CLASSIFY_LIB_DIR/fm-driver-lib.sh"
+
 # Captain-relevant status verbs. A status line carrying any of these is work
 # firstmate must see. Lines without these verbs are no-verb signals: the watcher
 # absorbs them only with positive provably-working evidence, while the daemon uses
@@ -2575,6 +2581,13 @@ status_span_has_actionable() {  # <status-file> <start-offset>
 #             pause (paused:), which is EXPECTED to idle;
 #   none    - neither, so the wake must surface (a stopped/finished/parked/failed/
 #             torn-down/unknown crew, or an unreadable verdict).
+# A crew carrying the captain-driven mark (crew_is_captain_driven below) idles
+# between exchanges with the captain by design, so for it `paused` also covers
+# every idle reading that is neither a failure nor a lost window: a working,
+# parked, or finished current state, or a live endpoint with no usable log.
+# Failed and blocked states, an endpoint that is gone or unreachable, and a
+# harness state that cannot be read still read `none` and surface, because a
+# crew nobody can type to, or one that has failed, is the captain's to hear of.
 # One fm-crew-state.sh read serves BOTH absorb reasons at once. Reading the state
 # authoritatively (not the status log) is what keeps run-step precedence: a crew
 # that appended paused: but then STARTED a run reports working, never paused.
@@ -2592,7 +2605,24 @@ crew_absorb_class() {  # <id>
     src=${line#*source: }; src=${src%% *}
     case "$src" in run-step|pane) printf 'working'; return ;; esac
   fi
+  if crew_is_captain_driven "$id"; then
+    case "$state" in
+      working|parked|done) printf 'paused'; return ;;
+      unknown)
+        case "$line" in *'no current-state source available'*) printf 'paused'; return ;; esac
+        ;;
+    esac
+  fi
   printf 'none'
+}
+
+# 0 if crew <id> carries the captain-driven mark (bin/fm-driver.sh): the captain
+# works with it directly in its own window. STATE is the sourcing script's state
+# directory; without one nothing reads as marked, so a caller that never defined
+# it behaves exactly as before the mark existed.
+crew_is_captain_driven() {  # <id>
+  [ -n "${STATE:-}" ] || return 1
+  fm_driver_marked "$STATE" "${1-}"
 }
 
 # 0 if crew <id> shows POSITIVE evidence it is still working (crew_absorb_class
@@ -2853,7 +2883,13 @@ signal_crew_provably_working() {  # <file> ...
     esac
     case " $seen " in *" $task "*) continue ;; esac
     seen="$seen $task"
-    crew_is_provably_working "$task" || return 1
+    # Provably working, or - for a captain-driven crew only - idle between
+    # exchanges with the captain (crew_absorb_class owns what that reads as).
+    case "$(crew_absorb_class "$task")" in
+      working) ;;
+      paused) crew_is_captain_driven "$task" || return 1 ;;
+      *) return 1 ;;
+    esac
   done
   [ -n "$seen" ] || return 1
   return 0

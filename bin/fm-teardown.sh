@@ -208,7 +208,7 @@
 # leased home releases its durable treehouse lease so the pool slot is freed,
 # never left leased forever. If the treehouse return fails, teardown leaves the
 # leased home and state in place instead of hiding a still-held lease.
-# Usage: fm-teardown.sh <task-id> [--force] [--legacy-record] | <task-id> --check
+# Usage: fm-teardown.sh <task-id> [--force] [--legacy-record] [--captain-released] | <task-id> --check
 #   --check is the read-only form (LOCAL PATCH, bin/fm-pool.sh's one reuse of the
 #   landed-work test): it runs every refusal a plain teardown applies before its
 #   first cleanup step - record and endpoint validation, the scout report and
@@ -218,6 +218,15 @@
 #   --force or --legacy-record, since those skip the checks it reports). It
 #   takes no lock, kills nothing, removes nothing and clears no git lock, so it
 #   is safe beside a spawn holding the project lock and beside a live worker.
+#   --captain-released is the captain's word that a captain-driven crew's session
+#   is finished (bin/fm-driver.sh owns the mark). Without it teardown REFUSES
+#   such a crew before touching anything, and --check reports that refusal too:
+#   the captain works with it in its own window and cleanup closes that window,
+#   so only the captain's word ends it. The flag lifts only that refusal; it
+#   never authorizes discarding unlanded work, which --force alone can, and
+#   --force does not lift it either. Only main may pass the flag: the
+#   supervision branch is refused (exit 6) when it does, and its own refusal
+#   text does not offer it. A crew with no mark ignores the flag.
 #   --force skips ordinary-task dirty and landed-work checks, skips scout report
 #   checks, and discards secondmate child work for kind=secondmate. Only use it
 #   when the captain has explicitly said to discard the work.
@@ -544,12 +553,14 @@ TEARDOWN_LOST_SLOT_EXIT=4
 FORCE=
 LEGACY_RECORD_GIVEN=0
 CHECK_ONLY=0
+CAPTAIN_RELEASED=0
 shift
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --force) FORCE=--force ;;
     --legacy-record) LEGACY_RECORD_GIVEN=1 ;;
     --check) CHECK_ONLY=1 ;;
+    --captain-released) CAPTAIN_RELEASED=1 ;;
     *)
       echo "error: invalid teardown request" >&2
       exit 2
@@ -580,7 +591,27 @@ if [ "$FORCE" = --force ] && [ "$(fm_lease_actor)" = branch ]; then
   echo "error: forced teardown refused - the supervision branch cannot discard work" >&2
   exit "$FM_LEASE_REFUSE_EXIT"
 fi
+# The same partition for the captain's word: --captain-released carries it, and
+# only main hears the captain, so the supervision branch cannot pass it.
+if [ "$CAPTAIN_RELEASED" -eq 1 ] && [ "$(fm_lease_actor)" = branch ]; then
+  echo "error: --captain-released refused - the captain's word reaches teardown only through main, never the supervision branch" >&2
+  exit "$FM_LEASE_REFUSE_EXIT"
+fi
 [ "$CHECK_ONLY" = 1 ] || fm_lease_guard "$ID" "teardown (fm-teardown)"
+
+# A captain-driven crew ends only on the captain's word (bin/fm-driver.sh). This
+# runs before any lock, record or endpoint is touched, and --force does not lift
+# it: --force is the authority to discard unlanded work, a different word.
+# shellcheck source=bin/fm-driver-lib.sh
+. "$SCRIPT_DIR/fm-driver-lib.sh"
+if [ "$CAPTAIN_RELEASED" -ne 1 ] && fm_driver_marked "$STATE" "$ID"; then
+  if [ "$(fm_lease_actor)" = branch ]; then
+    echo "REFUSED: task $ID is captain-driven (bin/fm-driver.sh show $ID): the captain works with this crew in its own window, and cleanup would close it; only main can carry the captain's word that the session is finished. Nothing was changed." >&2
+  else
+    echo "REFUSED: task $ID is captain-driven (bin/fm-driver.sh show $ID): the captain works with this crew in its own window, and cleanup would close it. Rerun with --captain-released only after the captain says the session is finished; nothing was changed." >&2
+  fi
+  exit 1
+fi
 
 META="$STATE/$ID.meta"
 TREEHOUSE_PROJECT_LOCK=
@@ -3652,6 +3683,7 @@ cleanup_firstmate_home_children() {
     fm_wake_queue_prune_task "$sub_state" "$child_id" "$child_t" 2>/dev/null || true
     fm_backlog_atomic_transition remove "$sub_state/$child_id.meta" "task record" "$sub_state" || return 1
     rm -f "$sub_state/$child_id.turn-ended" "$sub_state/$child_id.progress" \
+      "$sub_state/$child_id.captain-typed" \
       "$(fm_wake_signal_seen_path "$sub_state" "$sub_state/$child_id.turn-ended")" \
       "$sub_state/$child_id.pi-ext.ts" "$sub_state/$child_id.omp-ext.ts" \
       "$sub_state/$child_id.grok-turnend-token" "$sub_state/$child_id.kimi-turnend-token" \
@@ -4187,7 +4219,7 @@ retire_busy_state "$STATE" "$ID" "$BUSY_GEN" || exit 1
 [ ! -e "$CONFIG/fleet-ledger" ] || FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-fleet-ledger.sh" cleaned_up "$ID" || true
 teardown_retire_status "$STATE" "$ID" || exit 1
 fm_wake_queue_prune_task "$STATE" "$ID" "$T" 2>/dev/null || true
-rm -f "$STATE/$ID.turn-ended" "$STATE/$ID.progress" \
+rm -f "$STATE/$ID.turn-ended" "$STATE/$ID.progress" "$STATE/$ID.captain-typed" \
   "$(fm_wake_signal_seen_path "$STATE" "$STATE/$ID.turn-ended")" \
   "$STATE/$ID.pi-ext.ts" "$STATE/$ID.omp-ext.ts" "$STATE/$ID.grok-turnend-token" \
   "$STATE/$ID.kimi-turnend-token" "$STATE/$ID.muse-session" \
