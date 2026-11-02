@@ -2207,6 +2207,7 @@ The per-backend delta is required only for the backend resolved from `FM_BACKEND
 
 The JSON-emitting adapters (`herdr`, `zellij`, `cmux`, `paseo`, `rex`, `tern`) need `jq` because their spawn and liveness paths parse backend JSON.
 Every session-provider-only backend (`tmux`, `herdr`, `zellij`, `cmux`, `paseo`, `rex`, `t3code`, `tern`) uses `treehouse` for worktrees.
+A project's pool holds at most `max_trees` copies (the repository's `treehouse.toml`, then the user-level treehouse config, then 16); when it is full the spawn stops at once with the cause and a table of the copies that look freeable, which `bin/fm-pool.sh status` prints on demand (see [`architecture.md`](architecture.md#worktrees-not-branches-in-your-checkout)).
 
 Backend tool availability uses the adapter's own executable resolver, so bootstrap and spawn agree on supported non-`PATH` locations such as cmux's bundled CLI and the Rex server bundle's `rex`.
 An unknown resolved backend emits `BACKEND_INVALID` and blocks dispatch instead of silently dropping its dependency delta or falling back to tmux.

@@ -41,6 +41,7 @@ A no-mistakes run matched to the crew's branch and current code remains authorit
 
 When no authoritative run accounts for the task, inspect only its recorded backend and worktree inventory.
 Use `TREEHOUSE_ROOT="$FM_HOME/state" treehouse status` for treehouse-backed tmux, herdr, zellij, cmux, Paseo, Rex, t3code, tern, or hc tasks - plain `treehouse status` resolves the machine-wide default pool, not this home's own per-home pool, and would misreport a recorded worktree's own state - and use the recorded `orca_worktree_id=` and `terminal=` for Orca tasks.
+`bin/fm-pool.sh status [project]` prints the same pool read with each held copy's task and whether it looks freeable, which is the first look when a spawn reports a full pool.
 Do not sweep another home's endpoints or infer ownership from a matching window label.
 
 Before relaunch, prove that no live agent still owns the recorded task and that the existing worktree remains available.

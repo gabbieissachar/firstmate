@@ -208,7 +208,16 @@
 # leased home releases its durable treehouse lease so the pool slot is freed,
 # never left leased forever. If the treehouse return fails, teardown leaves the
 # leased home and state in place instead of hiding a still-held lease.
-# Usage: fm-teardown.sh <task-id> [--force] [--legacy-record]
+# Usage: fm-teardown.sh <task-id> [--force] [--legacy-record] | <task-id> --check
+#   --check is the read-only form (LOCAL PATCH, bin/fm-pool.sh's one reuse of the
+#   landed-work test): it runs every refusal a plain teardown applies before its
+#   first cleanup step - record and endpoint validation, the scout report and
+#   captain-call gate, uncommitted and unlanded work - then stops. Exit 0 means
+#   a plain teardown would go ahead, 1 means it would refuse (REFUSED/error text
+#   on stderr), 2 means an invalid request (for a secondmate, or combined with
+#   --force or --legacy-record, since those skip the checks it reports). It
+#   takes no lock, kills nothing, removes nothing and clears no git lock, so it
+#   is safe beside a spawn holding the project lock and beside a live worker.
 #   --force skips ordinary-task dirty and landed-work checks, skips scout report
 #   checks, and discards secondmate child work for kind=secondmate. Only use it
 #   when the captain has explicitly said to discard the work.
@@ -534,11 +543,13 @@ ID=$1
 TEARDOWN_LOST_SLOT_EXIT=4
 FORCE=
 LEGACY_RECORD_GIVEN=0
+CHECK_ONLY=0
 shift
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --force) FORCE=--force ;;
     --legacy-record) LEGACY_RECORD_GIVEN=1 ;;
+    --check) CHECK_ONLY=1 ;;
     *)
       echo "error: invalid teardown request" >&2
       exit 2
@@ -546,6 +557,10 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+if [ "$CHECK_ONLY" = 1 ] && { [ "$FORCE" = --force ] || [ "$LEGACY_RECORD_GIVEN" = 1 ]; }; then
+  echo "error: --check reports what a plain teardown would do, so it cannot be combined with --force or --legacy-record" >&2
+  exit 2
+fi
 fm_backlog_directory_present "$STATE" "state directory" || {
   echo "error: teardown refused: $FM_BACKLOG_TRANSITION_ERROR" >&2
   exit 1
@@ -565,13 +580,16 @@ if [ "$FORCE" = --force ] && [ "$(fm_lease_actor)" = branch ]; then
   echo "error: forced teardown refused - the supervision branch cannot discard work" >&2
   exit "$FM_LEASE_REFUSE_EXIT"
 fi
-fm_lease_guard "$ID" "teardown (fm-teardown)"
+[ "$CHECK_ONLY" = 1 ] || fm_lease_guard "$ID" "teardown (fm-teardown)"
 
 META="$STATE/$ID.meta"
 TREEHOUSE_PROJECT_LOCK=
 TREEHOUSE_PROJECT_LOCK_HELD=0
 TREEHOUSE_SLOT_LOCK_REQUIRED=0
-if [ -f "$META" ] && [ ! -L "$META" ]; then
+# --check changes nothing, so it takes none of the locks below: a lock exists to
+# keep a return or a record removal from racing another one, and a check does
+# neither. That also lets a spawn that holds the project lock ask for a check.
+if [ "$CHECK_ONLY" != 1 ] && [ -f "$META" ] && [ ! -L "$META" ]; then
   TEARDOWN_LOCK_KIND=$(fm_meta_get "$META" kind)
   [ -n "$TEARDOWN_LOCK_KIND" ] || TEARDOWN_LOCK_KIND=ship
   TEARDOWN_LOCK_BACKEND=$(fm_meta_get "$META" backend)
@@ -645,11 +663,13 @@ teardown_release_locks() {
   return "$status"
 }
 trap teardown_release_locks EXIT
-fm_lock_try_acquire "$CONTROL_LOCK" || {
-  echo "error: another lifecycle action is already running for task $ID; nothing was changed" >&2
-  exit 1
-}
-CONTROL_LOCK_HELD=1
+if [ "$CHECK_ONLY" != 1 ]; then
+  fm_lock_try_acquire "$CONTROL_LOCK" || {
+    echo "error: another lifecycle action is already running for task $ID; nothing was changed" >&2
+    exit 1
+  }
+  CONTROL_LOCK_HELD=1
+fi
 # Fail closed before any fleet mutation: a no-mistakes gate agent must never tear
 # down a worktree (see bin/fm-gate-refuse-lib.sh).
 fm_refuse_if_gate_agent
@@ -660,14 +680,20 @@ fm_backlog_record_present "$META" "task record" "$STATE" || {
   exit 1
 }
 META_LOCK=$(fm_meta_lock_path "$META") || exit 1
-fm_lock_acquire_wait "$META_LOCK"
-META_LOCK_HELD=1
+if [ "$CHECK_ONLY" != 1 ]; then
+  fm_lock_acquire_wait "$META_LOCK"
+  META_LOCK_HELD=1
+fi
 fm_backlog_record_present "$META" "task record" "$STATE" || {
   echo "error: teardown refused after locking: $FM_BACKLOG_TRANSITION_ERROR" >&2
   exit 1
 }
 TEARDOWN_META_KIND=$(fm_meta_get "$META" kind)
 [ -n "$TEARDOWN_META_KIND" ] || TEARDOWN_META_KIND=ship
+if [ "$CHECK_ONLY" = 1 ] && [ "$TEARDOWN_META_KIND" = secondmate ]; then
+  echo "error: --check covers ship and scout tasks, not the retirement of secondmate $ID" >&2
+  exit 2
+fi
 # Retiring a persistent secondmate is main's alone in both postures; the kind
 # is read under the metadata lock (role partition: bin/fm-lease-lib.sh).
 [ "$TEARDOWN_META_KIND" != secondmate ] || fm_lease_forbid_branch "secondmate retirement (fm-teardown)"
@@ -1288,7 +1314,7 @@ if [ "$BACKEND" = t3code ]; then
   fm_backend_runtime_check t3code || exit 1
   [ "$TEARDOWN_META_KIND" != secondmate ] || t3code_secondmate_lsof_check "$ID" "$(fm_meta_get "$META" home)" || exit 1
 fi
-if [ "${FM_TEARDOWN_GUARD_DONE:-0}" != 1 ]; then
+if [ "$CHECK_ONLY" != 1 ] && [ "${FM_TEARDOWN_GUARD_DONE:-0}" != 1 ]; then
   "$FM_ROOT/bin/fm-guard.sh" || true
 fi
 HOME_PATH=$(grep '^home=' "$META" | cut -d= -f2- || true)
@@ -1313,8 +1339,9 @@ if [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ] \
     echo "REFUSED: cannot resolve the shared Treehouse project lock for ${PROJ:-<missing>}; nothing was changed" >&2
     exit 1
   }
-  if [ "$TREEHOUSE_PROJECT_LOCK_HELD" != 1 ] \
-     || [ "$TREEHOUSE_PROJECT_LOCK" != "$EXPECTED_TREEHOUSE_PROJECT_LOCK" ]; then
+  if [ "$CHECK_ONLY" != 1 ] \
+     && { [ "$TREEHOUSE_PROJECT_LOCK_HELD" != 1 ] \
+       || [ "$TREEHOUSE_PROJECT_LOCK" != "$EXPECTED_TREEHOUSE_PROJECT_LOCK" ]; }; then
     echo "REFUSED: task $ID's Treehouse project identity changed while teardown acquired its locks; nothing was changed" >&2
     exit 1
   fi
@@ -3774,13 +3801,25 @@ if teardown_owns_worktree && [ -d "$WT" ] && [ "$FORCE" != "--force" ]; then
     :
   else
     safety_rc=$?
-    if [ "$safety_rc" -eq "$TEARDOWN_WORKTREE_SAFETY_LOCK_BLOCKED" ]; then
+    if [ "$safety_rc" -eq "$TEARDOWN_WORKTREE_SAFETY_LOCK_BLOCKED" ] && [ "$CHECK_ONLY" = 1 ]; then
+      # Clearing even a provably stale lock is a change, which --check never makes.
+      echo "REFUSED: a git lock blocks inspecting worktree $WT, and --check does not clear locks; a plain teardown clears it only when provably stale." >&2
+      exit 1
+    elif [ "$safety_rc" -eq "$TEARDOWN_WORKTREE_SAFETY_LOCK_BLOCKED" ]; then
       cleanup_stale_lock_for_safety_check "$WT" || exit 1
       validate_worktree_teardown_safety || exit 1
     else
       exit 1
     fi
   fi
+fi
+
+# --check ends here: every refusal that precedes the first cleanup step has
+# passed, so a plain teardown of this task would go ahead. Nothing above wrote
+# anything, and nothing below is run.
+if [ "$CHECK_ONLY" = 1 ]; then
+  echo "teardown check: task $ID would be torn down; nothing was changed"
+  exit 0
 fi
 
 # A Herdr close may reposition shared workspace order, so the whole

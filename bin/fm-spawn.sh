@@ -225,6 +225,15 @@
 #   fm_firstmate_root_home resolves, so a home seeded from another machine anchors
 #   that lock itself rather than failing to resolve one;
 #   contention refuses rather than waits.
+#   A pool at max_trees (LOCAL PATCH, bin/fm-pool.sh): treehouse refuses the new
+#   copy and prints why in the spawn pane only. The wait for the pane to enter a
+#   worktree reads that refusal (bin/fm-pool-lib.sh's fm_pool_parse_refusal), and on
+#   a match stops within a couple of seconds with exit 1: one error line naming the
+#   project and treehouse's two figures, then the table bin/fm-pool.sh prints - the
+#   copies that look freeable, each with its task, why and the exact command, and
+#   the copies that are not - and a closing line saying nothing was freed. It only
+#   lists; no copy is returned and no claim is touched. Any other pane failure
+#   still ends at the 60 s deadline, whose error now points at bin/fm-pool.sh.
 #   Project capacity: when this machine declares how many workers a project
 #   admits at once (config/project-capacity; bin/fm-project-capacity-lib.sh owns
 #   the declaration, what holds a place, and the race argument), a fresh ship or
@@ -980,6 +989,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-remote-readiness-lib.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-pool-lib.sh
+. "$SCRIPT_DIR/fm-pool-lib.sh"
 # shellcheck source=bin/fm-project-capacity-lib.sh
 . "$SCRIPT_DIR/fm-project-capacity-lib.sh"
 # shellcheck source=bin/fm-worker-account-lib.sh
@@ -4486,6 +4497,32 @@ spawn_endpoint_hint() {
   fi
 }
 
+# spawn_pool_full_seen: whether the pane shows treehouse's own refusal for a pool
+# that is at max_trees, which treehouse prints in the pane and nowhere this script
+# can see. Without this the wait below ran its whole 60 s and ended in a message
+# that never named the cause. bin/fm-pool-lib.sh's fm_pool_parse_refusal owns the
+# match and leaves treehouse's two figures in FM_POOL_REFUSAL_IN_USE and
+# FM_POOL_REFUSAL_MAX. A reworded message only loses the fast refusal: the wait
+# then ends in the 60 s error below, which points at bin/fm-pool.sh.
+spawn_pool_full_seen() {
+  local screen
+  screen=$(fm_backend_capture "$BACKEND" "$WT_TARGET" 40 "$W" 2>/dev/null) || return 1
+  fm_pool_parse_refusal "$screen"
+}
+
+# spawn_refuse_pool_full: end the spawn at once with the plain cause and the table
+# bin/fm-pool.sh prints: which copies look freeable, each with its task, why and
+# the exact command, and which are not. It only lists. Freeing stays the reader's
+# own act, so nothing here returns a copy.
+spawn_refuse_pool_full() {
+  local pool_max_args=()
+  [ -z "$FM_POOL_REFUSAL_MAX" ] || pool_max_args=(--max-trees "$FM_POOL_REFUSAL_MAX")
+  echo "error: the worker pool for project $(basename "$PROJ_ABS") is full ($FM_POOL_REFUSAL_IN_USE of ${FM_POOL_REFUSAL_MAX:-its maximum number of} slots in use), so treehouse gave task $ID no copy and no worker was launched" >&2
+  FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-pool.sh" status "$PROJ_ABS" ${pool_max_args[@]+"${pool_max_args[@]}"} >&2 || true
+  echo "Nothing was freed. Free a copy from the list above yourself, then spawn $ID again; $(spawn_endpoint_hint)" >&2
+  exit 1
+}
+
 # spawn_slot_owner_is_live: whether the slot's ownership claim names another
 # task that is still running. Sets SPAWN_SLOT_OWNER_ID and SPAWN_SLOT_OWNER_HOME
 # for the refusal. "Running" means the claimant's record exists and its recorded
@@ -4496,7 +4533,7 @@ spawn_endpoint_hint() {
 # The claimant's record is looked up in this home first and then in the home the
 # claim names, because a claim outlives the home that wrote it moving.
 spawn_slot_owner_is_live() {  # <worktree>
-  local worktree=$1 owner dir meta backend target
+  local worktree=$1 owner dir meta
   SPAWN_SLOT_OWNER_ID=
   SPAWN_SLOT_OWNER_HOME=
   fm_treehouse_slot_owner_state "$worktree" "$ID"
@@ -4507,15 +4544,7 @@ spawn_slot_owner_is_live() {  # <worktree>
     [ -n "$dir" ] || continue
     meta=$dir/$owner.meta
     [ -f "$meta" ] && [ ! -L "$meta" ] || continue
-    target=$(fm_backend_target_of_meta "$meta")
-    [ -n "$target" ] || continue
-    backend=$(fm_backend_of_meta "$meta")
-    if ! fm_backend_target_exists "$backend" "$target" "fm-$owner"; then
-      case "$(fm_backend_agent_state "$backend" "$target")" in
-        unreadable | ambiguous) ;;
-        *) continue ;;
-      esac
-    fi
+    fm_pool_endpoint_present "$meta" || continue
     SPAWN_SLOT_OWNER_ID=$owner
     SPAWN_SLOT_OWNER_HOME=$FM_TREEHOUSE_SLOT_OWNER_HOME
     return 0
@@ -6007,7 +6036,7 @@ elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
     # homes cloning the same project from the same origin would otherwise share
     # one physical worktree pool and collide. Pin the pool root per home instead
     # of accepting treehouse's machine-wide default.
-    spawn_treehouse_root=${FM_HOME}/state
+    spawn_treehouse_root=$(fm_pool_treehouse_root)
     spawn_treehouse_root=${spawn_treehouse_root//\'/\'\\\'\'}
     spawn_send_text_line "$WT_TARGET" "TREEHOUSE_ROOT='$spawn_treehouse_root' treehouse get"
 
@@ -6046,7 +6075,7 @@ elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
     candidate=""
     last_seen=""
     last_reason="the pane reported no path"
-    for _ in $(seq 1 60); do
+    for spawn_wait_i in $(seq 1 60); do
       p=$(spawn_current_path "$WT_TARGET" || true)
       [ -z "$p" ] || last_seen="$p"
       if [ -n "$p" ] && spawn_worktree_isolated "$p"; then
@@ -6061,10 +6090,15 @@ elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
         candidate=""
         [ -z "$p" ] || last_reason=$SPAWN_WT_REASON
       fi
+      # A pane that never reaches a worktree because the pool is full is the one
+      # failure that ends within a second or two; do not wait out the other 58.
+      if [ -z "$candidate" ] && [ "$spawn_wait_i" -ge 2 ] && spawn_pool_full_seen; then
+        spawn_refuse_pool_full
+      fi
       sleep 1
     done
     if [ -z "$WT" ]; then
-      echo "error: treehouse get did not enter an isolated worktree within 60s (last seen '${last_seen:-none}': $last_reason; spawning project '$PROJ_ABS'); $(spawn_endpoint_hint)" >&2
+      echo "error: treehouse get did not enter an isolated worktree within 60s (last seen '${last_seen:-none}': $last_reason; spawning project '$PROJ_ABS'); $(spawn_endpoint_hint); if the project's pool is full, bin/fm-pool.sh status '$PROJ_ABS' lists the copies that look freeable" >&2
       exit 1
     fi
 

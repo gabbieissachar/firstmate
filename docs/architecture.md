@@ -355,6 +355,12 @@ The [`fm-spawn.sh` header](../bin/fm-spawn.sh) owns ship/scout worktree isolatio
 A home can opt in to starting a local-only ship or a scout from the primary checkout's default branch instead of origin's tip ([`configuration.md`](configuration.md#spawn-base-from-the-primary-checkout-configspawn-base-primary-checkout)).
 Portable regressions live in [`tests/fm-spawn-pool-base-freshen.test.sh`](../tests/fm-spawn-pool-base-freshen.test.sh) for spawn isolation and base freshness, and [`tests/fm-control-relaunch.test.sh`](../tests/fm-control-relaunch.test.sh) for preserving the recorded copy on relaunch.
 
+When a project's pool is at `max_trees`, treehouse prints its refusal in the spawn pane and nowhere else.
+`bin/fm-spawn.sh` reads that refusal off the pane and stops within a couple of seconds instead of waiting out its 60 s deadline, naming the cause and printing the table that `bin/fm-pool.sh status [project]` prints on demand.
+The table lists each held copy with its task and, for a copy that looks freeable, why and the exact command that frees it; it never frees anything, so freeing stays a separate act by the reader.
+[`bin/fm-pool-lib.sh`](../bin/fm-pool-lib.sh) owns the classification rules, and a task's own verdict is `bin/fm-teardown.sh <task> --check`, the read-only form of the landed-work test teardown itself applies, so the table cannot call a copy freeable that teardown would refuse.
+[`tests/fm-pool.test.sh`](../tests/fm-pool.test.sh) pins the rules, [`tests/fm-spawn-pool-full.test.sh`](../tests/fm-spawn-pool-full.test.sh) pins the spawn path, and [`tests/fm-pool-treehouse-live-e2e.test.sh`](../tests/fm-pool-treehouse-live-e2e.test.sh) proves both against the installed treehouse.
+
 The firstmate repo has one extra exposure because it can dispatch crewmates to work on itself.
 Its operating checkout (`FM_ROOT`) and the disposable crewmate worktrees are all linked git worktrees of the same repository, so the valid discriminator is branch state, not whether the checkout is linked.
 The primary checkout is healthy on its default branch, and linked worktrees or secondmate homes are healthy at detached HEAD.
