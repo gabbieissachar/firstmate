@@ -626,8 +626,8 @@ list_portable_parallel_1() {
 tests/fm-captain-hold-lifecycle.test.sh
 tests/fm-backend-t3code.test.sh
 tests/fm-crew-state.test.sh
-tests/fm-muse-harness.test.sh
 tests/fm-t3-mcp.test.sh
+tests/fm-muse-harness.test.sh
 tests/fm-arm-pretool-check.test.sh
 tests/fm-herdr-lab.test.sh
 tests/fm-cd-pretool-check.test.sh
@@ -645,8 +645,8 @@ list_portable_parallel_2() {
   cat <<'EOF'
 tests/fm-pr-merge.test.sh
 tests/fm-lint.test.sh
-tests/fm-omp-harness.test.sh
 tests/fm-test-run.test.sh
+tests/fm-omp-harness.test.sh
 tests/fm-backend-herdr.test.sh
 tests/fm-x-mode.test.sh
 tests/fm-brief.test.sh
