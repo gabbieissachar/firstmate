@@ -1,0 +1,499 @@
+#!/usr/bin/env bash
+# fm-ask.sh - durable peer requests between Firstmate leaders and children.
+#
+# Usage:
+#   fm-ask.sh <role> [--request-id <id>] [--wait <seconds>] [--json] -- <text>
+#   fm-ask.sh status <request-id> [--json]
+#   fm-ask.sh wait <request-id> [--timeout <seconds>] [--json]
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=bin/fm-backend.sh
+. "$SCRIPT_DIR/fm-backend.sh"
+# shellcheck source=bin/fm-task-inbox-lib.sh
+. "$SCRIPT_DIR/fm-task-inbox-lib.sh"
+
+die() { printf 'fm-ask: %s\n' "$*" >&2; exit 1; }
+
+valid_request_id() {
+  case "$1" in
+    ''|.*|*/*|*[[:space:]]*|*[!A-Za-z0-9._:-]*) return 1 ;;
+  esac
+  [ "${#1}" -le 128 ]
+}
+
+usage() {
+  printf '%s\n' \
+    'usage: fm-ask.sh <role> [--request-id <id>] [--wait <seconds>] [--json] -- <text>' \
+    '       fm-ask.sh status <request-id> [--json]' \
+    '       fm-ask.sh wait <request-id> [--timeout <seconds>] [--json]' >&2
+  exit 1
+}
+
+meta_value() {
+  local meta=$1 key=$2 line value=
+  [ -f "$meta" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "$key="*) value=${line#*=} ;;
+    esac
+  done < "$meta"
+  printf '%s' "$value"
+}
+
+root_home() {
+  local root current
+  if [ -n "${FM_MAIN_HOME:-}" ]; then
+    root=$(CDPATH='' cd -- "$FM_MAIN_HOME" 2>/dev/null && pwd -P) || return 1
+    printf '%s' "$root"
+    return 0
+  fi
+  if [ -n "${FM_TASK_INBOX:-}" ]; then
+    root=$(dirname "${FM_TASK_INBOX%/*}")
+    root=$(CDPATH='' cd -- "$root" 2>/dev/null && pwd -P) || return 1
+    # shellcheck source=bin/fm-wake-lib.sh
+    . "$SCRIPT_DIR/fm-wake-lib.sh"
+    root=$(fm_firstmate_root_home "$root") || return 1
+    printf '%s' "$root"
+    return 0
+  fi
+  if [ -n "${FM_HOME:-}" ] && [ -d "$FM_HOME" ]; then
+    root=$(CDPATH='' cd -- "$FM_HOME" 2>/dev/null && pwd -P) || return 1
+    if [ -e "$root/.fm-secondmate-parent" ] || [ -L "$root/.fm-secondmate-parent" ]; then
+      # shellcheck source=bin/fm-wake-lib.sh
+      . "$SCRIPT_DIR/fm-wake-lib.sh"
+      fm_firstmate_root_home "$root"
+      return 0
+    fi
+    printf '%s' "$root"
+    return 0
+  fi
+  printf '%s' "$FM_ROOT"
+}
+
+who_json() {
+  local role=$1 status=0 result
+  result=$(FM_MAIN_HOME="$ROOT_HOME" "$SCRIPT_DIR/fm-who.sh" --json "$role") || status=$?
+  [ "$status" -eq 0 ] || return "$status"
+  printf '%s' "$result"
+}
+
+who_fields() {
+  python3 - "$1" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+for key in ("kind", "resolved_role", "home", "state", "task_id", "leader", "meta", "can_receive"):
+    value = data.get(key)
+    if isinstance(value, bool):
+        value = "true" if value else "false"
+    print(value if value not in (None, "") else "-")
+PY
+}
+
+who_line() {
+  who_fields "$1" | paste -sd '\t' -
+}
+
+sender_role() {
+  local home
+  if [ -n "${FM_TASK_ID:-}" ]; then
+    printf 'fm-%s' "$FM_TASK_ID"
+  elif [ -n "${FM_TASK_INBOX:-}" ]; then
+    printf 'fm-%s' "$(basename "${FM_TASK_INBOX%/}" .inbox)"
+  elif [ -n "${FM_HOME:-}" ] && [ -f "$FM_HOME/.fm-secondmate-home" ]; then
+    printf '%s' "$(sed -n '1p' "$FM_HOME/.fm-secondmate-home")"
+  elif [ -n "${FM_HOME:-}" ] && home=$(CDPATH='' cd -- "$FM_HOME" 2>/dev/null && pwd -P) && [ "$home" = "$ROOT_HOME" ]; then
+    printf 'big-boss'
+  elif [ -z "${FM_HOME:-}" ] && [ -n "${FM_MAIN_HOME:-}" ]; then
+    home=$(CDPATH='' cd -- "$FM_MAIN_HOME" 2>/dev/null && pwd -P) || return 1
+    [ "$home" = "$ROOT_HOME" ] || return 1
+    printf 'big-boss'
+  else
+    return 1
+  fi
+}
+
+sender_context() {
+  local candidate role status=0 line session_ref
+  role=$(sender_role || true)
+  if [ -n "$role" ]; then
+    candidate=$(who_json "$role") || status=$?
+    if [ "$status" -eq 0 ]; then
+      line=$(who_line "$candidate")
+      printf '%s\n' "$line"
+      return 0
+    fi
+  fi
+  session_ref=${CLAUDE_CODE_SESSION_ID:-$$}
+  session_ref=$(printf '%s' "$session_ref" | tr -c 'A-Za-z0-9._:-' '-')
+  printf 'session\tsession-%s\t-\t-\t-\t-\t-\tunknown\n' "$session_ref"
+}
+
+write_meta() {
+  local path=$1; shift
+  local tmp
+  mkdir -p "${path%/*}"
+  tmp=$(mktemp "${path%/*}/.staging.XXXXXX") || return 1
+  {
+    printf 'schema=fm-ask.v1\n'
+    while [ "$#" -gt 1 ]; do
+      printf '%s=%s\n' "$1" "$2"
+      shift 2
+    done
+  } > "$tmp"
+  if ! mv "$tmp" "$path"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+ledger_home_from_context() {
+  local sender_home=$1
+  if [ "$sender_home" != - ] && [ -n "$sender_home" ]; then
+    printf '%s' "$sender_home"
+  elif [ -n "${FM_ASK_HOME:-}" ]; then
+    printf '%s' "$FM_ASK_HOME"
+  else
+    printf '%s' "$ROOT_HOME"
+  fi
+}
+
+ledger_path() {
+  local home=$1 id=$2
+  printf '%s/state/fm-ask/%s.meta' "$home" "$id"
+}
+
+sender_ledger_home() {
+  local line sender_home
+  line=$(sender_context)
+  IFS=$'\t' read -r _sender_kind _sender_ref sender_home _sender_state _sender_task _sender_leader _sender_meta _sender_can <<<"$line"
+  ledger_home_from_context "$sender_home"
+}
+
+json_status_from_meta() {
+  local meta=$1 json_mode=$2 status_value=${3:-pending} reply_override_set=0 reply_override=
+  if [ "$#" -ge 4 ]; then
+    reply_override_set=1
+    reply_override=$4
+  fi
+  python3 - "$meta" "$json_mode" "$status_value" "$reply_override_set" "$reply_override" <<'PY'
+import json, sys
+from pathlib import Path
+meta = {}
+for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines():
+    if "=" in line:
+        key, value = line.split("=", 1)
+        meta[key] = value
+reply = sys.argv[5] if sys.argv[4] == "1" else meta.get("reply")
+result = {
+    "schema": "fm-ask-status.v1",
+    "request_id": meta.get("request_id"),
+    "outcome": sys.argv[3],
+    "sender": {"kind": meta.get("sender_kind"), "role": meta.get("sender_ref")},
+    "target": {"kind": meta.get("target_kind"), "role": meta.get("target_role"),
+               "home": meta.get("target_home"), "task_id": meta.get("target_task") or None},
+    "record": meta.get("target_record") or None,
+    "note_id": meta.get("target_note_id") or None,
+    "reply": reply or None,
+}
+if sys.argv[2] == "1":
+    print(json.dumps(result, separators=(",", ":")))
+else:
+    target = result["target"].get("role") or "unknown"
+    print("%s %s target=%s" % (result["outcome"], result["request_id"], target))
+PY
+}
+
+find_reply_in_home() {
+  local home=$1 request_id=$2 alternate_id=${3:-} f
+  for f in "$home/state/inbox"/*.note "$home/state/inbox/handled"/*.note; do
+    [ -f "$f" ] || continue
+    if grep -q "^Peer reply to request $request_id:" "$f" 2>/dev/null || {
+      [ -n "$alternate_id" ] && grep -q "^Peer reply to request $alternate_id:" "$f" 2>/dev/null
+    }; then
+      awk '
+        $0 == "--" { body=1; next }
+        body {
+          if (!seen) {
+            sub(/^Peer reply to request [^:]+:/, "")
+            seen=1
+            if ($0 == "") next
+          }
+          print
+        }
+      ' "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+
+status_json() {
+  local id=$1 json_mode=$2 sender_home path status_value=pending reply reply_override_set=0 reply_override=
+  sender_home=$(sender_ledger_home)
+  path=$(ledger_path "$sender_home" "$id")
+  [ -f "$path" ] || die "no request ledger for $id at $path"
+  case "$(meta_value "$path" target_kind)" in
+    leader)
+      local target_home target_note receipts receipt_state
+      target_home=$(meta_value "$path" target_home)
+      target_note=$(meta_value "$path" target_note_id)
+      receipts=$(FM_HOME="$target_home" FM_STATE_OVERRIDE="$target_home/state" \
+        "$SCRIPT_DIR/fm-inbox.sh" receipts --all-pending --all-handled --all-replies 2>/dev/null || true)
+      receipt_state=$(python3 - "$receipts" "$target_note" "$id" <<'PY'
+import json, sys
+try:
+    data = json.loads(sys.argv[1]) if sys.argv[1] else {}
+except json.JSONDecodeError:
+    data = {}
+for row in (data.get("pending", []) + data.get("handled", [])):
+    if row.get("id") == sys.argv[2] or row.get("request_id") == sys.argv[3]:
+        if row.get("reply"):
+            print("replied\t" + row["reply"].get("body", ""))
+        elif row.get("acknowledged"):
+            print("acknowledged\t")
+        else:
+            print("pending\t")
+        break
+PY
+      )
+      if [ -n "$receipt_state" ]; then
+        IFS=$'\t' read -r status_value reply <<<"$receipt_state"
+        if [ -n "${reply:-}" ]; then
+          reply_override_set=1
+          reply_override=$reply
+          write_meta "$path" request_id "$id" outcome "$status_value" sender_kind "$(meta_value "$path" sender_kind)" sender_ref "$(meta_value "$path" sender_ref)" sender_home "$sender_home" target_kind leader target_role "$(meta_value "$path" target_role)" target_home "$target_home" target_task "$(meta_value "$path" target_task)" target_record "$(meta_value "$path" target_record)" target_note_id "$target_note"
+        fi
+      fi
+      ;;
+    child)
+      local record state_dir task_id alternate_id
+      record=$(meta_value "$path" target_record)
+      state_dir=$(meta_value "$path" target_state)
+      task_id=$(meta_value "$path" target_task)
+      if [ -f "$state_dir/$task_id.inbox/handled/$(basename "$record")" ]; then
+        status_value=acknowledged
+      elif [ -f "$record" ]; then
+        status_value=pending
+      fi
+      alternate_id=$(meta_value "$path" target_copy_note_id)
+      [ -n "$alternate_id" ] || alternate_id=$(meta_value "$path" target_copy_request_id)
+      if reply=$(find_reply_in_home "$sender_home" "$id" "$alternate_id" 2>/dev/null); then
+        status_value=replied
+        reply_override_set=1
+        reply_override=$reply
+        write_meta "$path" request_id "$id" outcome replied sender_kind "$(meta_value "$path" sender_kind)" sender_ref "$(meta_value "$path" sender_ref)" sender_home "$sender_home" target_kind child target_role "$(meta_value "$path" target_role)" target_home "$(meta_value "$path" target_home)" target_state "$state_dir" target_task "$task_id" target_record "$record" target_copy_request_id "$(meta_value "$path" target_copy_request_id)" target_copy_note_id "$alternate_id"
+      fi
+      ;;
+  esac
+  if [ "$reply_override_set" -eq 1 ]; then
+    json_status_from_meta "$path" "$json_mode" "$status_value" "$reply_override"
+  else
+    json_status_from_meta "$path" "$json_mode" "$status_value"
+  fi
+}
+
+cmd_status() {
+  local id=${1:-} json_mode=0
+  shift || true
+  [ -n "$id" ] || usage
+  while [ "$#" -gt 0 ]; do
+    [ "$1" = --json ] || usage
+    json_mode=1
+    shift
+  done
+  status_json "$id" "$json_mode"
+}
+
+cmd_wait() {
+  local id=${1:-} timeout=30 json_mode=0 start now current outcome
+  shift || true
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --timeout) [ "$#" -ge 2 ] || usage; timeout=$2; shift 2 ;;
+      --json) json_mode=1; shift ;;
+      *) usage ;;
+    esac
+  done
+  case "$timeout" in ''|*[!0-9]*) die "timeout must be a nonnegative integer" ;; esac
+  start=$(date +%s)
+  while :; do
+    current=$(status_json "$id" 1)
+    outcome=$(printf '%s' "$current" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("outcome", "pending"))')
+    if [ "$outcome" != pending ]; then
+      if [ "$json_mode" -eq 1 ]; then printf '%s\n' "$current"; else printf '%s %s\n' "$outcome" "$id"; fi
+      return 0
+    fi
+    now=$(date +%s)
+    [ $((now - start)) -lt "$timeout" ] || {
+      if [ "$json_mode" -eq 1 ]; then printf '%s\n' "$current"; else printf 'timeout %s\n' "$id"; fi
+      return 3
+    }
+    sleep 1
+  done
+}
+
+send_request() {
+  local target_role=$1 request_id=$2 wait_seconds=$3 json_mode=$4 body=$5
+  local target_json target_line target_kind resolved_role target_home target_state target_task target_leader target_meta target_can
+  local sender_line sender_kind sender_ref sender_home sender_state sender_task sender_leader _sender_meta _sender_can
+  local ledger path existing outcome=delivered target_note_id='' target_record='' ring_rc=0
+  local target_copy_id target_copy_note_id='' sender_copy_id copy_rc=0 copy_json=''
+  local -a note_args copy_args
+
+  target_json=$(who_json "$target_role") || die "could not resolve target role $target_role"
+  target_line=$(who_line "$target_json")
+  IFS=$'\t' read -r target_kind resolved_role target_home target_state target_task target_leader target_meta target_can <<<"$target_line"
+  sender_line=$(sender_context)
+  IFS=$'\t' read -r sender_kind sender_ref sender_home sender_state sender_task sender_leader _sender_meta _sender_can <<<"$sender_line"
+  ledger=$(ledger_home_from_context "$sender_home")
+  path=$(ledger_path "$ledger" "$request_id")
+  if [ -f "$path" ]; then
+    existing=$(meta_value "$path" outcome)
+    [ -n "$existing" ] || existing=delivered
+    if [ "$wait_seconds" -ge 0 ]; then
+      if [ "$json_mode" -eq 1 ]; then
+        cmd_wait "$request_id" --timeout "$wait_seconds" --json
+      else
+        cmd_wait "$request_id" --timeout "$wait_seconds"
+      fi
+      return $?
+    fi
+    if [ "$json_mode" -eq 1 ]; then
+      json_status_from_meta "$path" 1 "$existing"
+    else
+      printf 'replay %s\n' "$request_id"
+    fi
+    [ "$existing" = queued ] && return 3
+    return 0
+  fi
+
+  case "$target_kind" in
+    leader)
+      local note_json note_rc=0
+      note_args=(note --request-id "$request_id" --from-kind "$sender_kind" --from-ref "$sender_ref")
+      if [ "$sender_home" != - ] && [ -n "$sender_home" ]; then
+        note_args+=(--reply-home "$sender_home")
+      fi
+      note_args+=(--json -)
+      note_json=$(printf '%s' "$body" | FM_HOME="$target_home" FM_STATE_OVERRIDE="$target_home/state" \
+        "$SCRIPT_DIR/fm-inbox.sh" "${note_args[@]}") || note_rc=$?
+      target_note_id=$(printf '%s' "$note_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null || true)
+      [ -n "$target_note_id" ] || die "target leader note did not return a note id"
+      [ "$note_rc" -eq 0 ] || outcome=queued
+      [ "$target_can" = true ] || outcome=queued
+      ;;
+    child)
+      local request_body
+      request_body=$(printf 'fm-ask request-id=%s\nfrom-kind=%s\nfrom-ref=%s\nreply-home=%s\n--\n%s' \
+        "$request_id" "$sender_kind" "$sender_ref" "${sender_home:--}" "$body")
+      target_record=$(fm_task_inbox_write "$target_state" "$target_task" "$request_body") || die "could not write target task inbox"
+      if [ -n "$target_meta" ] && [ -f "$target_meta" ]; then
+        fm_task_inbox_ring "$(fm_backend_of_meta "$target_meta")" \
+          "$(fm_backend_target_of_meta "$target_meta")" "$target_record" "$target_task" || ring_rc=$?
+      fi
+      [ "$target_can" = true ] || outcome=queued
+      ;;
+    *) die "target role $target_role has an unsupported kind: $target_kind" ;;
+  esac
+
+  if [ "$target_kind" = child ]; then
+    target_copy_id="${request_id}-target-leader"
+    valid_request_id "$target_copy_id" || die "request id is too long for the leader copy"
+    copy_args=(note --request-id "$target_copy_id" --from-kind "$sender_kind" --from-ref "$sender_ref")
+    if [ "$sender_home" != - ] && [ -n "$sender_home" ]; then
+      copy_args+=(--reply-home "$sender_home")
+    fi
+    copy_args+=(--json -)
+    copy_json=$(printf 'Peer request %s delivered directly to %s:\n%s' "$request_id" "$resolved_role" "$body" | \
+      FM_HOME="$target_home" FM_STATE_OVERRIDE="$target_home/state" "$SCRIPT_DIR/fm-inbox.sh" "${copy_args[@]}") || copy_rc=$?
+    target_copy_note_id=$(printf '%s' "$copy_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null || true)
+    if [ "$sender_kind" = child ] && [ "$sender_home" != "$target_home" ]; then
+      sender_copy_id="${request_id}-sender-leader"
+      valid_request_id "$sender_copy_id" || die "request id is too long for the sender leader copy"
+      printf 'Peer request %s sent from %s to %s:\n%s' "$request_id" "$sender_ref" "$resolved_role" "$body" | \
+        FM_HOME="$sender_home" FM_STATE_OVERRIDE="$sender_home/state" "$SCRIPT_DIR/fm-inbox.sh" note \
+        --request-id "$sender_copy_id" --from-kind "$target_kind" --from-ref "$resolved_role" - >/dev/null || copy_rc=$?
+    fi
+  fi
+  [ "$copy_rc" -eq 0 ] || printf 'fm-ask: warning: a leader copy could not be queued\n' >&2
+
+  write_meta "$path" request_id "$request_id" outcome "$outcome" \
+    sender_kind "$sender_kind" sender_ref "$sender_ref" sender_home "$ledger" \
+    sender_state "$sender_state" sender_task "$sender_task" sender_leader "$sender_leader" \
+    target_kind "$target_kind" target_role "$resolved_role" target_home "$target_home" target_state "$target_state" \
+    target_task "$target_task" target_leader "$target_leader" target_meta "$target_meta" \
+    target_copy_request_id "${target_copy_id:-}" \
+    target_copy_note_id "${target_copy_note_id:-}" \
+    target_note_id "$target_note_id" target_record "$target_record" ring_status "$ring_rc" || die "could not save request ledger"
+
+  if [ "$wait_seconds" -ge 0 ]; then
+    if [ "$json_mode" -eq 1 ]; then
+      cmd_wait "$request_id" --timeout "$wait_seconds" --json
+    else
+      cmd_wait "$request_id" --timeout "$wait_seconds"
+    fi
+    return $?
+  fi
+  if [ "$json_mode" -eq 1 ]; then
+    json_status_from_meta "$path" 1 "$outcome"
+  else
+    printf '%s %s target=%s\n' "$outcome" "$request_id" "$resolved_role"
+  fi
+  if [ "$outcome" = queued ]; then
+    return 3
+  fi
+}
+
+ROOT_HOME=$(root_home) || die "could not resolve the sender home"
+COMMAND=${1:-}
+case "$COMMAND" in
+  status)
+    shift
+    cmd_status "$@"
+    ;;
+  wait)
+    shift
+    cmd_wait "$@"
+    ;;
+  ''|-h|--help)
+    usage
+    ;;
+  *)
+    target_role=$COMMAND
+    shift
+    request_id=
+    wait_seconds=-1
+    json_mode=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --request-id)
+          [ "$#" -ge 2 ] || usage
+          request_id=$2
+          shift 2
+          ;;
+        --wait)
+          [ "$#" -ge 2 ] || usage
+          wait_seconds=$2
+          shift 2
+          ;;
+        --json) json_mode=1; shift ;;
+        --) shift; break ;;
+        *) usage ;;
+      esac
+    done
+    [ "$#" -gt 0 ] || usage
+    body=$*
+    [ -n "${body//[[:space:]]/}" ] || die "refusing an empty peer request"
+    if [ -z "$request_id" ]; then
+      request_id="ask-$(date +%s)-$$-$RANDOM"
+    fi
+    valid_request_id "$request_id" || die "invalid request id"
+    case "$wait_seconds" in
+      ''|*[!0-9]*) [ "$wait_seconds" = -1 ] || die "wait must be a nonnegative integer" ;;
+    esac
+    send_request "$target_role" "$request_id" "$wait_seconds" "$json_mode" "$body"
+    ;;
+esac

@@ -144,6 +144,7 @@ A `local-only` project is eligible for secondmate routing once its clone's origi
 A secondmate is idle by default and acts only on work routed by the main firstmate.
 It reconciles its own work under way after restart, then waits silently; an empty queue never authorizes a survey, audit, or self-directed improvement sweep.
 Do not reconstruct or supervise a secondmate's child tree from the main home.
+A secondmate may act on an in-scope peer request received through `fm-ask` as routed work, file it in its own backlog, and report it through its parent channel; the request never authorizes a merge, destructive or security-sensitive action, or discarding work.
 
 Route durable knowledge to its most specific owner:
 
@@ -285,6 +286,7 @@ Handle actionable wakes as follows:
 3. For `check:`, act on the named poll result, including merges, contribution signals, Relay events, process-to-event source results, and captain inbox notes; a handled inbox note is also acknowledged with `bin/fm-inbox.sh drain --ack <id>`, or it stays counted as still waiting for firstmate.
    A `check: secondmate <id> auto-relaunched` wake records a recovery that already completed - reconcile the mate's current state rather than relaunching again, and treat a repeat or a paused-bound wake as the signal to investigate why the mate keeps exiting.
    When the note needs a durable answer the submitter can read, publish it with `bin/fm-inbox.sh reply <id>` (the script header owns the reply contract) rather than leaving the answer only in this transcript.
+   A note whose `from_kind` and `from_ref` headers identify another role is a peer request, not the captain's approval; a leader may act on an in-scope request as routed work, while a child may answer questions or findings to any role but accepts new or different work only from its own leader.
 4. For `heartbeat:`, review the whole fleet from the structured fleet view, reconcile suspicious tasks and PR state, update the backlog, and never report an unchanged fleet as progress.
 
 Load `bearings` on a contributions check wake or when filing work linked to an upstream issue; its contribution-follow-up section owns triage and exact signal acknowledgement.

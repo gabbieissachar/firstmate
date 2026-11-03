@@ -1,0 +1,381 @@
+#!/usr/bin/env bash
+# fm-who.sh - resolve a Firstmate role to its durable home and live identity.
+#
+# This is a read-only role lookup. It reads task records, lock/readiness state,
+# and, when available, the lock holder's own Claude session metadata. It never
+# searches a peer list or changes a home.
+#
+# Usage:
+#   fm-who.sh [--json] <big-boss|leader-*|fm-<task-id>|<task-id>>
+#
+# Exit status is 0 for one resolved role, 1 for unknown roles, and 2 for an
+# ambiguous selector. The JSON object goes to stdout and the human summary to
+# stderr so callers can consume either surface without losing the other.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=bin/fm-leader-label-lib.sh
+. "$SCRIPT_DIR/fm-leader-label-lib.sh"
+# shellcheck source=bin/fm-secondmate-parent-lib.sh
+. "$SCRIPT_DIR/fm-secondmate-parent-lib.sh"
+# shellcheck source=bin/fm-backend.sh
+. "$SCRIPT_DIR/fm-backend.sh"
+
+die() { printf 'fm-who: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat >&2 <<'EOF'
+usage: fm-who.sh [--json] <big-boss|leader-*|fm-<task-id>|<task-id>>
+EOF
+  exit 1
+}
+
+real_dir() {
+  CDPATH='' cd -- "$1" 2>/dev/null && pwd -P
+}
+
+state_home_from_task_inbox() {
+  local inbox=${1%/}
+  case "$inbox" in
+    */state/*.inbox) real_dir "${inbox%/*}"/.. ;;
+    *) return 1 ;;
+  esac
+}
+
+root_from_parent() {
+  local home=$1 marker parent depth=0 seen='|'
+  home=$(real_dir "$home") || return 1
+  while [ -e "$home/.fm-secondmate-parent" ] || [ -L "$home/.fm-secondmate-parent" ]; do
+    marker="$home/.fm-secondmate-parent"
+    fm_secondmate_parent_record_parse "$marker" || return 1
+    case "$FM_SECONDMATE_PARENT_ROUTE" in
+      remote) break ;;
+      local)
+        parent=$(real_dir "$FM_SECONDMATE_PARENT_HOME") || return 1
+        case "|$seen|" in *"|$parent|"*) return 1 ;; esac
+        seen="${seen}${parent}|"
+        home=$parent
+        depth=$((depth + 1))
+        [ "$depth" -le 32 ] || return 1
+        ;;
+      *) return 1 ;;
+    esac
+  done
+  printf '%s\n' "$home"
+}
+
+resolve_root() {
+  local candidate current marker
+  if [ -n "${FM_MAIN_HOME:-}" ]; then
+    real_dir "$FM_MAIN_HOME" || return 1
+    return 0
+  fi
+  if [ -n "${FM_TASK_INBOX:-}" ] && candidate=$(state_home_from_task_inbox "$FM_TASK_INBOX"); then
+    root_from_parent "$candidate"
+    return 0
+  fi
+  if [ -n "${FM_HOME:-}" ] && [ -d "$FM_HOME" ]; then
+    candidate=$(real_dir "$FM_HOME") || return 1
+    FM_HOME="$candidate"
+    root_from_parent "$candidate"
+    return 0
+  fi
+  current=$(pwd -P)
+  while [ "$current" != / ]; do
+    marker="$current/.fm-secondmate-parent"
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+      fm_secondmate_parent_record_parse "$marker" || return 1
+      case "$FM_SECONDMATE_PARENT_ROUTE" in
+        local) root_from_parent "$current" ; return 0 ;;
+        remote) printf '%s\n' "$current" ; return 0 ;;
+      esac
+    fi
+    [ "$current" = "$(dirname "$current")" ] && break
+    current=$(dirname "$current")
+  done
+  real_dir "$FM_ROOT"
+}
+
+add_state() {
+  local candidate=$1 existing
+  [ -d "$candidate" ] || return 0
+  candidate=$(real_dir "$candidate") || return 0
+  for existing in "${STATE_DIRS[@]}"; do
+    [ "$existing" = "$candidate" ] && return 0
+  done
+  STATE_DIRS+=("$candidate")
+}
+
+meta_value() {
+  local meta=$1 key=$2 line value=
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "$key="*) value=${line#*=} ;;
+    esac
+  done < "$meta"
+  printf '%s' "$value"
+}
+
+discover_states() {
+  local root=$1 state meta kind home i=0
+  STATE_DIRS=()
+  add_state "$root/state"
+  while [ "$i" -lt "${#STATE_DIRS[@]}" ]; do
+    state=${STATE_DIRS[$i]}
+    i=$((i + 1))
+    for meta in "$state"/*.meta; do
+      [ -f "$meta" ] || continue
+      kind=$(meta_value "$meta" kind)
+      [ "$kind" = secondmate ] || continue
+      home=$(meta_value "$meta" home)
+      [ -n "$home" ] || continue
+      add_state "$home/state"
+    done
+  done
+}
+
+candidate_lines() {
+  local root=$1 state meta id kind home label owner_home
+  printf 'leader\tbig-boss\t%s\t%s\t-\t-\n' "$root" "$root/state"
+  for state in "${STATE_DIRS[@]}"; do
+    for meta in "$state"/*.meta; do
+      [ -f "$meta" ] || continue
+      id=${meta##*/}
+      id=${id%.meta}
+      kind=$(meta_value "$meta" kind)
+      home=$(meta_value "$meta" home)
+      [ -n "$home" ] || home=${state%/state}
+      home=$(real_dir "$home" 2>/dev/null || printf '%s' "$home")
+      if [ "$kind" = secondmate ]; then
+        label=$(fm_leader_label_of_meta "$meta")
+        [ -n "$label" ] || continue
+        printf 'leader\t%s\t%s\t%s\t%s\t%s\n' "$label" "$home" "$home/state" "$id" "$meta"
+        [ "$label" = "$id" ] || printf 'leader\t%s\t%s\t%s\t%s\t%s\n' "$id" "$home" "$home/state" "$id" "$meta"
+      else
+        owner_home=${state%/state}
+        printf 'child\tfm-%s\t%s\t%s\t%s\t%s\n' "$id" "$owner_home" "$state" "$id" "$meta"
+        printf 'child\t%s\t%s\t%s\t%s\t%s\n' "$id" "$owner_home" "$state" "$id" "$meta"
+      fi
+    done
+  done
+}
+
+emit_json() {
+  local status=${1-} role=${2-} kind=${3-} resolved=${4-} task_id=${5-} leader=${6-} home=${7-} state=${8-} meta=${9-} readiness=${10-} session_id=${11-} agents=${12-}
+  python3 - "$status" "$role" "$kind" "$resolved" "$task_id" "$leader" "$home" "$state" "$meta" "$readiness" "$session_id" "$agents" <<'PY'
+import json
+import sys
+
+status, role, kind, resolved, task_id, leader, home, state, meta, ready_raw, session_id, agents_raw = sys.argv[1:13]
+try:
+    readiness = json.loads(ready_raw) if ready_raw else None
+except json.JSONDecodeError:
+    readiness = None
+
+pid = None
+can_receive = "unknown"
+live = None
+if isinstance(readiness, dict):
+    lock = readiness.get("lock") or {}
+    pid = lock.get("pid")
+    lock_state = lock.get("state")
+    live = True if lock_state == "held" else False if lock_state in {"free", "stale"} else None
+    can_receive = readiness.get("can_receive", "unknown")
+
+session_name = None
+matched_session_id = None
+try:
+    agents = json.loads(agents_raw) if agents_raw else None
+except json.JSONDecodeError:
+    agents = None
+
+def walk(value):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from walk(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from walk(child)
+
+for item in walk(agents):
+    item_pid = item.get("pid") or item.get("process_id")
+    item_session = item.get("session_id") or item.get("id")
+    pid_match = pid is not None and str(item_pid) == str(pid)
+    session_match = session_id and str(item_session) == str(session_id)
+    if pid_match or session_match:
+        matched_session_id = item_session
+        session_name = (item.get("session_name") or item.get("name") or
+                        item.get("display_name") or item.get("title"))
+        break
+
+if status == "ok":
+    result = {
+        "schema": "fm-who.v1",
+        "role": role,
+        "resolved_role": resolved,
+        "kind": kind,
+        "task_id": task_id or None,
+        "leader": leader or None,
+        "home": home,
+        "state": state,
+        "meta": meta or None,
+        "pid": pid,
+        "live": live,
+        "session_id": session_id or matched_session_id,
+        "session_name": session_name,
+        "can_receive": can_receive,
+        "readiness": readiness,
+    }
+else:
+    result = {
+        "schema": "fm-who.v1",
+        "role": role,
+        "outcome": status,
+        "candidates": json.loads(resolved) if resolved else [],
+    }
+json.dump(result, sys.stdout, separators=(",", ":"))
+sys.stdout.write("\n")
+PY
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --json) shift ;;
+    -h|--help) usage ;;
+    --*) usage ;;
+    *) break ;;
+  esac
+done
+[ "$#" -eq 1 ] || usage
+ROLE=$1
+
+ROOT=$(resolve_root) || die "could not resolve a Firstmate home"
+ROOT=$(real_dir "$ROOT") || die "Firstmate home is unavailable: $ROOT"
+discover_states "$ROOT"
+
+matches=()
+while IFS=$'\t' read -r kind resolved home state task_id meta; do
+  [ -n "$resolved" ] || continue
+  case "$resolved" in
+    "$ROLE") matches+=("$kind"$'\t'"$resolved"$'\t'"$home"$'\t'"$state"$'\t'"$task_id"$'\t'"$meta") ;;
+  esac
+done < <(candidate_lines "$ROOT")
+
+if [ "${#matches[@]}" -eq 0 ]; then
+  suggestions=()
+  while IFS=$'\t' read -r kind resolved home state task_id meta; do
+    [ -n "$resolved" ] || continue
+    role_normalized=${ROLE//_/-}
+    role_lower=$(printf '%s' "$ROLE" | tr '[:upper:]' '[:lower:]')
+    resolved_lower=$(printf '%s' "$resolved" | tr '[:upper:]' '[:lower:]')
+    if [ "$role_normalized" = "$resolved" ] || [ "$role_lower" = "$resolved_lower" ]; then
+      suggestions+=("$resolved")
+    fi
+  done < <(candidate_lines "$ROOT")
+  suggestion_text=
+  if [ "${#suggestions[@]}" -gt 0 ]; then
+    suggestion_text="; near match: ${suggestions[*]}"
+  fi
+  emit_json unknown "$ROLE" "" "[]" "" "" "" "" "" "" ""
+  printf 'fm-who: unknown role %s%s\n' "$ROLE" "$suggestion_text" >&2
+  exit 1
+fi
+
+if [ "${#matches[@]}" -gt 1 ]; then
+  candidate_json=$(printf '%s\n' "${matches[@]}" | python3 -c 'import json,sys
+rows=[]
+for line in sys.stdin:
+    fields=line.rstrip("\n").split("\t")
+    rows.append({"kind":fields[0],"role":fields[1],"home":fields[2],"state":fields[3],"task_id":fields[4] or None})
+print(json.dumps(rows,separators=(",",":")))')
+  emit_json ambiguous "$ROLE" "" "$candidate_json" "" "" "" "" "" "" ""
+  printf 'fm-who: role %s is ambiguous:\n' "$ROLE" >&2
+  printf '%s\n' "${matches[@]}" | while IFS=$'\t' read -r kind resolved home state task_id meta; do
+    printf '  %s %s home=%s task=%s\n' "$kind" "$resolved" "$home" "${task_id:-none}"
+  done
+  exit 2
+fi
+
+IFS=$'\t' read -r KIND RESOLVED HOME STATE TASK_ID META <<<"${matches[0]}"
+[ "$TASK_ID" = - ] && TASK_ID=
+[ "$META" = - ] && META=
+SESSION_ID=
+if [ "$KIND" = child ]; then
+  CHILD_BACKEND=$(fm_backend_of_meta "$META")
+  CHILD_TARGET=$(fm_backend_target_of_meta "$META")
+  CHILD_AGENT_STATE=missing
+  CHILD_CAN_RECEIVE=false
+  if [ -n "$CHILD_TARGET" ] &&
+    fm_backend_target_exists "$CHILD_BACKEND" "$CHILD_TARGET" "$RESOLVED" 2>/dev/null; then
+    CHILD_AGENT_STATE=$(fm_backend_agent_state "$CHILD_BACKEND" "$CHILD_TARGET" 2>/dev/null || printf 'unknown')
+    case "$CHILD_AGENT_STATE" in
+      alive|unverified) CHILD_CAN_RECEIVE=true ;;
+    esac
+  fi
+  CHILD_PID=
+  if [ -n "$CHILD_TARGET" ]; then
+    CHILD_PID=$(fm_backend_agent_pids "$CHILD_BACKEND" "$CHILD_TARGET" 2>/dev/null | sed -n '1p' || true)
+  fi
+  READY=$(python3 - "$CHILD_BACKEND" "$CHILD_TARGET" "$CHILD_AGENT_STATE" "$CHILD_CAN_RECEIVE" "$CHILD_PID" <<'PY'
+import json
+import sys
+
+backend, target, agent_state, can_receive, pid = sys.argv[1:]
+lock = {"state": "held" if pid else "free"}
+if pid.isdigit():
+    lock["pid"] = int(pid)
+print(json.dumps({
+    "schema": "fm-who-readiness.v1",
+    "can_receive": can_receive == "true",
+    "agent_state": agent_state,
+    "backend": backend,
+    "target": target or None,
+    "lock": lock,
+}, separators=(",", ":")))
+PY
+  )
+else
+  READY=$(FM_HOME="$HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-inbox.sh" ready 2>/dev/null || true)
+  if [ -f "$STATE/.lock-session" ] && [ ! -L "$STATE/.lock-session" ]; then
+    SESSION_ID=$(sed -n '1p' "$STATE/.lock-session")
+  fi
+fi
+AGENTS_JSON=
+READY_PID=$(printf '%s' "$READY" | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin).get("lock", {}).get("pid") or "")
+except json.JSONDecodeError:
+    print("")' 2>/dev/null || true)
+if [ -n "$READY_PID" ] && command -v claude >/dev/null 2>&1; then
+  AGENTS_JSON=$(claude agents --json 2>/dev/null || true)
+fi
+LEADER=
+if [ "$KIND" = child ]; then
+  if [ "$HOME" = "$ROOT" ]; then
+    LEADER=big-boss
+  else
+    while IFS=$'\t' read -r _leader_kind _leader_role _leader_home _leader_state _leader_id _leader_meta; do
+      if [ "$_leader_home" = "$HOME" ]; then
+        LEADER=$_leader_role
+        break
+      fi
+    done < <(candidate_lines "$ROOT" | awk -F '\t' '$1 == "leader" {print $0}')
+  fi
+fi
+emit_json ok "$ROLE" "$KIND" "$RESOLVED" "$TASK_ID" "$LEADER" "$HOME" "$STATE" "$META" "$READY" "$SESSION_ID" "$AGENTS_JSON"
+python3 - "$KIND" "$RESOLVED" "$HOME" "$TASK_ID" "$SESSION_ID" "$READY" <<'PY' >&2
+import json, sys
+kind, role, home, task_id, session_id, raw = sys.argv[1:7]
+try:
+    ready = json.loads(raw) if raw else {}
+except json.JSONDecodeError:
+    ready = {}
+lock = ready.get("lock") or {}
+pid = lock.get("pid")
+print("fm-who: %s %s home=%s pid=%s session=%s can_receive=%s" %
+      (kind, role, home, pid if pid is not None else "unknown",
+       session_id or "unknown", ready.get("can_receive", "unknown")))
+PY

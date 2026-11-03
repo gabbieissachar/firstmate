@@ -20,8 +20,10 @@
 #           fleet work and must not become fleet work.
 #
 # Usage:
-#   fm-inbox.sh note [--request-id <id>] [--json] [--] <text>...
-#   fm-inbox.sh note [--request-id <id>] [--json] -   (body from stdin)
+#   fm-inbox.sh note [--request-id <id>] [--from-kind <kind>] [--from-ref <ref>]
+#                    [--reply-home <home>] [--json] [--] <text>...
+#   fm-inbox.sh note [--request-id <id>] [--from-kind <kind>] [--from-ref <ref>]
+#                    [--reply-home <home>] [--json] -   (body from stdin)
 #   fm-inbox.sh announce [--json] <id>
 #   fm-inbox.sh reply [--json] <id> <text>... | reply [--json] <id> -
 #   fm-inbox.sh receipts [--after <cursor>] [--all-pending] [--all-handled] [--all-replies]
@@ -237,6 +239,20 @@ valid_note_id() {
   return 0
 }
 
+valid_note_header_value() {
+  case "$1" in
+    ''|*[[:space:]]*|*=*) return 1 ;;
+  esac
+  return 0
+}
+
+valid_reply_home() {
+  case "$1" in
+    /*) valid_note_header_value "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
 note_path() {  # <id>
   if [ -f "$INBOX/$1.note" ]; then
     printf '%s\n' "$INBOX/$1.note"
@@ -333,8 +349,22 @@ PY
 #
 # Returns 2 without waking when the note is no longer pending: firstmate has
 # already acknowledged it, so a wake would only spend a turn on an empty inbox.
-announce_note() {  # <id> <summary>
-  local id=$1 summary=$2 lib="$FM_ROOT/bin/fm-wake-lib.sh" status=0
+note_wake_subject() {  # <note-path>
+  local path=$1 from_ref from_kind
+  [ -f "$path" ] || { printf 'captain inbox note'; return 0; }
+  from_ref=$(sed -n '/^--$/q;/^from_ref=/s/^from_ref=//p' "$path")
+  from_kind=$(sed -n '/^--$/q;/^from_kind=/s/^from_kind=//p' "$path")
+  if [ -n "$from_ref" ]; then
+    printf 'note from %s' "$from_ref"
+  elif [ -n "$from_kind" ]; then
+    printf 'note from %s' "$from_kind"
+  else
+    printf 'captain inbox note'
+  fi
+}
+
+announce_note() {  # <id> <summary> [subject]
+  local id=$1 summary=$2 subject=${3:-captain inbox note} lib="$FM_ROOT/bin/fm-wake-lib.sh" status=0
   if note_announced "$id"; then
     return 0
   fi
@@ -353,7 +383,7 @@ announce_note() {  # <id> <summary>
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
     return 2
   fi
-  if fm_wake_append_locked check "inbox:$id" "check: captain inbox note $id - $summary"; then
+  if fm_wake_append_locked check "inbox:$id" "check: $subject $id - $summary"; then
     mark_announced "$id"
   else
     status=1
@@ -364,8 +394,10 @@ announce_note() {  # <id> <summary>
 
 finish_note_result() {  # <outcome> <id> <request-id> <json> <strict-exit> <summary>
   local outcome=$1 id=$2 request_id=$3 json=$4 strict=$5 summary=$6
-  local announced=0 acknowledged=0 path="$INBOX/$id.note" rc=0
-  announce_note "$id" "$summary" || rc=$?
+  local announced=0 acknowledged=0 path="$INBOX/$id.note" rc=0 subject
+  [ -f "$path" ] || path="$INBOX/handled/$id.note"
+  subject=$(note_wake_subject "$path")
+  announce_note "$id" "$summary" "$subject" || rc=$?
   case "$rc" in
     0) announced=1 ;;
     2) acknowledged=1 ;;
@@ -470,7 +502,7 @@ queue_note() {
 }
 
 cmd_note() {
-  local body json=0 request_id=""
+  local body json=0 request_id="" from_kind="" from_ref="" reply_home="" extra=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --json) json=1; shift ;;
@@ -481,25 +513,46 @@ cmd_note() {
           || die "invalid request id (use 1-128 characters: A-Za-z0-9._:-)"
         shift 2
         ;;
+      --from-kind)
+        [ "$#" -ge 2 ] || die "usage: fm-inbox.sh note [--request-id <id>] [--from-kind <kind>] [--from-ref <ref>] [--reply-home <home>] [--json] [--] <text>... (or: note -)"
+        from_kind=$2
+        valid_note_header_value "$from_kind" || die "invalid sender kind"
+        shift 2
+        ;;
+      --from-ref)
+        [ "$#" -ge 2 ] || die "usage: fm-inbox.sh note [--request-id <id>] [--from-kind <kind>] [--from-ref <ref>] [--reply-home <home>] [--json] [--] <text>... (or: note -)"
+        from_ref=$2
+        valid_note_header_value "$from_ref" || die "invalid sender reference"
+        shift 2
+        ;;
+      --reply-home)
+        [ "$#" -ge 2 ] || die "usage: fm-inbox.sh note [--request-id <id>] [--from-kind <kind>] [--from-ref <ref>] [--reply-home <home>] [--json] [--] <text>... (or: note -)"
+        reply_home=$2
+        valid_reply_home "$reply_home" || die "invalid reply home"
+        shift 2
+        ;;
       --) shift; break ;;
-      -h|--help) die "usage: fm-inbox.sh note [--request-id <id>] [--json] [--] <text>... (or: note -)" ;;
+      -h|--help) die "usage: fm-inbox.sh note [--request-id <id>] [--from-kind <kind>] [--from-ref <ref>] [--reply-home <home>] [--json] [--] <text>... (or: note -)" ;;
       *) break ;;
     esac
   done
   if [ "$#" -eq 0 ]; then
-    die "usage: fm-inbox.sh note [--request-id <id>] [--json] [--] <text>... (or: note -)"
+    die "usage: fm-inbox.sh note [--request-id <id>] [--from-kind <kind>] [--from-ref <ref>] [--reply-home <home>] [--json] [--] <text>... (or: note -)"
   elif [ "$1" = "-" ]; then
-    [ "$#" -eq 1 ] || die "usage: fm-inbox.sh note [--request-id <id>] [--json] -"
+    [ "$#" -eq 1 ] || die "usage: fm-inbox.sh note [--request-id <id>] [--from-kind <kind>] [--from-ref <ref>] [--reply-home <home>] [--json] -"
     body=$(cat; printf .)
     body=${body%.}
   else
     body="$*"
   fi
-  queue_note text "$body" "" "$request_id" "$json"
+  [ -z "$from_kind" ] || extra="from_kind=$from_kind"
+  [ -z "$from_ref" ] || extra="${extra:+$extra$'\n'}from_ref=$from_ref"
+  [ -z "$reply_home" ] || extra="${extra:+$extra$'\n'}reply_home=$reply_home"
+  queue_note text "$body" "$extra" "$request_id" "$json"
 }
 
 cmd_announce() {
-  local json=0 id summary path state rc=0
+  local json=0 id summary path state rc=0 subject
   if [ "${1:-}" = "--json" ]; then
     json=1
     shift
@@ -509,6 +562,7 @@ cmd_announce() {
   valid_note_id "$id" || die "invalid note id"
   path=$(note_path "$id") || die "no such note: $id"
   summary=$(note_summary_from_body "$(read_note_body "$path")")
+  subject=$(note_wake_subject "$path")
   state=$(note_announce_state "$id" "$path")
   if [ "$state" != true ] && [ "$path" = "$INBOX/handled/$id.note" ]; then
     state=acknowledged
@@ -531,7 +585,7 @@ cmd_announce() {
       exit 1
       ;;
   esac
-  announce_note "$id" "$summary" || rc=$?
+  announce_note "$id" "$summary" "$subject" || rc=$?
   if [ "$rc" -eq 0 ]; then
     if [ "$json" -eq 1 ]; then
       emit_note_json created "$id" "" 1 1 "$path"
@@ -588,7 +642,7 @@ next_reply_seq() {
 }
 
 cmd_reply() {
-  local json=0 id body path staging seq
+  local json=0 id body path staging seq reply_home copy_body copy_rc=0 copy_from_home
   if [ "${1:-}" = "--json" ]; then
     json=1
     shift
@@ -633,6 +687,18 @@ cmd_reply() {
   } >"$staging"
   mv "$staging" "$REPLIES/$id"
   fm_lock_release "$REPLY_SEQ_LOCK"
+  reply_home=$(sed -n '/^--$/q;/^reply_home=/s/^reply_home=//p' "$path")
+  if [ -n "$reply_home" ] && [ "$reply_home" != "$FM_HOME" ]; then
+    copy_from_home=$FM_HOME
+    copy_body=$(printf 'Peer reply to request %s:\n%s' "$id" "$body")
+    printf '%s' "$copy_body" | FM_HOME="$reply_home" FM_STATE_OVERRIDE="$reply_home/state" \
+      "$SELF_DIR/fm-inbox.sh" note --request-id "reply-$id" \
+      --from-kind peer-reply --from-ref "$copy_from_home" - >/dev/null || copy_rc=$?
+    if [ "$copy_rc" -ne 0 ]; then
+      printf 'fm-inbox: reply %s is recorded here but could not be copied to %s\n' \
+        "$id" "$reply_home" >&2
+    fi
+  fi
   if [ "$json" -eq 1 ]; then
     need_python
     python3 - "$id" "$REPLIES/$id" <<'PY'
@@ -649,6 +715,7 @@ PY
   else
     printf 'replied %s\n' "$id"
   fi
+  [ "$copy_rc" -eq 0 ] || return 1
 }
 
 cmd_receipts() {
@@ -723,15 +790,22 @@ def list_notes(folder):
             continue
         meta, body = record
         note_id = meta.get("id") or path.name[:-5]
-        notes.append({
+        note = {
             "id": note_id,
             "at": meta.get("at"),
             "source": meta.get("source"),
             "request_id": meta.get("request_id"),
+            "from_kind": meta.get("from_kind"),
+            "from_ref": meta.get("from_ref"),
+            "reply_home": meta.get("reply_home"),
             "announce_marker": meta.get("announce_marker") == "1",
             "body": body,
             "path": str(path),
-        })
+        }
+        for optional in ("from_kind", "from_ref", "reply_home"):
+            if not note[optional]:
+                note.pop(optional)
+        notes.append(note)
     return notes
 
 # The cursor is the reply sequence, a strict total order in creation order.
@@ -1108,6 +1182,11 @@ cmd_list() {
     [ -e "$f" ] || break
     any=1
     printf '%s\n' "$(basename "$f" .note)"
+    sender_kind=$(sed -n '/^--$/q;/^from_kind=/s/^from_kind=//p' "$f")
+    sender_ref=$(sed -n '/^--$/q;/^from_ref=/s/^from_ref=//p' "$f")
+    if [ -n "$sender_kind" ] || [ -n "$sender_ref" ]; then
+      printf '    from: %s%s\n' "$sender_kind" "${sender_ref:+/$sender_ref}"
+    fi
     sed -n '/^--$/,$p' "$f" | tail -n +2 | sed 's/^/    /'
   done
   [ "$any" -eq 1 ] || printf '(inbox empty)\n'

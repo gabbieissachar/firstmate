@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# fm-who/fm-ask behavior tests: role identity, peer routing, replay, queueing,
+# acknowledgement, and reply return paths.
+set -u
+
+# shellcheck source=tests/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+if [ "$(type -t fm_test_tmproot 2>/dev/null || true)" != function ]; then
+  ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  FALLBACK_TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/fm-who-ask.XXXXXX")
+  trap ':' EXIT
+  fm_test_tmproot() { printf '%s\n' "$FALLBACK_TMP_ROOT"; }
+  pass() { printf 'ok - %s\n' "$1"; }
+  fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+  assert_equals() { [ "$1" = "$2" ] || fail "$3 (expected '$1', got '$2')"; }
+  assert_contains() { case "$1" in *"$2"*) ;; *) fail "$3" ;; esac; }
+  assert_grep() { grep -q -- "$1" "$2" || fail "$3"; }
+  assert_present() { [ -e "$1" ] || fail "$2"; }
+  expect_code() { [ "$1" = "$2" ] || fail "$3 (expected $1, got $2)"; }
+  fm_test_run() {
+    local name
+    printf '1..%s\n' "$#"
+    for name in "$@"; do "$name"; done
+    printf 'FM_TEST_COMPLETE\n'
+  }
+fi
+
+ROOT_BIN="$ROOT/bin"
+TMP_ROOT=$(fm_test_tmproot fm-who-ask)
+FLEET_SEQ=0
+FLEET_DIR=$TMP_ROOT
+
+make_home() {
+  local home="$FLEET_DIR/$1"
+  mkdir -p "$home/state/inbox" "$home/data" "$home/config"
+  (cd "$home" && pwd -P)
+}
+
+json_get() {
+  python3 -c 'import json,sys
+value=json.load(sys.stdin)
+for key in sys.argv[1:]:
+    value=value[int(key)] if isinstance(value,list) else value[key]
+print(value)' "$@"
+}
+
+setup_fleet() {
+  FLEET_SEQ=$((FLEET_SEQ + 1))
+  FLEET_DIR="$TMP_ROOT/fleet-$FLEET_SEQ"
+  ROOT_HOME=$(make_home root)
+  A_HOME=$(make_home leader-a)
+  B_HOME=$(make_home leader-b)
+  mkdir -p "$A_HOME/task-worktree" "$B_HOME/task-worktree"
+  printf 'kind=secondmate\nhome=%s\nleader_label=leader-a\n' "$A_HOME" > "$ROOT_HOME/state/mate-a.meta"
+  printf 'kind=secondmate\nhome=%s\nleader_label=leader-b\n' "$B_HOME" > "$ROOT_HOME/state/mate-b.meta"
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$ROOT_HOME" > "$A_HOME/.fm-secondmate-parent"
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$ROOT_HOME" > "$B_HOME/.fm-secondmate-parent"
+  printf 'kind=ship\nwindow=none\nhome=%s\n' "$A_HOME/task-worktree" > "$A_HOME/state/task-a.meta"
+  printf 'kind=ship\nwindow=none\nhome=%s\n' "$B_HOME/task-worktree" > "$B_HOME/state/task-b.meta"
+}
+
+test_who_resolves_roles_and_near_miss() {
+  setup_fleet
+  out=$(FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-who.sh" --json big-boss 2>/dev/null)
+  assert_equals leader "$(printf '%s' "$out" | json_get kind)" "big-boss resolves as a leader"
+  assert_equals "$ROOT_HOME" "$(printf '%s' "$out" | json_get home)" "big-boss resolves to the main home"
+  out=$(FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-who.sh" --json leader-a 2>/dev/null)
+  assert_equals leader "$(printf '%s' "$out" | json_get kind)" "leader-a resolves as a leader"
+  assert_equals "$A_HOME" "$(printf '%s' "$out" | json_get home)" "leader-a resolves to its home"
+  out=$(FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-who.sh" --json fm-task-a 2>/dev/null)
+  assert_equals child "$(printf '%s' "$out" | json_get kind)" "fm-task-a resolves as a child"
+  assert_equals "$A_HOME" "$(printf '%s' "$out" | json_get home)" "child lookup reports the owning Firstmate home"
+  assert_equals leader-a "$(printf '%s' "$out" | json_get leader)" "child identity carries its leader"
+  assert_equals False "$(printf '%s' "$out" | json_get can_receive)" "child readiness follows its own endpoint"
+  set +e
+  unknown=$(FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-who.sh" --json leader_a 2>&1)
+  rc=$?
+  set -e
+  expect_code 1 "$rc" "an unknown role exits one"
+  assert_contains "$unknown" "near match: leader-a" "unknown role suggests the hyphenated label"
+  pass "fm-who resolves primary, leader, child, and near-miss roles"
+}
+
+test_who_refuses_duplicate_labels() {
+  setup_fleet
+  printf 'kind=secondmate\nhome=%s\nleader_label=leader-a\n' "$B_HOME" > "$ROOT_HOME/state/mate-duplicate.meta"
+  set +e
+  out=$(FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-who.sh" --json leader-a 2>&1)
+  rc=$?
+  set -e
+  expect_code 2 "$rc" "duplicate leader labels exit two"
+  assert_contains "$out" "ambiguous" "duplicate labels are reported as ambiguous"
+  assert_contains "$out" "$A_HOME" "ambiguity lists the first candidate home"
+  assert_contains "$out" "$B_HOME" "ambiguity lists the second candidate home"
+  pass "fm-who refuses duplicate leader labels and lists every candidate"
+}
+
+test_leader_request_reply_and_replay() {
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  set +e
+  out=$(FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" leader-a --request-id leader-1 --json -- 'please answer' 2>/dev/null)
+  rc=$?
+  set -e
+  expect_code 3 "$rc" "a stopped leader request is queued"
+  note=$(find "$A_HOME/state/inbox" -maxdepth 1 -name '*.note' -print -quit)
+  note_id=$(basename "$note" .note)
+  assert_grep '^from_kind=leader$' "$note" "leader request records the sender kind"
+  assert_grep '^from_ref=big-boss$' "$note" "leader request records the sender role"
+  assert_grep "^reply_home=$ROOT_HOME$" "$note" "leader request records the return home"
+  set +e
+  replay=$(FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" leader-a --request-id leader-1 --json -- 'please answer' 2>/dev/null)
+  replay_rc=$?
+  set -e
+  expect_code 3 "$replay_rc" "a queued request replay keeps the queued result"
+  assert_contains "$replay" '"request_id":"leader-1"' "replay retains the request id"
+  assert_equals 1 "$(find "$A_HOME/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" "replay creates one leader note"
+  FM_HOME="$A_HOME" FM_STATE_OVERRIDE="$A_HOME/state" "$ROOT_BIN/fm-inbox.sh" reply "$note_id" 'answer returned'
+  status=$(FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" status leader-1 --json 2>/dev/null)
+  assert_equals replied "$(printf '%s' "$status" | json_get outcome)" "status reports a leader reply"
+  assert_equals 'answer returned' "$(printf '%s' "$status" | json_get reply)" "status returns the reply body"
+  assert_equals 1 "$(find "$ROOT_HOME/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" "the reply returns to the sender home"
+  pass "leader requests queue durably, replay once, and return replies"
+}
+
+test_child_routing_and_both_leader_copies() {
+  setup_fleet
+  set +e
+  out=$(FM_HOME="$A_HOME/task-worktree" FM_TASK_ID=task-a \
+    FM_TASK_INBOX="$A_HOME/state/task-a.inbox" "$ROOT_BIN/fm-ask.sh" fm-task-b \
+    --request-id child-1 --json -- 'child request' 2>/dev/null)
+  rc=$?
+  set -e
+  expect_code 3 "$rc" "a child request to another unavailable child is queued"
+  target_record=$(find "$B_HOME/state/task-b.inbox" -maxdepth 1 -name '*.msg' -print -quit)
+  assert_present "$target_record" "the target child receives a direct task record"
+  assert_grep '^fm-ask request-id=child-1$' "$target_record" "the direct child record carries the request id"
+  assert_equals 1 "$(find "$B_HOME/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" "the target leader receives a copy"
+  assert_equals 1 "$(find "$A_HOME/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" "the sender leader receives a copy"
+  pass "child-to-child requests reach the child and both leaders"
+}
+
+test_leader_to_child_and_child_to_leader() {
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  set +e
+  FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" fm-task-b \
+    --request-id leader-child --json -- 'leader to child' >/dev/null 2>/dev/null
+  rc=$?
+  set -e
+  expect_code 3 "$rc" "leader-to-child requests are queued when unavailable"
+  assert_equals 1 "$(find "$B_HOME/state/task-b.inbox" -maxdepth 1 -name '*.msg' | wc -l | tr -d ' ')" "leader-to-child writes the direct child record"
+  assert_equals 1 "$(find "$B_HOME/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" "leader-to-child writes the leader copy"
+  leader_copy=$(find "$B_HOME/state/inbox" -maxdepth 1 -name '*.note' -print -quit)
+  leader_copy_id=$(basename "$leader_copy" .note)
+  assert_grep "^reply_home=$ROOT_HOME$" "$leader_copy" "leader copy records the return home"
+  FM_HOME="$B_HOME" FM_STATE_OVERRIDE="$B_HOME/state" "$ROOT_BIN/fm-inbox.sh" \
+    reply "$leader_copy_id" 'child answer' >/dev/null
+  status=$(FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" status leader-child --json 2>/dev/null)
+  assert_equals replied "$(printf '%s' "$status" | json_get outcome)" "a leader copy can return a child reply"
+  assert_equals 'child answer' "$(printf '%s' "$status" | json_get reply)" "child reply text returns to the sender"
+  set +e
+  FM_HOME="$A_HOME" FM_MAIN_HOME="$ROOT_HOME" FM_TASK_ID=task-a \
+    FM_TASK_INBOX="$A_HOME/state/task-a.inbox" "$ROOT_BIN/fm-ask.sh" leader-b \
+    --request-id child-leader --json -- 'child to leader' >/dev/null 2>/dev/null
+  rc=$?
+  set -e
+  expect_code 3 "$rc" "child-to-leader requests are queued when unavailable"
+  assert_equals 2 "$(find "$B_HOME/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" "child-to-leader writes one leader note"
+  pass "leader-to-child and child-to-leader routes use the owning home"
+}
+
+test_unavailable_child_can_be_handled_after_start() {
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  set +e
+  FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" fm-task-b \
+    --request-id deferred-1 --json -- 'handle later' >/dev/null 2>/dev/null
+  rc=$?
+  set -e
+  expect_code 3 "$rc" "an unavailable child request is queued"
+  record=$(find "$B_HOME/state/task-b.inbox" -maxdepth 1 -name '*.msg' -print -quit)
+  mkdir -p "$B_HOME/state/task-b.inbox/handled"
+  mv "$record" "$B_HOME/state/task-b.inbox/handled/"
+  status=$(FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" status deferred-1 --json 2>/dev/null)
+  assert_equals acknowledged "$(printf '%s' "$status" | json_get outcome)" "status sees the later acknowledgement"
+  pass "queued child work remains durable until the target handles it"
+}
+
+fm_test_run \
+  test_who_resolves_roles_and_near_miss \
+  test_who_refuses_duplicate_labels \
+  test_leader_request_reply_and_replay \
+  test_child_routing_and_both_leader_copies \
+  test_leader_to_child_and_child_to_leader \
+  test_unavailable_child_can_be_handled_after_start
