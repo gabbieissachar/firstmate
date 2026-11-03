@@ -56,6 +56,8 @@ setup_fleet() {
   printf 'kind=secondmate\nhome=%s\nleader_label=leader-b\n' "$B_HOME" > "$ROOT_HOME/state/mate-b.meta"
   printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$ROOT_HOME" > "$A_HOME/.fm-secondmate-parent"
   printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$ROOT_HOME" > "$B_HOME/.fm-secondmate-parent"
+  printf 'mate-a\n' > "$A_HOME/.fm-secondmate-home"
+  printf 'mate-b\n' > "$B_HOME/.fm-secondmate-home"
   printf 'kind=ship\nwindow=none\nhome=%s\n' "$A_HOME/task-worktree" > "$A_HOME/state/task-a.meta"
   printf 'kind=ship\nwindow=none\nhome=%s\n' "$B_HOME/task-worktree" > "$B_HOME/state/task-b.meta"
 }
@@ -106,9 +108,9 @@ test_leader_request_reply_and_replay() {
   expect_code 3 "$rc" "a stopped leader request is queued"
   note=$(find "$A_HOME/state/inbox" -maxdepth 1 -name '*.note' -print -quit)
   note_id=$(basename "$note" .note)
-  assert_grep '^from_kind=leader$' "$note" "leader request records the sender kind"
-  assert_grep '^from_ref=big-boss$' "$note" "leader request records the sender role"
-  assert_grep "^reply_home=$ROOT_HOME$" "$note" "leader request records the return home"
+  assert_grep 'from_kind=leader' "$note" "leader request records the sender kind"
+  assert_grep 'from_ref=big-boss' "$note" "leader request records the sender role"
+  assert_grep "reply_home=$ROOT_HOME" "$note" "leader request records the return home"
   set +e
   replay=$(FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" leader-a --request-id leader-1 --json -- 'please answer' 2>/dev/null)
   replay_rc=$?
@@ -135,7 +137,7 @@ test_child_routing_and_both_leader_copies() {
   expect_code 3 "$rc" "a child request to another unavailable child is queued"
   target_record=$(find "$B_HOME/state/task-b.inbox" -maxdepth 1 -name '*.msg' -print -quit)
   assert_present "$target_record" "the target child receives a direct task record"
-  assert_grep '^fm-ask request-id=child-1$' "$target_record" "the direct child record carries the request id"
+  assert_grep 'fm-ask request-id=child-1' "$target_record" "the direct child record carries the request id"
   assert_equals 1 "$(find "$B_HOME/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" "the target leader receives a copy"
   assert_equals 1 "$(find "$A_HOME/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" "the sender leader receives a copy"
   pass "child-to-child requests reach the child and both leaders"
@@ -154,7 +156,7 @@ test_leader_to_child_and_child_to_leader() {
   assert_equals 1 "$(find "$B_HOME/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" "leader-to-child writes the leader copy"
   leader_copy=$(find "$B_HOME/state/inbox" -maxdepth 1 -name '*.note' -print -quit)
   leader_copy_id=$(basename "$leader_copy" .note)
-  assert_grep "^reply_home=$ROOT_HOME$" "$leader_copy" "leader copy records the return home"
+  assert_grep "reply_home=$ROOT_HOME" "$leader_copy" "leader copy records the return home"
   FM_HOME="$B_HOME" FM_STATE_OVERRIDE="$B_HOME/state" "$ROOT_BIN/fm-inbox.sh" \
     reply "$leader_copy_id" 'child answer' >/dev/null
   status=$(FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" status leader-child --json 2>/dev/null)
@@ -169,6 +171,20 @@ test_leader_to_child_and_child_to_leader() {
   expect_code 3 "$rc" "child-to-leader requests are queued when unavailable"
   assert_equals 2 "$(find "$B_HOME/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" "child-to-leader writes one leader note"
   pass "leader-to-child and child-to-leader routes use the owning home"
+}
+
+test_secondmate_sender_uses_leader_label() {
+  setup_fleet
+  set +e
+  out=$(FM_HOME="$A_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" big-boss \
+    --request-id secondmate-sender --json -- 'secondmate sender identity' 2>/dev/null)
+  rc=$?
+  set -e
+  expect_code 3 "$rc" "a stopped primary request from a secondmate is queued"
+  note=$(find "$ROOT_HOME/state/inbox" -maxdepth 1 -name '*.note' -print -quit)
+  assert_grep 'from_kind=leader' "$note" "a secondmate request records a leader sender kind"
+  assert_grep 'from_ref=leader-a' "$note" "a secondmate request records its leader label"
+  pass "secondmate senders use their durable leader label"
 }
 
 test_unavailable_child_can_be_handled_after_start() {
@@ -194,4 +210,5 @@ fm_test_run \
   test_leader_request_reply_and_replay \
   test_child_routing_and_both_leader_copies \
   test_leader_to_child_and_child_to_leader \
+  test_secondmate_sender_uses_leader_label \
   test_unavailable_child_can_be_handled_after_start

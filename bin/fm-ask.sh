@@ -12,6 +12,8 @@ FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # shellcheck source=bin/fm-backend.sh
 . "$SCRIPT_DIR/fm-backend.sh"
+# shellcheck source=bin/fm-leader-label-lib.sh
+. "$SCRIPT_DIR/fm-leader-label-lib.sh"
 # shellcheck source=bin/fm-task-inbox-lib.sh
 . "$SCRIPT_DIR/fm-task-inbox-lib.sh"
 
@@ -97,13 +99,27 @@ who_line() {
 }
 
 sender_role() {
-  local home
+  local home marker_id meta meta_home label
   if [ -n "${FM_TASK_ID:-}" ]; then
     printf 'fm-%s' "$FM_TASK_ID"
   elif [ -n "${FM_TASK_INBOX:-}" ]; then
     printf 'fm-%s' "$(basename "${FM_TASK_INBOX%/}" .inbox)"
   elif [ -n "${FM_HOME:-}" ] && [ -f "$FM_HOME/.fm-secondmate-home" ]; then
-    printf '%s' "$(sed -n '1p' "$FM_HOME/.fm-secondmate-home")"
+    home=$(CDPATH='' cd -- "$FM_HOME" 2>/dev/null && pwd -P) || return 1
+    marker_id=$(sed -n '1p' "$FM_HOME/.fm-secondmate-home")
+    for meta in "$ROOT_HOME/state"/*.meta; do
+      [ -f "$meta" ] || continue
+      [ "$(meta_value "$meta" kind)" = secondmate ] || continue
+      meta_home=$(meta_value "$meta" home)
+      meta_home=$(CDPATH='' cd -- "$meta_home" 2>/dev/null && pwd -P) || continue
+      [ "$meta_home" = "$home" ] || continue
+      label=$(fm_leader_label_of_meta "$meta")
+      [ -n "$label" ] || label=$(fm_leader_label_fallback "$marker_id")
+      [ -n "$label" ] || return 1
+      printf '%s' "$label"
+      return 0
+    done
+    return 1
   elif [ -n "${FM_HOME:-}" ] && home=$(CDPATH='' cd -- "$FM_HOME" 2>/dev/null && pwd -P) && [ "$home" = "$ROOT_HOME" ]; then
     printf 'big-boss'
   elif [ -z "${FM_HOME:-}" ] && [ -n "${FM_MAIN_HOME:-}" ]; then
