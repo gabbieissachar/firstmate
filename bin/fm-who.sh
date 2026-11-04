@@ -14,7 +14,16 @@
 set -euo pipefail
 # The role lookup is intentionally read-only.
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH=${BASH_SOURCE[0]}
+while [ -L "$SCRIPT_PATH" ]; do
+  SCRIPT_DIR=$(CDPATH='' cd -P -- "$(dirname "$SCRIPT_PATH")" 2>/dev/null && pwd -P) || exit 1
+  SCRIPT_TARGET=$(readlink "$SCRIPT_PATH") || exit 1
+  case "$SCRIPT_TARGET" in
+    /*) SCRIPT_PATH=$SCRIPT_TARGET ;;
+    *) SCRIPT_PATH="$SCRIPT_DIR/$SCRIPT_TARGET" ;;
+  esac
+done
+SCRIPT_DIR=$(CDPATH='' cd -P -- "$(dirname "$SCRIPT_PATH")" 2>/dev/null && pwd -P) || exit 1
 FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # shellcheck source=bin/fm-leader-label-lib.sh
