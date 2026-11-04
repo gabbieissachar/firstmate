@@ -71,6 +71,12 @@ A Claude task worker's launch brief and Firstmate steering-inbox messages arrive
 A `--secondmate` launch omits the statement because a secondmate operates under its own supervisor contract instead of a task worker's.
 On the t3code backend, follow the [per-directory worker-channel contract](../../../../../docs/t3code-backend.md#per-directory-harness-environment).
 
+## Fleet session identity
+
+Standard Claude crewmate, scout, and secondmate launches pass `--name` with the current Herdr tab label, so Claude's display name follows the Firstmate fleet role at launch and survives `/clear` and ordinary resume.
+The durable role remains Firstmate's record, not Claude's peer list.
+The targeted `SendMessage` PreToolUse hook redirects fleet-role recipients to `fm-ask`, while non-fleet recipients remain allowed.
+
 ## Skill listing budget
 
 Claude Code lists every skill name but keeps descriptions only within a budget of 1% of the model's context window, and on overflow it drops descriptions from the least-invoked skills first ([skills](https://code.claude.com/docs/en/skills#skill-descriptions-are-cut-short), read 2026-10-19).

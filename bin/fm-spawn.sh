@@ -543,6 +543,7 @@
 #                  state/<task-id>.claude-settings.json for a secondmate, which
 #                  also carries the claudeMdExcludes and skillOverrides entries
 #                  of a generated trimmed context
+#     __CLAUDENAME__ the Herdr tab label used as Claude's display name
 #     __CLAUDESMCONTEXT__ claude secondmate only: --append-system-prompt-file naming the
 #                  generated AGENTS.override.md, or empty without one
 #     __CODEXSMSKILLS__ codex secondmate only: a -c skills.config override disabling
@@ -2779,7 +2780,7 @@ launch_template() {
   # and append the generated AGENTS.override.md as the system prompt instead;
   # otherwise all three are empty and the secondmate loads the full contract.
   claude)
-    printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude __CLAUDEPERMFLAG__ __CLAUDEADDDIRS__--settings __CLAUDESETTINGS__ '
+    printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude __CLAUDEPERMFLAG__ __CLAUDEADDDIRS__--settings __CLAUDESETTINGS__ --name __CLAUDENAME__ '
     if [ "$kind" = secondmate ]; then
       printf '%s' '__CLAUDESMCONTEXT__'
     fi
@@ -4873,6 +4874,8 @@ W="fm-$ID"
 # for every other kind, and for a secondmate with no label on record.
 LEADER_LABEL=''
 [ "$KIND" != secondmate ] || LEADER_LABEL=$(fm_leader_label_of_meta "$STATE/$ID.meta")
+HERDR_TAB_LABEL=$W
+[ "$KIND" != secondmate ] || [ -z "$LEADER_LABEL" ] || HERDR_TAB_LABEL=$LEADER_LABEL
 if [ "$RELAUNCH" -eq 1 ]; then
   # A secondmate's home already resolved WT above through the same validation a
   # fresh secondmate spawn uses; every other kind takes the recorded worktree.
@@ -6583,6 +6586,8 @@ BUSY_GEN=
       j_stop=$(json_escape "${stop_turnend}$busy_cmd_prefix idle $busy_suffix --event stop 2>/dev/null || true")
       stop_entry="\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stop\"},$gauge_stop_hook]}],"
     fi
+    j_sendmessage=$(json_escape "$(shell_quote "$FM_ROOT/bin/fm-sendmessage-guard.sh") --claude")
+    sendmessage_entry="\"PreToolUse\":[{\"matcher\":\"SendMessage\",\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sendmessage\"}]}],"
     # The typing detector (bin/fm-captain-typed.sh) rides the same event as a
     # second command. It reads the submitted prompt from the hook's stdin, only
     # ever touches state/<id>.captain-typed, and prints nothing, because a
@@ -6593,7 +6598,7 @@ BUSY_GEN=
       j_typed=$(json_escape "$(shell_quote "$FM_ROOT/bin/fm-captain-typed.sh") $(shell_quote "$STATE_REAL") $(shell_quote "$ID") >/dev/null 2>&1 || true")
       submit_hooks="$submit_hooks,{\"type\":\"command\",\"command\":\"$j_typed\"}"
     fi
-    hooks_json="\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[$submit_hooks]}],${stop_entry}\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stopfail\"}]}],\"SessionEnd\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sessionend\"}]}]}"
+    hooks_json="\"hooks\":{${sendmessage_entry}\"UserPromptSubmit\":[{\"hooks\":[$submit_hooks]}],${stop_entry}\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stopfail\"}]}],\"SessionEnd\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sessionend\"}]}]}"
     if [ "$KIND" = secondmate ]; then
       session_keys='"feedbackDrafts":"off",'
       if [ "$KEEP_AI_TRAILERS" != 1 ]; then
@@ -7539,12 +7544,21 @@ LAUNCH=${LAUNCH//__PIRESUME__/$RESUME_ARGS}
 LAUNCH=${LAUNCH//__CLAUDEPERMFLAG__/$CLAUDE_PERM_FLAG}
 LAUNCH=${LAUNCH//__CLAUDESMCONTEXT__/$CLAUDE_SM_CONTEXT}
 LAUNCH=${LAUNCH//__CODEXSMSKILLS__/$CODEX_SM_SKILLS}
+CLAUDE_SESSION_NAME=$HERDR_TAB_LABEL
+if [ "$BACKEND" = herdr ] && [ -n "${HERDR_SES:-}" ] &&
+  [ -n "${HERDR_WORKSPACE_ID:-}" ] && [ -n "${HERDR_TAB_ID:-}" ]; then
+  live_tab_label=$(fm_backend_herdr_tab_label "$HERDR_SES" "$HERDR_WORKSPACE_ID" "$HERDR_TAB_ID" 2>/dev/null || true)
+  [ -z "$live_tab_label" ] || CLAUDE_SESSION_NAME=$live_tab_label
+fi
+LAUNCH=${LAUNCH//__CLAUDENAME__/$(shell_quote "$CLAUDE_SESSION_NAME")}
 case "$LAUNCH" in
 *__CLAUDESETTINGS__*)
   if [ "$KIND" = secondmate ]; then
     LAUNCH=${LAUNCH//__CLAUDESETTINGS__/$(shell_quote "$STATE_REAL/$ID.claude-settings.json")}
   else
-    claude_settings="'{\"feedbackDrafts\":\"off\"__CLAUDEATTRIBUTION__}'"
+    claude_guard_command=$(json_escape "$(shell_quote "$FM_ROOT/bin/fm-sendmessage-guard.sh") --claude")
+    claude_settings_json="{\"feedbackDrafts\":\"off\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"SendMessage\",\"hooks\":[{\"type\":\"command\",\"command\":\"$claude_guard_command\"}]}]}__CLAUDEATTRIBUTION__}"
+    claude_settings=$(shell_quote "$claude_settings_json")
     LAUNCH=${LAUNCH//__CLAUDESETTINGS__/$claude_settings}
   fi
   ;;

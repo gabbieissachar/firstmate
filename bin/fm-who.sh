@@ -12,6 +12,7 @@
 # ambiguous selector. The JSON object goes to stdout and the human summary to
 # stderr so callers can consume either surface without losing the other.
 set -euo pipefail
+# The role lookup is intentionally read-only.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -68,6 +69,19 @@ root_from_parent() {
 
 resolve_root() {
   local candidate current marker
+  current=$(pwd -P)
+  while [ "$current" != / ]; do
+    marker="$current/.fm-secondmate-parent"
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+      fm_secondmate_parent_record_parse "$marker" || return 1
+      case "$FM_SECONDMATE_PARENT_ROUTE" in
+        local) root_from_parent "$current"; return 0 ;;
+        remote) printf '%s\n' "$current"; return 0 ;;
+      esac
+    fi
+    [ "$current" = "$(dirname "$current")" ] && break
+    current=$(dirname "$current")
+  done
   if [ -n "${FM_MAIN_HOME:-}" ]; then
     real_dir "$FM_MAIN_HOME" || return 1
     return 0
@@ -82,19 +96,6 @@ resolve_root() {
     root_from_parent "$candidate"
     return 0
   fi
-  current=$(pwd -P)
-  while [ "$current" != / ]; do
-    marker="$current/.fm-secondmate-parent"
-    if [ -e "$marker" ] || [ -L "$marker" ]; then
-      fm_secondmate_parent_record_parse "$marker" || return 1
-      case "$FM_SECONDMATE_PARENT_ROUTE" in
-        local) root_from_parent "$current" ; return 0 ;;
-        remote) printf '%s\n' "$current" ; return 0 ;;
-      esac
-    fi
-    [ "$current" = "$(dirname "$current")" ] && break
-    current=$(dirname "$current")
-  done
   real_dir "$FM_ROOT"
 }
 
@@ -136,9 +137,23 @@ discover_states() {
   done
 }
 
+herdr_live_label() {
+  local meta=$1 backend session workspace tab
+  [ -f "$meta" ] || return 1
+  backend=$(meta_value "$meta" backend)
+  [ "$backend" = herdr ] || return 1
+  type -t fm_backend_herdr_tab_label >/dev/null 2>&1 || fm_backend_source herdr >/dev/null 2>&1 || return 1
+  session=$(meta_value "$meta" herdr_session)
+  workspace=$(meta_value "$meta" herdr_workspace_id)
+  tab=$(meta_value "$meta" herdr_tab_id)
+  [ -n "$session" ] && [ -n "$workspace" ] && [ -n "$tab" ] || return 1
+  fm_backend_herdr_tab_label "$session" "$workspace" "$tab"
+}
+
 candidate_lines() {
-  local root=$1 state meta id kind home label owner_home
+  local root=$1 state meta id kind home label owner_home live_label
   printf 'leader\tbig-boss\t%s\t%s\t-\t-\n' "$root" "$root/state"
+  printf 'leader\tfirstmate\t%s\t%s\t-\t-\n' "$root" "$root/state"
   for state in "${STATE_DIRS[@]}"; do
     for meta in "$state"/*.meta; do
       [ -f "$meta" ] || continue
@@ -153,22 +168,30 @@ candidate_lines() {
         [ -n "$label" ] || continue
         printf 'leader\t%s\t%s\t%s\t%s\t%s\n' "$label" "$home" "$home/state" "$id" "$meta"
         [ "$label" = "$id" ] || printf 'leader\t%s\t%s\t%s\t%s\t%s\n' "$id" "$home" "$home/state" "$id" "$meta"
+        live_label=$(herdr_live_label "$meta" 2>/dev/null || true)
+        if [ -n "$live_label" ] && [ "$live_label" != "$label" ] && [ "$live_label" != "$id" ]; then
+          printf 'leader\t%s\t%s\t%s\t%s\t%s\n' "$live_label" "$home" "$home/state" "$id" "$meta"
+        fi
       else
         owner_home=${state%/state}
         printf 'child\tfm-%s\t%s\t%s\t%s\t%s\n' "$id" "$owner_home" "$state" "$id" "$meta"
         printf 'child\t%s\t%s\t%s\t%s\t%s\n' "$id" "$owner_home" "$state" "$id" "$meta"
+        live_label=$(herdr_live_label "$meta" 2>/dev/null || true)
+        if [ -n "$live_label" ] && [ "$live_label" != "fm-$id" ] && [ "$live_label" != "$id" ]; then
+          printf 'child\t%s\t%s\t%s\t%s\t%s\n' "$live_label" "$owner_home" "$state" "$id" "$meta"
+        fi
       fi
     done
   done
 }
 
 emit_json() {
-  local status=${1-} role=${2-} kind=${3-} resolved=${4-} task_id=${5-} leader=${6-} home=${7-} state=${8-} meta=${9-} readiness=${10-} session_id=${11-} agents=${12-}
-  python3 - "$status" "$role" "$kind" "$resolved" "$task_id" "$leader" "$home" "$state" "$meta" "$readiness" "$session_id" "$agents" <<'PY'
+  local status=${1-} role=${2-} kind=${3-} resolved=${4-} task_id=${5-} leader=${6-} home=${7-} state=${8-} meta=${9-} readiness=${10-} session_id=${11-} agents=${12-} record_label=${13-} herdr_label=${14-}
+  python3 - "$status" "$role" "$kind" "$resolved" "$task_id" "$leader" "$home" "$state" "$meta" "$readiness" "$session_id" "$agents" "$record_label" "$herdr_label" <<'PY'
 import json
 import sys
 
-status, role, kind, resolved, task_id, leader, home, state, meta, ready_raw, session_id, agents_raw = sys.argv[1:13]
+status, role, kind, resolved, task_id, leader, home, state, meta, ready_raw, session_id, agents_raw, record_label, herdr_label = sys.argv[1:15]
 try:
     readiness = json.loads(ready_raw) if ready_raw else None
 except json.JSONDecodeError:
@@ -228,6 +251,11 @@ if status == "ok":
         "session_name": session_name,
         "can_receive": can_receive,
         "readiness": readiness,
+        "identity": {
+            "record_label": record_label or None,
+            "herdr_label": herdr_label or None,
+            "status": "disagreement" if record_label and herdr_label and record_label != herdr_label else "match",
+        },
     }
 else:
     result = {
@@ -365,17 +393,30 @@ if [ "$KIND" = child ]; then
     done < <(candidate_lines "$ROOT" | awk -F '\t' '$1 == "leader" {print $0}')
   fi
 fi
-emit_json ok "$ROLE" "$KIND" "$RESOLVED" "$TASK_ID" "$LEADER" "$HOME" "$STATE" "$META" "$READY" "$SESSION_ID" "$AGENTS_JSON"
-python3 - "$KIND" "$RESOLVED" "$HOME" "$TASK_ID" "$SESSION_ID" "$READY" <<'PY' >&2
+RECORD_LABEL=
+HERDR_LABEL=
+if [ "$KIND" = child ]; then
+  RECORD_LABEL="fm-$TASK_ID"
+elif [ -n "$META" ]; then
+  RECORD_LABEL=$(fm_leader_label_of_meta "$META")
+fi
+[ -z "$META" ] || HERDR_LABEL=$(herdr_live_label "$META" 2>/dev/null || true)
+emit_json ok "$ROLE" "$KIND" "$RESOLVED" "$TASK_ID" "$LEADER" "$HOME" "$STATE" "$META" "$READY" "$SESSION_ID" "$AGENTS_JSON" "$RECORD_LABEL" "$HERDR_LABEL"
+python3 - "$KIND" "$RESOLVED" "$HOME" "$TASK_ID" "$SESSION_ID" "$READY" "$RECORD_LABEL" "$HERDR_LABEL" <<'PY' >&2
 import json, sys
-kind, role, home, task_id, session_id, raw = sys.argv[1:7]
+kind, role, home, task_id, session_id, raw, record_label, herdr_label = sys.argv[1:9]
 try:
     ready = json.loads(raw) if raw else {}
 except json.JSONDecodeError:
     ready = {}
 lock = ready.get("lock") or {}
 pid = lock.get("pid")
-print("fm-who: %s %s home=%s pid=%s session=%s can_receive=%s" %
+identity = "match"
+if record_label and herdr_label and record_label != herdr_label:
+    identity = "disagreement(record=%s herdr=%s)" % (record_label, herdr_label)
+print("fm-who: %s %s home=%s pid=%s session=%s can_receive=%s identity=%s" %
       (kind, role, home, pid if pid is not None else "unknown",
-       session_id or "unknown", ready.get("can_receive", "unknown")))
+       session_id or "unknown", ready.get("can_receive", "unknown"), identity))
+if identity.startswith("disagreement"):
+    print("fm-who: running Claude session rename command: /rename %s" % record_label)
 PY

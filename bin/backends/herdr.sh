@@ -2706,6 +2706,18 @@ EOF
   printf '%s %s' "$tab_id" "$pane_id"
 }
 
+# fm_backend_herdr_tab_label: read one tab's current Herdr label. The label is
+# the source of truth for the Claude display name, so relaunches and other
+# callers must read it after endpoint placement instead of trusting a stale
+# Firstmate alias.
+fm_backend_herdr_tab_label() {  # <session> <workspace_id> <tab_id>
+  local session=$1 workspace=$2 tab=$3 tabs
+  [ -n "$session" ] && [ -n "$workspace" ] && [ -n "$tab" ] || return 1
+  tabs=$(fm_backend_herdr_cli "$session" tab list --workspace "$workspace" 2>/dev/null) || return 1
+  printf '%s' "$tabs" | jq -er --arg want "$tab" \
+    '.result.tabs[]? | select(.tab_id == $want) | .label' 2>/dev/null
+}
+
 # fm_backend_herdr_projection_create_task: create one disposable presentation
 # workspace and its normal fm-<id> task tab without looking up, adopting, or
 # reusing any existing workspace.

@@ -28,6 +28,9 @@ fi
 
 ROOT_BIN="$ROOT/bin"
 TMP_ROOT=$(fm_test_tmproot fm-who-ask)
+# Keep these fixture lookups independent of the checkout's optional
+# .fm-secondmate-parent marker.
+cd "$TMP_ROOT"
 FLEET_SEQ=0
 FLEET_DIR=$TMP_ROOT
 

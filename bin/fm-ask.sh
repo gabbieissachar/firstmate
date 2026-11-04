@@ -46,7 +46,20 @@ meta_value() {
 }
 
 root_home() {
-  local root current
+  local root current marker
+  current=$(pwd -P)
+  while [ "$current" != / ]; do
+    marker="$current/.fm-secondmate-parent"
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+      # shellcheck source=bin/fm-wake-lib.sh
+      . "$SCRIPT_DIR/fm-wake-lib.sh"
+      root=$(fm_firstmate_root_home "$current") || return 1
+      printf '%s' "$root"
+      return 0
+    fi
+    [ "$current" = "$(dirname "$current")" ] && break
+    current=$(dirname "$current")
+  done
   if [ -n "${FM_MAIN_HOME:-}" ]; then
     root=$(CDPATH='' cd -- "$FM_MAIN_HOME" 2>/dev/null && pwd -P) || return 1
     printf '%s' "$root"
