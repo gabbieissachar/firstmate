@@ -1,10 +1,19 @@
 #!/usr/bin/env bash
-# fm-ask.sh - durable peer requests between Firstmate leaders and children.
+# fm-ask.sh - durable peer requests between Firstmate leaders and children,
+# and to plain agent sessions that registered with bin/fm-session.sh.
 #
 # Usage:
 #   fm-ask.sh <role> [--request-id <id>] [--wait <seconds>] [--json] -- <text>
 #   fm-ask.sh status <request-id> [--json]
 #   fm-ask.sh wait <request-id> [--timeout <seconds>] [--json]
+#
+# <role> is big-boss, leader-*, a Firstmate worker (fm-<task-id>), or the name a
+# plain session registered with `fm-session register` (resolved by fm-who). A
+# session target gets a durable record in the session registry
+# (bin/fm-session-lib.sh); its per-turn hook shows the request to the agent,
+# and `fm-session reply` records the answer that `status` and `wait` return.
+# A registered plain session sends under its registered name, an unregistered
+# one as session-<id>; a peer request is never the captain's approval.
 set -euo pipefail
 
 SCRIPT_PATH=${BASH_SOURCE[0]}
@@ -25,6 +34,8 @@ FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/fm-leader-label-lib.sh"
 # shellcheck source=bin/fm-task-inbox-lib.sh
 . "$SCRIPT_DIR/fm-task-inbox-lib.sh"
+# shellcheck source=bin/fm-session-lib.sh
+. "$SCRIPT_DIR/fm-session-lib.sh"
 
 die() { printf 'fm-ask: %s\n' "$*" >&2; exit 1; }
 
@@ -105,15 +116,15 @@ who_json() {
 }
 
 who_fields() {
-  python3 - "$1" <<'PY'
+  printf '%s' "$1" | python3 -c '
 import json, sys
-data = json.loads(sys.argv[1])
+data = json.load(sys.stdin)
 for key in ("kind", "resolved_role", "home", "state", "task_id", "leader", "meta", "can_receive"):
     value = data.get(key)
     if isinstance(value, bool):
         value = "true" if value else "false"
     print(value if value not in (None, "") else "-")
-PY
+'
 }
 
 who_line() {
@@ -154,13 +165,25 @@ sender_role() {
 }
 
 sender_context() {
-  local candidate role status=0 line session_ref
+  local candidate role status=0 line session_ref registered registered_meta registered_sid
   role=$(sender_role || true)
   if [ -n "$role" ]; then
     candidate=$(who_json "$role") || status=$?
     if [ "$status" -eq 0 ]; then
       line=$(who_line "$candidate")
       printf '%s\n' "$line"
+      return 0
+    fi
+  fi
+  registered=$(fm_session_current_name "$(fm_session_registry_dir)" 2>/dev/null || true)
+  if [ -n "$registered" ] && fm_session_name_valid "$registered"; then
+    registered_meta=$(fm_session_meta_path "$(fm_session_registry_dir)" "$registered")
+    # A harness that exports a session id must match the id the name was
+    # registered under, so FM_SESSION_NAME cannot borrow another session's name.
+    registered_sid=$(fm_session_current_session_id)
+    if [ -f "$registered_meta" ] &&
+      { [ -z "$registered_sid" ] || [ "$registered_sid" = "$(fm_session_meta_get "$registered_meta" session_id)" ]; }; then
+      printf 'session\t%s\t-\t-\t-\t-\t-\tunknown\n' "$registered"
       return 0
     fi
   fi
@@ -241,6 +264,8 @@ if sys.argv[2] == "1":
 else:
     target = result["target"].get("role") or "unknown"
     print("%s %s target=%s" % (result["outcome"], result["request_id"], target))
+    if result["reply"]:
+        print("reply: " + result["reply"])
 PY
 }
 
@@ -306,6 +331,22 @@ PY
         fi
       fi
       ;;
+    session)
+      local record state_dir task_id reply_file
+      record=$(meta_value "$path" target_record)
+      state_dir=$(meta_value "$path" target_state)
+      task_id=$(meta_value "$path" target_task)
+      reply_file="$state_dir/$task_id.replies/$id"
+      if [ -f "$reply_file" ]; then
+        status_value=replied
+        reply_override_set=1
+        reply_override=$(awk 'body { print; next } $0 == "--" { body = 1 }' "$reply_file")
+      elif [ -f "$state_dir/$task_id.inbox/handled/$(basename "$record")" ]; then
+        status_value=acknowledged
+      elif [ -f "$record" ]; then
+        status_value=pending
+      fi
+      ;;
     child)
       local record state_dir task_id alternate_id
       record=$(meta_value "$path" target_record)
@@ -361,7 +402,12 @@ cmd_wait() {
     current=$(status_json "$id" 1)
     outcome=$(printf '%s' "$current" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("outcome", "pending"))')
     if [ "$outcome" != pending ]; then
-      if [ "$json_mode" -eq 1 ]; then printf '%s\n' "$current"; else printf '%s %s\n' "$outcome" "$id"; fi
+      if [ "$json_mode" -eq 1 ]; then
+        printf '%s\n' "$current"
+      else
+        printf '%s %s\n' "$outcome" "$id"
+        printf '%s' "$current" | python3 -c 'import json,sys; r=json.load(sys.stdin).get("reply"); print("reply: " + r) if r else None'
+      fi
       return 0
     fi
     now=$(date +%s)
@@ -423,12 +469,13 @@ send_request() {
       [ "$note_rc" -eq 0 ] || outcome=queued
       [ "$target_can" = true ] || outcome=queued
       ;;
-    child)
+    child|session)
       local request_body
+      [ "$target_kind" != session ] || target_home=$target_state
       request_body=$(printf 'fm-ask request-id=%s\nfrom-kind=%s\nfrom-ref=%s\nreply-home=%s\n--\n%s' \
         "$request_id" "$sender_kind" "$sender_ref" "${sender_home:--}" "$body")
       target_record=$(fm_task_inbox_write "$target_state" "$target_task" "$request_body") || die "could not write target task inbox"
-      if [ -n "$target_meta" ] && [ -f "$target_meta" ]; then
+      if [ "$target_kind" = child ] && [ -n "$target_meta" ] && [ -f "$target_meta" ]; then
         fm_task_inbox_ring "$(fm_backend_of_meta "$target_meta")" \
           "$(fm_backend_target_of_meta "$target_meta")" "$target_record" "$target_task" || ring_rc=$?
       fi
@@ -466,6 +513,11 @@ send_request() {
     target_copy_request_id "${target_copy_id:-}" \
     target_copy_note_id "${target_copy_note_id:-}" \
     target_note_id "$target_note_id" target_record "$target_record" ring_status "$ring_rc" || die "could not save request ledger"
+
+  if [ "$target_kind" = session ] && [ "$outcome" = queued ]; then
+    printf 'fm-ask: session %s is not known to be running; the request is saved and shows up when it takes its next turn\n' \
+      "$resolved_role" >&2
+  fi
 
   if [ "$wait_seconds" -ge 0 ]; then
     if [ "$json_mode" -eq 1 ]; then

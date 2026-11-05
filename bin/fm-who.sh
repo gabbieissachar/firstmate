@@ -6,7 +6,13 @@
 # searches a peer list or changes a home.
 #
 # Usage:
-#   fm-who.sh [--json] <big-boss|leader-*|fm-<task-id>|<task-id>>
+#   fm-who.sh [--json] [--no-sessions] <big-boss|leader-*|fm-<task-id>|<task-id>|<session-name>>
+#
+# A role that no Firstmate record names is looked up in the registry of plain
+# agent sessions (bin/fm-session-lib.sh), and resolves as kind "session" when
+# one registered under that name. --no-sessions skips that lookup. For a
+# session, can_receive is true when its recorded harness process is running,
+# false when it is not, and "unknown" when no process was recorded.
 #
 # Exit status is 0 for one resolved role, 1 for unknown roles, and 2 for an
 # ambiguous selector. The JSON object goes to stdout and the human summary to
@@ -32,12 +38,14 @@ FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/fm-secondmate-parent-lib.sh"
 # shellcheck source=bin/fm-backend.sh
 . "$SCRIPT_DIR/fm-backend.sh"
+# shellcheck source=bin/fm-session-lib.sh
+. "$SCRIPT_DIR/fm-session-lib.sh"
 
 die() { printf 'fm-who: %s\n' "$*" >&2; exit 1; }
 
 usage() {
   cat >&2 <<'EOF'
-usage: fm-who.sh [--json] <big-boss|leader-*|fm-<task-id>|<task-id>>
+usage: fm-who.sh [--json] [--no-sessions] <big-boss|leader-*|fm-<task-id>|<task-id>|<session-name>>
 EOF
   exit 1
 }
@@ -194,6 +202,40 @@ candidate_lines() {
   done
 }
 
+# A plain agent session that registered itself with fm-session. Prints the same
+# JSON shape as emit_json and the human line on stderr; fails when no session
+# is registered under <name>.
+resolve_session() {  # <name>
+  local name=$1 registry meta pid can session_id harness cwd
+  fm_session_name_valid "$name" || return 1
+  registry=$(fm_session_registry_dir)
+  meta=$(fm_session_meta_path "$registry" "$name")
+  [ -f "$meta" ] || return 1
+  pid=$(fm_session_meta_get "$meta" pid)
+  session_id=$(fm_session_meta_get "$meta" session_id)
+  harness=$(fm_session_meta_get "$meta" harness)
+  cwd=$(fm_session_meta_get "$meta" cwd)
+  case "$pid" in
+    ''|*[!0-9]*) can=unknown; pid= ;;
+    *) if fm_session_pid_alive "$pid"; then can=true; else can=false; fi ;;
+  esac
+  python3 -c '
+import json, sys
+name, state, meta, pid, can, session_id, harness, cwd = sys.argv[1:9]
+json.dump({
+    "schema": "fm-who.v1", "role": name, "resolved_role": name, "kind": "session",
+    "task_id": name, "leader": None, "home": None, "state": state, "meta": meta,
+    "pid": int(pid) if pid.isdigit() else None,
+    "live": None if can == "unknown" else can == "true",
+    "session_id": session_id or None, "harness": harness or None, "cwd": cwd or None,
+    "can_receive": "unknown" if can == "unknown" else can == "true",
+}, sys.stdout, separators=(",", ":"))
+sys.stdout.write("\n")
+' "$name" "$registry" "$meta" "$pid" "$can" "$session_id" "$harness" "$cwd"
+  printf 'fm-who: session %s harness=%s pid=%s session=%s cwd=%s can_receive=%s\n' \
+    "$name" "${harness:-unknown}" "${pid:-unknown}" "${session_id:-unknown}" "${cwd:-unknown}" "$can" >&2
+}
+
 emit_json() {
   local status=${1-} role=${2-} kind=${3-} resolved=${4-} task_id=${5-} leader=${6-} home=${7-} state=${8-} meta=${9-} readiness=${10-} session_id=${11-} agents=${12-} record_label=${13-} herdr_label=${14-}
   python3 - "$status" "$role" "$kind" "$resolved" "$task_id" "$leader" "$home" "$state" "$meta" "$readiness" "$session_id" "$agents" "$record_label" "$herdr_label" <<'PY'
@@ -278,9 +320,11 @@ sys.stdout.write("\n")
 PY
 }
 
+NO_SESSIONS=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --json) shift ;;
+    --no-sessions) NO_SESSIONS=1; shift ;;
     -h|--help) usage ;;
     --*) usage ;;
     *) break ;;
@@ -300,6 +344,10 @@ while IFS=$'\t' read -r kind resolved home state task_id meta; do
     "$ROLE") matches+=("$kind"$'\t'"$resolved"$'\t'"$home"$'\t'"$state"$'\t'"$task_id"$'\t'"$meta") ;;
   esac
 done < <(candidate_lines "$ROOT")
+
+if [ "${#matches[@]}" -eq 0 ] && [ "$NO_SESSIONS" -eq 0 ] && resolve_session "$ROLE"; then
+  exit 0
+fi
 
 if [ "${#matches[@]}" -eq 0 ]; then
   suggestions=()

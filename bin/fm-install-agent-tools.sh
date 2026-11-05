@@ -16,6 +16,7 @@ link_owned() {
 }
 link_owned "$LOCAL_BIN/fm-who" "$SOURCE_ROOT/bin/fm-who.sh"
 link_owned "$LOCAL_BIN/fm-ask" "$SOURCE_ROOT/bin/fm-ask.sh"
+link_owned "$LOCAL_BIN/fm-session" "$SOURCE_ROOT/bin/fm-session.sh"
 link_owned "$LOCAL_BIN/fm-sendmessage-guard.sh" "$SOURCE_ROOT/bin/fm-sendmessage-guard.sh"
 link_owned "$CLAUDE_SKILLS/fm-fleet-messaging" "$SOURCE_ROOT/skills/fm-fleet-messaging"
 settings=${FM_INSTALL_CLAUDE_SETTINGS:-$INSTALL_HOME/.claude/settings.json}
@@ -24,6 +25,12 @@ command -v jq >/dev/null 2>&1 || { echo 'fm-install-agent-tools: jq is required'
 command_path="$LOCAL_BIN/fm-sendmessage-guard.sh --claude"
 tmp=$(mktemp "${settings}.XXXXXX")
 jq --arg command "$command_path" '.hooks=(.hooks//{})|.hooks.PreToolUse=(.hooks.PreToolUse//[])|if any(.hooks.PreToolUse[]?; .matcher=="SendMessage" and any(.hooks[]?; .type=="command" and .command==$command)) then . else .hooks.PreToolUse += [{"matcher":"SendMessage","hooks":[{"type":"command","command":$command}]}] end' "$settings" > "$tmp"
+mv "$tmp" "$settings"
+# The per-prompt hook that shows a registered plain session its fm-ask requests
+# (bin/fm-session.sh). It prints nothing for any session that did not register.
+session_hook="$LOCAL_BIN/fm-session hook --claude"
+tmp=$(mktemp "${settings}.XXXXXX")
+jq --arg command "$session_hook" '.hooks=(.hooks//{})|.hooks.UserPromptSubmit=(.hooks.UserPromptSubmit//[])|if any(.hooks.UserPromptSubmit[]?; any(.hooks[]?; .type=="command" and .command==$command)) then . else .hooks.UserPromptSubmit += [{"hooks":[{"type":"command","command":$command}]}] end' "$settings" > "$tmp"
 mv "$tmp" "$settings"
 profile=${FM_INSTALL_PROFILE:-$INSTALL_HOME/.profile}; mkdir -p "$(dirname "$profile")"; touch "$profile"
 # shellcheck disable=SC2016

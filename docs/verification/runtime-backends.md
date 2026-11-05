@@ -3631,3 +3631,19 @@ Teardown swept the session's serve/hold daemons plus the harness processes they 
 - `send --wait`'s `started`/`working` proof against a real status-reporting harness; the lab run covered a non-reporting shell, whose verdict falls to the composer screen.
 - Native `status.state` reported by a real harness launched through `bin/fm-spawn.sh`.
 - How the `herdr.space` and `herdr.tab` labels display in Herdr.app.
+
+## Claude per-turn hook for plain sessions
+
+`bin/fm-session.sh hook --claude` is the Claude Code `UserPromptSubmit` hook that shows a registered plain session its pending `fm-ask` requests.
+Its input (`session_id`, `hook_event_name` on stdin), its output (`hookSpecificOutput.additionalContext`), and the `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID` variables the Bash tool exports are Claude Code behavior, so the opt-in live guard proves them end to end and fails naming the Claude version.
+The guard registers a headless session, sends it a request from another plain session, resumes the same session id, and checks that the agent answered and that `fm-ask status` returns the answer.
+Codex and Copilot are not covered: no per-turn injection exists for them, so their sessions can register and reply but must run `fm-session inbox` themselves.
+
+```sh
+FM_SESSION_LIVE_E2E=1 bin/fm-test-run.sh tests/fm-session-hook-live-e2e.test.sh
+```
+
+```text
+# 2026-11-05, claude 2.1.318 (Claude Code), model haiku
+ok - a registered Claude session sees an fm-ask request on its next turn and the reply returns (claude 2.1.318 (Claude Code))
+```

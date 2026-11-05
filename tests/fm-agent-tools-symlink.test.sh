@@ -37,6 +37,10 @@ test_installed_commands_start_through_symlinks() {
   expect_code 1 "$RUN_STATUS" "installed fm-ask reports usage"
   assert_grep 'usage: fm-ask.sh' "$output_file" "installed fm-ask starts through its symlink"
 
+  run_command "$output_file" "$FAKE_HOME/.local/bin/fm-session" --help
+  expect_code 1 "$RUN_STATUS" "installed fm-session reports usage"
+  assert_grep 'usage: fm-session.sh' "$output_file" "installed fm-session starts through its symlink"
+
   run_command "$output_file" "$FAKE_HOME/.local/bin/fm-sendmessage-guard.sh" --claude \
     <<< '{"tool_input":{"to":"leader-lab"}}'
   expect_code 2 "$RUN_STATUS" "installed guard denies a fleet role"
