@@ -24,6 +24,13 @@
 #   .by-session/<id>        one line: the name registered by that harness
 #                           session id, so a per-turn hook can find the inbox
 #                           from the session id the harness hands it
+#   .opt-out/<id>           the session ran `fm-session unregister`: the hook
+#                           must not register it by its Herdr tab label again
+#
+# A meta record carries name_source=explicit|label. `explicit` (also what a
+# record without the key means) is a name the session typed; `label` is a name
+# the per-turn hook took from the session's Herdr tab label and keeps in step
+# with it. A label-derived name is never allowed to replace an explicit one.
 #
 # No side effects on source. Pure helpers, safe to source from a per-prompt hook.
 
@@ -151,4 +158,72 @@ fm_session_current_name() {  # <registry> [session-id]
   name=$(fm_session_name_of_session_id "$1" "$id") || return 1
   [ -n "$name" ] || return 1
   printf '%s' "$name"
+}
+
+# The name source recorded in a meta file: `label` or `explicit` (the default).
+fm_session_name_source() {  # <meta-path>
+  if [ "$(fm_session_meta_get "$1" name_source)" = label ]; then
+    printf label
+  else
+    printf explicit
+  fi
+}
+
+# Whether <name> is held by another running session: a record whose session id
+# and process both differ from the caller's and whose process is alive. The same
+# session, or a new process of it (/clear, resume), can always rebind its name,
+# and a stopped holder's name can be taken over.
+fm_session_name_held_by_other() {  # <registry> <name> <session-id> <pid>
+  local meta old_sid old_pid
+  meta=$(fm_session_meta_path "$1" "$2")
+  [ -f "$meta" ] || return 1
+  old_sid=$(fm_session_meta_get "$meta" session_id)
+  old_pid=$(fm_session_meta_get "$meta" pid)
+  [ "$old_sid" != "$3" ] && [ "$old_pid" != "$4" ] && fm_session_pid_alive "$old_pid"
+}
+
+# Whether a Herdr tab label can be used as a session name as it is.
+# Returns 0 when it can, 1 when it fails the name rules, 2 when it is reserved.
+fm_session_label_usable() {  # <label>
+  fm_session_name_valid "$1" || return 1
+  if fm_session_name_reserved "$1"; then
+    return 2
+  fi
+  return 0
+}
+
+# The current Herdr label of the tab this session runs in, read with one
+# read-only `herdr tab get` on the tab id Herdr exports into every pane
+# (HERDR_TAB_ID, with HERDR_BIN_PATH naming the client). The query is bounded by
+# FM_SESSION_HERDR_TIMEOUT_MS (default 1000) because the per-turn hook calls it.
+# Returns 0 and prints the label; 1 when the session is not in a Herdr pane;
+# 2 when the label cannot be read (server down, timeout, no label).
+fm_session_herdr_tab_label() {
+  local bin tmp pid ticks=0 limit rc=0 label body
+  [ "${HERDR_ENV:-}" = 1 ] && [ -n "${HERDR_TAB_ID:-}" ] || return 1
+  case "$HERDR_TAB_ID" in *[!A-Za-z0-9._:-]*) return 2 ;; esac
+  bin=${HERDR_BIN_PATH:-herdr}
+  tmp=$(mktemp "${TMPDIR:-/tmp}/fm-session-label.XXXXXX") || return 2
+  "$bin" tab get "$HERDR_TAB_ID" >"$tmp" 2>/dev/null </dev/null &
+  pid=$!
+  limit=$(( ${FM_SESSION_HERDR_TIMEOUT_MS:-1000} / 10 ))
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$ticks" -ge "$limit" ]; then
+      kill "$pid" 2>/dev/null
+      break
+    fi
+    ticks=$((ticks + 1))
+    sleep 0.01
+  done
+  wait "$pid" 2>/dev/null || rc=$?
+  label=
+  if [ "$rc" -eq 0 ]; then
+    body=$(<"$tmp")
+    if [[ "$body" =~ \"label\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then
+      label=${BASH_REMATCH[1]}
+    fi
+  fi
+  rm -f "$tmp"
+  [ -n "$label" ] || return 2
+  printf '%s' "$label"
 }

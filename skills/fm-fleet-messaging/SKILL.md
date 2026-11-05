@@ -17,6 +17,8 @@ An agent session that Firstmate did not start has no inbox until it registers.
 Run `fm-session register <name>` inside the session, with a short name such as `docs-bot`.
 Other sessions then reach it with `fm-ask <name> -- "<request>"`.
 Pick a name that is not a fleet role: `big-boss`, `leader-*`, `fm-*` and `session-*` are refused.
+In a Herdr tab, `fm-session register` with no name uses the tab's label, and a name you pass always wins.
+A Claude session in a Herdr tab that never registered is named by its tab label on its first turn, and the name follows a rename.
 Run `fm-session list` to see who is registered.
 
 ## Receiving requests

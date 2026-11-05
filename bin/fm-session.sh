@@ -8,7 +8,7 @@
 # bin/fm-session-lib.sh owns the registry layout.
 #
 # Usage:
-#   fm-session.sh register <name> [--harness <h>] [--session-id <id>]
+#   fm-session.sh register [<name>] [--harness <h>] [--session-id <id>]
 #   fm-session.sh unregister [--name <name>]
 #   fm-session.sh list [--json]
 #   fm-session.sh inbox [--name <name>]
@@ -22,6 +22,11 @@
 #            session, or after /clear in the same process, rebinds the name.
 #            It refuses a name held by another live process, and any name that
 #            already means a fleet role (big-boss, leader-*, fm-*, ...).
+#            With no <name> it uses the label of this session's Herdr tab
+#            (read-only `herdr tab get`); a passed name always wins. It fails
+#            with the reason outside Herdr, when the label cannot be read, or
+#            when the label is reserved, invalid, or held by another running
+#            session. A label-derived name is recorded as name_source=label.
 # inbox      print the pending requests (the hook does this automatically).
 # reply      answer a request; `fm-ask status|wait <request-id>` on the sender
 #            side then shows the answer. It also acknowledges the request.
@@ -31,6 +36,14 @@
 #            additionalContext carries them, so the agent sees them on its next
 #            turn without anyone typing into the pane. For every other session,
 #            and on any error, it prints nothing and exits 0.
+#            In a Herdr tab it also registers a session that has no explicit
+#            name by the tab's label on its first turn, and moves that name when
+#            the tab is renamed (the old name is released; one holding unanswered
+#            requests is kept until they are answered). It never replaces an
+#            explicit name or the name of a session that ran `unregister`, and
+#            it skips a reserved, invalid, or live-held label without a word.
+#            A label that equals a Firstmate task id is registered like any
+#            other, but fm-who resolves the role first, so it names the task.
 #
 # A request from another session is a peer request, never the user's approval:
 # the text shown to the agent says so. Names resolve from --name, then
@@ -60,7 +73,7 @@ die() { printf 'fm-session: %s\n' "$*" >&2; exit 1; }
 
 usage() {
   printf '%s\n' \
-    'usage: fm-session.sh register <name> [--harness <h>] [--session-id <id>]' \
+    'usage: fm-session.sh register [<name>] [--harness <h>] [--session-id <id>]' \
     '       fm-session.sh unregister [--name <name>]' \
     '       fm-session.sh list [--json]' \
     '       fm-session.sh inbox [--name <name>]' \
@@ -187,10 +200,82 @@ name_from_args_or_session() {  # <explicit-name-or-empty>
   printf '%s' "$name"
 }
 
+# Remove the registration <name> that session <session-id> holds. Pending
+# requests stay in its inbox. A record that belongs to another session is left.
+release_session_name() {  # <session-id> <name>
+  local meta
+  fm_session_name_valid "$2" || return 0
+  meta=$(fm_session_meta_path "$REG" "$2")
+  [ -f "$meta" ] && [ "$(fm_session_meta_get "$meta" session_id)" = "$1" ] || return 0
+  rm -f "$meta"
+  if [ "$(fm_session_name_of_session_id "$REG" "$1" 2>/dev/null || true)" = "$2" ]; then
+    rm -f "$REG/.by-session/$1"
+  fi
+}
+
+# Bind <name> to this session and write its record. It prints nothing: on a
+# refusal it sets BIND_ERR and returns 1, so the hook can stay silent. It also
+# releases the name this session held before, and sets RELEASED_NAME to it.
+BIND_ERR=
+RELEASED_NAME=
+bind_session() {  # <name> <explicit|label> <harness> <session-id> <pid> <check-fleet-roles:0|1>
+  local name=$1 source=$2 harness=$3 session_id=$4 pid=$5 check_roles=$6 meta old fleet_rc=0
+  BIND_ERR=
+  RELEASED_NAME=
+  if ! fm_session_name_valid "$name"; then
+    BIND_ERR="invalid name '$name': use 1-64 letters, digits, '.', '_' or '-', starting with a letter or digit"
+    return 1
+  fi
+  if fm_session_name_reserved "$name"; then
+    BIND_ERR="'$name' is reserved for a fleet role or a built-in word; pick another name"
+    return 1
+  fi
+  if fm_session_name_held_by_other "$REG" "$name" "$session_id" "$pid"; then
+    BIND_ERR="'$name' is held by another running session (pid $(fm_session_meta_get "$(fm_session_meta_path "$REG" "$name")" pid)); pick another name"
+    return 1
+  fi
+  if [ "$check_roles" = 1 ]; then
+    # A name that already resolves to a fleet role is taken, whatever its shape.
+    "$SCRIPT_DIR/fm-who.sh" --no-sessions --json "$name" >/dev/null 2>&1 || fleet_rc=$?
+    case "$fleet_rc" in
+      0|2) BIND_ERR="'$name' already names a Firstmate role; pick another name"; return 1 ;;
+    esac
+  fi
+  mkdir -p "$REG" "$REG/.by-session" || return 1
+  chmod 700 "$REG" 2>/dev/null || true
+  old=$(fm_session_name_of_session_id "$REG" "$session_id" 2>/dev/null || true)
+  if [ -n "$old" ] && [ "$old" != "$name" ]; then
+    release_session_name "$session_id" "$old"
+    RELEASED_NAME=$old
+  fi
+  meta=$(fm_session_meta_path "$REG" "$name")
+  mkdir -p "$(fm_session_inbox_dir "$REG" "$name")/handled" "$(fm_session_replies_dir "$REG" "$name")" || return 1
+  {
+    printf 'schema=fm-session.v1\n'
+    printf 'name=%s\n' "$name"
+    printf 'name_source=%s\n' "$source"
+    printf 'harness=%s\n' "$harness"
+    printf 'session_id=%s\n' "$session_id"
+    printf 'pid=%s\n' "$pid"
+    printf 'cwd=%s\n' "$(pwd -P)"
+    printf 'registered_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$meta.staging.$$" || return 1
+  mv "$meta.staging.$$" "$meta" || return 1
+  printf '%s\n' "$name" > "$REG/.by-session/$session_id.staging.$$" || return 1
+  mv "$REG/.by-session/$session_id.staging.$$" "$REG/.by-session/$session_id"
+}
+
+# Strip anything a terminal could act on from text that came from outside.
+printable() {  # <text>
+  printf '%s' "${1//[^[:print:]]/?}"
+}
+
 cmd_register() {
-  local name=${1:-} harness='' session_id='' pid meta old_sid old_pid fleet_rc=0 settings found_hook=0
-  [ -n "$name" ] || usage
-  shift
+  local name='' harness='' session_id='' pid source=explicit label label_rc=0 usable_rc=0 pending settings found_hook=0
+  if [ "$#" -gt 0 ] && [ "${1#--}" = "$1" ]; then
+    name=$1
+    shift
+  fi
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --harness) [ "$#" -ge 2 ] || usage; harness=$2; shift 2 ;;
@@ -198,9 +283,22 @@ cmd_register() {
       *) usage ;;
     esac
   done
-  fm_session_name_valid "$name" || die "invalid name '$name': use 1-64 letters, digits, '.', '_' or '-', starting with a letter or digit"
-  if fm_session_name_reserved "$name"; then
-    die "'$name' is reserved for a fleet role or a built-in word; pick another name"
+  if [ -z "$name" ]; then
+    # No name: use the label of this session's Herdr tab.
+    source=label
+    label=$(fm_session_herdr_tab_label) || label_rc=$?
+    case "$label_rc" in
+      0) ;;
+      1) die "no name given, and this session is not in a Herdr tab (HERDR_ENV and HERDR_TAB_ID are not set); run: fm-session register <name>" ;;
+      *) die "no name given, and this tab's Herdr label could not be read; run: fm-session register <name>" ;;
+    esac
+    fm_session_label_usable "$label" || usable_rc=$?
+    case "$usable_rc" in
+      0) ;;
+      1) die "this tab's Herdr label '$(printable "$label")' cannot be a session name (use 1-64 letters, digits, '.', '_' or '-', starting with a letter or digit); rename the tab, or run: fm-session register <name>" ;;
+      *) die "this tab's Herdr label '$label' is reserved for a fleet role or a built-in word; rename the tab, or run: fm-session register <name>" ;;
+    esac
+    name=$label
   fi
   [ -n "$session_id" ] || session_id=$(fm_session_current_session_id)
   pid=$(fm_session_harness_pid || true)
@@ -216,37 +314,20 @@ cmd_register() {
   [ -n "$session_id" ] || session_id="pid-${pid:-$$}"
   case "$session_id" in *[!A-Za-z0-9._:-]*) die "invalid session id: $session_id" ;; esac
 
-  # A name that already resolves to a fleet role is taken, whatever its shape.
-  "$SCRIPT_DIR/fm-who.sh" --no-sessions --json "$name" >/dev/null 2>&1 || fleet_rc=$?
-  case "$fleet_rc" in
-    0|2) die "'$name' already names a Firstmate role; pick another name" ;;
-  esac
-
-  mkdir -p "$REG" "$REG/.by-session"
-  chmod 700 "$REG" 2>/dev/null || true
-  meta=$(fm_session_meta_path "$REG" "$name")
-  if [ -f "$meta" ]; then
-    old_sid=$(fm_session_meta_get "$meta" session_id)
-    old_pid=$(fm_session_meta_get "$meta" pid)
-    if [ "$old_sid" != "$session_id" ] && [ "$old_pid" != "$pid" ] && fm_session_pid_alive "$old_pid"; then
-      die "'$name' is held by another running session (pid $old_pid); pick another name"
-    fi
-  fi
-  mkdir -p "$(fm_session_inbox_dir "$REG" "$name")/handled" "$(fm_session_replies_dir "$REG" "$name")"
-  {
-    printf 'schema=fm-session.v1\n'
-    printf 'name=%s\n' "$name"
-    printf 'harness=%s\n' "$harness"
-    printf 'session_id=%s\n' "$session_id"
-    printf 'pid=%s\n' "$pid"
-    printf 'cwd=%s\n' "$(pwd -P)"
-    printf 'registered_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  } > "$meta.staging.$$"
-  mv "$meta.staging.$$" "$meta"
-  printf '%s\n' "$name" > "$REG/.by-session/$session_id.staging.$$"
-  mv "$REG/.by-session/$session_id.staging.$$" "$REG/.by-session/$session_id"
+  bind_session "$name" "$source" "$harness" "$session_id" "$pid" 1 || die "$BIND_ERR"
+  rm -f "$REG/.opt-out/$session_id"
   printf 'registered %s harness=%s session=%s pid=%s\n' "$name" "$harness" "$session_id" "${pid:-unknown}"
   printf 'Other sessions can now run: fm-ask %s -- "<text>"\n' "$name"
+  if [ "$source" = label ]; then
+    printf "Named after this tab's Herdr label. It follows the label when the tab is renamed; run 'fm-session register <name>' to keep a fixed name.\n"
+  fi
+  if [ -n "$RELEASED_NAME" ]; then
+    printf 'This session no longer answers to %s.\n' "$RELEASED_NAME"
+    pending=$(find "$(fm_session_inbox_dir "$REG" "$RELEASED_NAME")" -maxdepth 1 -name '*.msg' 2>/dev/null | wc -l | tr -d ' ')
+    if [ "${pending:-0}" -gt 0 ]; then
+      printf 'Note: %s request(s) sent to %s are still in %s\n' "$pending" "$RELEASED_NAME" "$(fm_session_inbox_dir "$REG" "$RELEASED_NAME")"
+    fi
+  fi
   if [ "$harness" = claude ]; then
     for settings in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" "$HOME/.claude/settings.json"; do
       if [ -f "$settings" ] && grep -q 'fm-session.*hook' "$settings" 2>/dev/null; then
@@ -279,6 +360,12 @@ cmd_unregister() {
   if [ -n "$session_id" ] && [ "$(fm_session_name_of_session_id "$REG" "$session_id" 2>/dev/null || true)" = "$name" ]; then
     rm -f "$REG/.by-session/$session_id"
   fi
+  # An unregistered session stays unregistered: the hook must not name it by its
+  # Herdr tab label again. `register` lifts this.
+  case "$session_id" in
+    ''|*[!A-Za-z0-9._:-]*) ;;
+    *) mkdir -p "$REG/.opt-out" && : > "$REG/.opt-out/$session_id" ;;
+  esac
   printf 'unregistered %s (pending requests stay in its inbox)\n' "$name"
 }
 
@@ -298,10 +385,10 @@ cmd_list() {
     fm_session_pid_alive "$pid" && live=true
     pending=$(find "$(fm_session_inbox_dir "$REG" "$name")" -maxdepth 1 -name '*.msg' 2>/dev/null | wc -l | tr -d ' ')
     if [ "$json" -eq 1 ]; then
-      rows="${rows}$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$name" "$(fm_session_meta_get "$meta" harness)" "$pid" "$live" "$pending" "$(fm_session_meta_get "$meta" cwd)")"$'\n'
+      rows="${rows}$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' "$name" "$(fm_session_meta_get "$meta" harness)" "$pid" "$live" "$pending" "$(fm_session_meta_get "$meta" cwd)" "$(fm_session_name_source "$meta")")"$'\n'
     else
-      printf '%s harness=%s pid=%s live=%s pending=%s cwd=%s\n' "$name" "$(fm_session_meta_get "$meta" harness)" \
-        "${pid:-unknown}" "$live" "$pending" "$(fm_session_meta_get "$meta" cwd)"
+      printf '%s harness=%s pid=%s live=%s pending=%s source=%s cwd=%s\n' "$name" "$(fm_session_meta_get "$meta" harness)" \
+        "${pid:-unknown}" "$live" "$pending" "$(fm_session_name_source "$meta")" "$(fm_session_meta_get "$meta" cwd)"
     fi
   done
   if [ "$json" -eq 1 ]; then
@@ -309,9 +396,9 @@ cmd_list() {
 import json, sys
 out = []
 for line in sys.stdin:
-    name, harness, pid, live, pending, cwd = line.rstrip("\n").split("\t")
+    name, harness, pid, live, pending, cwd, source = line.rstrip("\n").split("\t")
     out.append({"name": name, "harness": harness, "pid": int(pid) if pid.isdigit() else None,
-                "live": live == "true", "pending": int(pending), "cwd": cwd})
+                "live": live == "true", "pending": int(pending), "cwd": cwd, "name_source": source})
 print(json.dumps(out, separators=(",", ":")))'
   fi
 }
@@ -420,19 +507,59 @@ cmd_ack() {
   printf 'acknowledged %s\n' "$id"
 }
 
+# Name this session by its Herdr tab label, and keep the name in step with the
+# label. Used only by the hook, which it must never slow down or disturb: it
+# prints nothing, and every refusal just leaves the session as it was.
+#   - a session registered with an explicit name never reaches here;
+#   - the label is read once per turn with one bounded, read-only query;
+#   - a label that is reserved, fails the name rules or is held by another
+#     running session is skipped, and a name that followed an earlier label is
+#     released, so a name never outlives the label it came from;
+#   - a name with unanswered requests is kept until they are answered, so a
+#     rename cannot strand a request its sender is waiting on.
+auto_label_bind() {  # <session-id> <current-name-or-empty>
+  local label pid
+  [ ! -e "$REG/.opt-out/$1" ] || return 0
+  label=$(fm_session_herdr_tab_label) || return 0
+  [ "$label" != "$2" ] || return 0
+  if [ -n "$2" ] && compgen -G "$(fm_session_inbox_dir "$REG" "$2")/*.msg" >/dev/null; then
+    return 0
+  fi
+  if fm_session_label_usable "$label"; then
+    pid=$(fm_session_harness_pid 2>/dev/null || true)
+    bind_session "$label" label claude "$1" "$pid" 0 && return 0
+  fi
+  [ -z "$2" ] || release_session_name "$1" "$2"
+  return 0
+}
+
 # The per-turn Claude hook. It must stay cheap for every unregistered session
 # and must never fail the prompt, so every path exits 0.
 cmd_hook() {
-  local payload session_id name event pid meta
+  local payload session_id name event pid meta in_herdr=0
   set +e
+  exec 2>/dev/null
   [ "${1:-}" = --claude ] || exit 0
-  [ -d "$REG" ] || exit 0
+  if [ "${HERDR_ENV:-}" = 1 ] && [ -n "${HERDR_TAB_ID:-}" ]; then in_herdr=1; fi
+  [ -d "$REG" ] || [ "$in_herdr" -eq 1 ] || exit 0
   payload=$(cat 2>/dev/null || true)
   session_id=$(printf '%s' "$payload" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | sed -n '1p')
-  name=$(fm_session_current_name "$REG" "$session_id" 2>/dev/null) || exit 0
-  fm_session_name_valid "$name" || exit 0
-  meta=$(fm_session_meta_path "$REG" "$name")
-  [ -f "$meta" ] || exit 0
+  name=$(fm_session_current_name "$REG" "$session_id" 2>/dev/null) || name=
+  meta=
+  if [ -n "$name" ] && fm_session_name_valid "$name"; then
+    meta=$(fm_session_meta_path "$REG" "$name")
+    [ -f "$meta" ] || { name=; meta=; }
+  else
+    name=
+  fi
+  if [ "$in_herdr" -eq 1 ] && [ -z "${FM_SESSION_NAME:-}" ] && [[ "$session_id" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+    if [ -z "$name" ] || [ "$(fm_session_name_source "$meta")" = label ]; then
+      auto_label_bind "$session_id" "$name"
+      name=$(fm_session_name_of_session_id "$REG" "$session_id" 2>/dev/null) || name=
+      meta=$(fm_session_meta_path "$REG" "$name")
+    fi
+  fi
+  [ -n "$name" ] && fm_session_name_valid "$name" && [ -f "$meta" ] || exit 0
   # A resumed session runs in a new process: keep the recorded pid current so
   # fm-ask reports it as running.
   pid=$(fm_session_harness_pid 2>/dev/null || true)

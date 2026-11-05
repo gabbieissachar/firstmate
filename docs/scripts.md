@@ -41,7 +41,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-captain-typed.sh`    | Touch a crew's typing evidence when a prompt reaching its window is not Firstmate's own input; evidence only |
 | `fm-who.sh`              | Resolve a durable fleet role or a registered plain session to its home or registry, endpoint, Claude session, and readiness |
 | `fm-ask.sh`              | Send a durable peer request to a fleet role or a registered plain session and inspect its acknowledgement or reply |
-| `fm-session.sh`          | Register a plain agent session under a name, show it pending `fm-ask` requests through a Claude per-turn hook, and record its replies |
+| `fm-session.sh`          | Register a plain agent session under a name (or its Herdr tab label), show it pending `fm-ask` requests through a Claude per-turn hook, and record its replies |
 | `fm-session-lib.sh`      | Single owner of the plain-session registry layout and name rules shared by `fm-session`, `fm-who`, and `fm-ask` |
 | `fm-sendmessage-guard.sh` | Redirect Claude SendMessage calls addressed to fleet roles to `fm-ask` |
 | `fm-install-agent-tools.sh` | Install the user-level fleet commands, skill, SendMessage guard, session hook, and main-home profile setting |

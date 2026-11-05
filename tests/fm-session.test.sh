@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # fm-session behavior tests: a plain agent session registers a name, fm-ask
 # reaches it through a durable inbox, the per-turn hook shows the request to its
-# agent, and the answer returns through fm-ask status.
+# agent, and the answer returns through fm-ask status. A session in a Herdr tab
+# can also be named by the tab's label; a stub client stands in for Herdr here,
+# so no real tab, pane or server is queried.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -18,8 +20,23 @@ setup_case() {
   CASE_DIR="$TMP_ROOT/case-$CASE_SEQ"
   ROOT_HOME="$CASE_DIR/root"
   REG="$CASE_DIR/registry"
-  mkdir -p "$ROOT_HOME/state/inbox" "$ROOT_HOME/data" "$ROOT_HOME/config" "$CASE_DIR/home" "$CASE_DIR/work"
+  mkdir -p "$ROOT_HOME/state/inbox" "$ROOT_HOME/data" "$ROOT_HOME/config" "$CASE_DIR/home" "$CASE_DIR/work" "$CASE_DIR/bin"
+  # A stand-in for `herdr tab get <tab-id>`: the label comes from $STUB_LABEL_FILE,
+  # and a missing file makes the query fail like a server that is down.
+  cat > "$CASE_DIR/bin/herdr" <<'STUB'
+#!/usr/bin/env bash
+[ "$1 $2" = "tab get" ] || exit 2
+[ -z "${STUB_HANG:-}" ] || exec sleep 5
+[ -f "$STUB_LABEL_FILE" ] || exit 1
+printf '{"id":"cli:tab:get","result":{"tab":{"agent_status":"idle","focused":false,"label":"%s","number":1,"pane_count":1,"tab_id":"%s","workspace_id":"w1"},"type":"tab_info"}}\n' \
+  "$(cat "$STUB_LABEL_FILE")" "$3"
+STUB
+  chmod +x "$CASE_DIR/bin/herdr"
   cd "$CASE_DIR/work"
+}
+
+set_label() {  # <label>  (the stub tab's current Herdr label)
+  printf '%s' "$1" > "$CASE_DIR/label"
 }
 
 # Run a command as a plain session outside every Firstmate home.
@@ -27,8 +44,18 @@ as_session() {  # <session-id> <harness-pid> -- <command...>
   local sid=$1 hpid=$2
   shift 3
   env -u FM_HOME -u FM_TASK_ID -u FM_TASK_INBOX -u CLAUDE_PID -u FM_SESSION_NAME -u FM_SESSION_ID \
+    -u HERDR_ENV -u HERDR_TAB_ID -u HERDR_PANE_ID -u HERDR_SESSION -u HERDR_SOCKET_PATH -u HERDR_BIN_PATH \
+    -u HERDR_WORKSPACE_ID -u FM_SESSION_HERDR_TIMEOUT_MS \
     FM_MAIN_HOME="$ROOT_HOME" FM_SESSIONS_DIR="$REG" HOME="$CASE_DIR/home" \
     CLAUDE_CODE_SESSION_ID="$sid" CLAUDE_PID="$hpid" "$@"
+}
+
+# Run a command as a plain session that sits in a Herdr tab served by the stub.
+as_tab() {  # <session-id> <harness-pid> -- <command...>
+  local sid=$1 hpid=$2
+  shift 3
+  as_session "$sid" "$hpid" -- env HERDR_ENV=1 HERDR_TAB_ID=w1:t1 HERDR_BIN_PATH="$CASE_DIR/bin/herdr" \
+    STUB_LABEL_FILE="$CASE_DIR/label" "$@"
 }
 
 start_sleeper() {
@@ -66,6 +93,18 @@ hook_context() {  # <session-id>  -> additionalContext text, empty when no outpu
   out=$(hook_payload "$1" | as_session "$1" "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" hook --claude)
   [ -n "$out" ] || return 0
   printf '%s' "$out" | json_get hookSpecificOutput additionalContext
+}
+
+tab_hook_context() {  # <session-id>  -> additionalContext text, empty when no output
+  local out
+  out=$(hook_payload "$1" | as_tab "$1" "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" hook --claude)
+  [ -n "$out" ] || return 0
+  printf '%s' "$out" | json_get hookSpecificOutput additionalContext
+}
+
+bound_name() {  # <session-id>  -> the name registered by that session, empty when none
+  [ -f "$REG/.by-session/$1" ] || return 0
+  sed -n '1p' "$REG/.by-session/$1"
 }
 
 test_register_names_and_refusals() {
@@ -291,6 +330,218 @@ test_session_name_cannot_be_borrowed_by_another_session() {
   pass "a session cannot send under a name registered by another session"
 }
 
+test_register_without_a_name_uses_the_tab_label() {
+  setup_case
+  start_sleeper
+  set_label docs-tab
+  out=$(as_tab sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register 2>&1)
+  assert_contains "$out" "registered docs-tab" "register with no name takes the tab label"
+  assert_contains "$out" "Herdr label" "the output says where the name came from"
+  assert_grep 'name_source=label' "$REG/docs-tab.meta" "the record says the name came from the label"
+  who=$(as_session sess-x "$SLEEPER_PID" -- "$ROOT_BIN/fm-who.sh" --json docs-tab 2>/dev/null)
+  assert_equals session "$(printf '%s' "$who" | json_get kind)" "fm-who resolves the label-derived name"
+  listed=$(as_session sess-x "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" list --json)
+  assert_equals label "$(printf '%s' "$listed" | json_get 0 name_source)" "list reports the name source"
+  # A passed name wins, sticks, and releases the label-derived name.
+  out=$(as_tab sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register mine 2>&1)
+  assert_contains "$out" "registered mine" "a passed name is used even in a Herdr tab"
+  assert_grep 'name_source=explicit' "$REG/mine.meta" "a passed name is recorded as explicit"
+  assert_absent "$REG/docs-tab.meta" "the label-derived name is released"
+  assert_equals mine "$(bound_name sess-a)" "the session answers to the passed name"
+  assert_equals "" "$(tab_hook_context sess-a)" "the hook stays quiet for an explicit name"
+  assert_equals mine "$(bound_name sess-a)" "the hook does not replace an explicit name with the label"
+  assert_absent "$REG/docs-tab.meta" "the hook does not register the label for an explicit session"
+  stop_sleeper
+  pass "register with no name uses the tab label and a passed name always wins"
+}
+
+test_register_without_a_name_explains_every_refusal() {
+  setup_case
+  start_sleeper
+  set +e
+  out=$(as_session sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register 2>&1)
+  rc=$?
+  set -e
+  expect_code 1 "$rc" "no name outside Herdr fails"
+  assert_contains "$out" "not in a Herdr tab" "the message says the session is not in Herdr"
+  assert_contains "$out" "fm-session register <name>" "the message names the way out"
+  set +e
+  out=$(as_tab sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register 2>&1)
+  rc=$?
+  set -e
+  expect_code 1 "$rc" "an unreadable label fails"
+  assert_contains "$out" "could not be read" "the message says the label could not be read"
+  for bad in leader-esim big-boss fm-task-1 session-abc status; do
+    set_label "$bad"
+    set +e
+    out=$(as_tab sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register 2>&1)
+    rc=$?
+    set -e
+    expect_code 1 "$rc" "the reserved label $bad fails"
+    assert_contains "$out" "reserved" "the message says $bad is reserved"
+    assert_absent "$REG/$bad.meta" "nothing is registered for $bad"
+  done
+  for bad in 'has space' 'a/b' '-dash' 'caf%C3%A9'; do
+    set_label "$bad"
+    set +e
+    out=$(as_tab sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register 2>&1)
+    rc=$?
+    set -e
+    expect_code 1 "$rc" "the label '$bad' fails the name rules"
+    assert_contains "$out" "cannot be a session name" "the message says '$bad' is not a valid name"
+  done
+  # A label held by another running session is not taken from it.
+  set_label shared
+  as_session sess-holder "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register shared >/dev/null 2>&1
+  other=$(sleep 300 >/dev/null 2>&1 & echo $!)
+  set +e
+  out=$(as_tab sess-b "$other" -- "$ROOT_BIN/fm-session.sh" register 2>&1)
+  rc=$?
+  set -e
+  kill "$other" 2>/dev/null || true
+  expect_code 1 "$rc" "a label held by a live session fails"
+  assert_contains "$out" "held by another running session" "the message says who holds the name"
+  assert_grep 'session_id=sess-holder' "$REG/shared.meta" "the live holder keeps the name"
+  stop_sleeper
+  pass "register with no name says why it cannot use the tab label"
+}
+
+test_hook_registers_the_tab_label_and_follows_a_rename() {
+  setup_case
+  start_sleeper
+  set_label docs-tab
+  assert_equals "" "$(tab_hook_context sess-a)" "the first turn registers silently"
+  assert_equals docs-tab "$(bound_name sess-a)" "the hook registered the tab label"
+  assert_grep 'name_source=label' "$REG/docs-tab.meta" "the hook records a label-derived name"
+  assert_grep 'harness=claude' "$REG/docs-tab.meta" "the hook registers a Claude session"
+  who=$(as_session sess-x "$SLEEPER_PID" -- "$ROOT_BIN/fm-who.sh" --json docs-tab 2>/dev/null)
+  assert_equals True "$(printf '%s' "$who" | json_get can_receive)" "the session is reachable by its label"
+  as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" docs-tab --request-id req-1 -- 'hello tab' >/dev/null 2>&1
+  assert_contains "$(tab_hook_context sess-a)" "hello tab" "a request to the label-derived name shows up on the next turn"
+  # A rename does not strand an unanswered request: the name moves once it is answered.
+  set_label docs-renamed
+  tab_hook_context sess-a >/dev/null
+  assert_equals docs-tab "$(bound_name sess-a)" "the name stays while a request is unanswered"
+  as_tab sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" reply req-1 -- 'hi' >/dev/null 2>&1 || fail "reply to req-1"
+  assert_equals "" "$(tab_hook_context sess-a)" "the turn after the answer follows the rename silently"
+  assert_equals docs-renamed "$(bound_name sess-a)" "the session now answers to the new label"
+  assert_grep 'name_source=label' "$REG/docs-renamed.meta" "the new name is still label-derived"
+  assert_absent "$REG/docs-tab.meta" "the old label-derived name is released"
+  set +e
+  as_session sess-x "$SLEEPER_PID" -- "$ROOT_BIN/fm-who.sh" --json docs-tab >/dev/null 2>&1
+  rc=$?
+  set -e
+  expect_code 1 "$rc" "the old name no longer resolves"
+  status=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" status req-1 --json 2>/dev/null)
+  assert_equals replied "$(printf '%s' "$status" | json_get outcome)" "the sender still reads the reply under the old name"
+  # An unchanged label leaves the record alone.
+  before=$(cat "$REG/docs-renamed.meta")
+  tab_hook_context sess-a >/dev/null
+  assert_equals "$before" "$(cat "$REG/docs-renamed.meta")" "an unchanged label does not rewrite the record"
+  stop_sleeper
+  pass "the hook names a session by its tab label and follows a rename"
+}
+
+test_hook_skips_unusable_labels_silently() {
+  setup_case
+  start_sleeper
+  for bad in leader-esim big-boss fm-task-1 session-abc 'has space' 'a/b' 'caf%C3%A9'; do
+    set_label "$bad"
+    out=$(hook_payload sess-a | as_tab sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" hook --claude 2>&1)
+    rc=$?
+    expect_code 0 "$rc" "the hook never fails on the label '$bad'"
+    assert_equals "" "$out" "the hook prints nothing for the label '$bad'"
+    assert_equals "" "$(bound_name sess-a)" "the hook registers nothing for the label '$bad'"
+  done
+  rm_label="$CASE_DIR/label"
+  mv "$rm_label" "$rm_label.gone"
+  out=$(hook_payload sess-a | as_tab sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" hook --claude 2>&1)
+  rc=$?
+  expect_code 0 "$rc" "the hook never fails when the label cannot be read"
+  assert_equals "" "$out" "the hook prints nothing when the label cannot be read"
+  assert_equals "" "$(bound_name sess-a)" "an unreadable label registers nothing"
+  out=$(hook_payload sess-a | as_session sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" hook --claude 2>&1)
+  assert_equals "" "$out" "outside Herdr the hook prints nothing"
+  assert_absent "$REG" "outside Herdr the hook creates no registry"
+  # A name that followed a good label is released when the label stops being usable.
+  mv "$rm_label.gone" "$rm_label"
+  set_label docs-tab
+  tab_hook_context sess-a >/dev/null
+  assert_equals docs-tab "$(bound_name sess-a)" "a usable label registers"
+  set_label leader-docs
+  assert_equals "" "$(tab_hook_context sess-a)" "renaming to a reserved label is silent"
+  assert_equals "" "$(bound_name sess-a)" "the session no longer answers to a name its tab stopped carrying"
+  assert_absent "$REG/docs-tab.meta" "the released name is gone"
+  stop_sleeper
+  pass "the hook skips reserved, invalid and unreadable labels without a word"
+}
+
+test_hook_never_takes_a_label_from_a_live_session_or_overrides_a_choice() {
+  setup_case
+  start_sleeper
+  set_label shared
+  as_session sess-holder "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register shared >/dev/null 2>&1
+  other=$(sleep 300 >/dev/null 2>&1 & echo $!)
+  out=$(hook_payload sess-b | as_tab sess-b "$other" -- "$ROOT_BIN/fm-session.sh" hook --claude 2>&1)
+  assert_equals "" "$out" "a label held by a live session is skipped silently"
+  assert_equals "" "$(bound_name sess-b)" "the second session stays unregistered"
+  assert_grep 'session_id=sess-holder' "$REG/shared.meta" "the live holder keeps the name"
+  kill "$other" 2>/dev/null || true
+  # A stopped holder's name can be taken over, as for any registration.
+  as_session sess-gone "$(dead_pid)" -- "$ROOT_BIN/fm-session.sh" register gone-tab >/dev/null 2>&1
+  set_label gone-tab
+  tab_hook_context sess-c >/dev/null
+  assert_equals gone-tab "$(bound_name sess-c)" "a stopped holder's label can be taken over"
+  # FM_SESSION_NAME is an explicit choice: the hook does not name that session.
+  set_label env-named
+  out=$(hook_payload sess-d | as_tab sess-d "$SLEEPER_PID" -- env FM_SESSION_NAME=picked "$ROOT_BIN/fm-session.sh" hook --claude 2>&1)
+  assert_equals "" "$out" "a session named by FM_SESSION_NAME gets nothing from the hook"
+  assert_equals "" "$(bound_name sess-d)" "the hook does not register a session that named itself"
+  # An old registration without name_source counts as explicit.
+  as_session sess-e "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register legacy >/dev/null 2>&1
+  grep -v '^name_source=' "$REG/legacy.meta" > "$REG/legacy.meta.new"
+  mv "$REG/legacy.meta.new" "$REG/legacy.meta"
+  set_label other-label
+  tab_hook_context sess-e >/dev/null
+  assert_equals legacy "$(bound_name sess-e)" "a record without name_source is never replaced by a label"
+  stop_sleeper
+  pass "the hook never takes a label from a live session and never replaces an explicit name"
+}
+
+test_unregister_keeps_the_hook_from_naming_the_session_again() {
+  setup_case
+  start_sleeper
+  set_label docs-tab
+  tab_hook_context sess-a >/dev/null
+  assert_equals docs-tab "$(bound_name sess-a)" "the hook registered the tab"
+  as_tab sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" unregister >/dev/null 2>&1 || fail "unregister"
+  tab_hook_context sess-a >/dev/null
+  assert_equals "" "$(bound_name sess-a)" "an unregistered session is not named by the hook again"
+  as_tab sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register >/dev/null 2>&1 || fail "register after unregister"
+  assert_equals docs-tab "$(bound_name sess-a)" "register lifts the opt-out"
+  set_label docs-renamed
+  tab_hook_context sess-a >/dev/null
+  assert_equals docs-renamed "$(bound_name sess-a)" "and the hook follows the label again"
+  stop_sleeper
+  pass "unregister keeps the hook from naming the session again until it registers"
+}
+
+test_hook_label_query_is_bounded() {
+  setup_case
+  start_sleeper
+  set_label docs-tab
+  started=$SECONDS
+  out=$(hook_payload sess-a | as_tab sess-a "$SLEEPER_PID" -- env STUB_HANG=1 FM_SESSION_HERDR_TIMEOUT_MS=200 \
+    "$ROOT_BIN/fm-session.sh" hook --claude 2>&1)
+  rc=$?
+  expect_code 0 "$rc" "the hook never fails when Herdr hangs"
+  assert_equals "" "$out" "the hook prints nothing when Herdr hangs"
+  [ $((SECONDS - started)) -lt 4 ] || fail "the hook waited for a hung Herdr instead of giving up"
+  assert_equals "" "$(bound_name sess-a)" "a hung Herdr registers nothing"
+  stop_sleeper
+  pass "a hung Herdr cannot hold up a turn"
+}
+
 fm_test_run \
   test_register_names_and_refusals \
   test_dead_holder_can_be_replaced_and_unknown_stays_unknown \
@@ -300,4 +551,11 @@ fm_test_run \
   test_hook_is_silent_and_harmless_elsewhere \
   test_fleet_requests_still_use_their_own_paths \
   test_untrusted_ids_and_message_text_cannot_forge_anything \
-  test_session_name_cannot_be_borrowed_by_another_session
+  test_session_name_cannot_be_borrowed_by_another_session \
+  test_register_without_a_name_uses_the_tab_label \
+  test_register_without_a_name_explains_every_refusal \
+  test_hook_registers_the_tab_label_and_follows_a_rename \
+  test_hook_skips_unusable_labels_silently \
+  test_hook_never_takes_a_label_from_a_live_session_or_overrides_a_choice \
+  test_unregister_keeps_the_hook_from_naming_the_session_again \
+  test_hook_label_query_is_bounded
