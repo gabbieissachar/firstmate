@@ -1005,6 +1005,8 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-project-capacity-lib.sh"
 # shellcheck source=bin/fm-worker-account-lib.sh
 . "$SCRIPT_DIR/fm-worker-account-lib.sh"
+# shellcheck source=bin/fm-worker-label-lib.sh
+. "$SCRIPT_DIR/fm-worker-label-lib.sh"
 # shellcheck source=bin/fm-omp-profile-lib.sh
 . "$SCRIPT_DIR/fm-omp-profile-lib.sh"
 # Fail closed before any fleet mutation: a no-mistakes gate agent must never spawn
@@ -1767,6 +1769,7 @@ spawn_abort_cleanup() {
           SPAWN_META_TMP="$STATE/.$ID.meta.orca-recovery.${BASHPID:-$$}"
           {
             echo "window=$W"
+            echo "worker_label=$W"
             echo "endpoint_task_id=$ID"
             echo "cleanup_recovery=orca"
             echo "worktree=${WT:-}"
@@ -1870,7 +1873,7 @@ spawn_abort_cleanup() {
       SPAWN_FRESH_ENDPOINT_OPENED=0
       local abort_tab_id=
       [ "$BACKEND" != zellij ] || abort_tab_id=${ZELLIJ_TAB_ID:-}
-      if fm_backend_kill "$BACKEND" "$T" "$abort_tab_id" "fm-$ID" 2>/dev/null; then
+      if fm_backend_kill "$BACKEND" "$T" "$abort_tab_id" "$W" 2>/dev/null; then
         SPAWN_ENDPOINT_CLOSED=1
       else
         echo "warning: could not close endpoint $T after the failed spawn of $ID; close it by hand so its slot returns to the pool" >&2
@@ -4589,7 +4592,7 @@ spawn_refuse_live_slot_owner() {  # <worktree>
     closed="its window is closed on exit, returning the slot"
   else
     [ "$BACKEND" != zellij ] || tab_id=${ZELLIJ_TAB_ID:-}
-    if fm_backend_kill "$BACKEND" "$T" "$tab_id" "fm-$ID" 2>/dev/null; then
+    if fm_backend_kill "$BACKEND" "$T" "$tab_id" "$W" 2>/dev/null; then
       SPAWN_ENDPOINT_CLOSED=1
       closed="window $T was closed, returning the slot"
     else
@@ -4878,7 +4881,19 @@ if [ -e "$STATE/$ID.backlog-close" ] || [ -L "$STATE/$ID.backlog-close" ]; then
   exit 1
 fi
 
-W="fm-$ID"
+# The worker's visible label (bin/fm-worker-label-lib.sh): the configured
+# prefix for a fresh launch, the label the record already carries for a
+# relaunch, so a prefix change never renames or strands a live worker. An
+# invalid setting refuses here, before anything is created.
+if [ "$RELAUNCH" -eq 1 ] && [ -f "$STATE/$ID.meta" ]; then
+  W=$(fm_worker_label_of_meta "$STATE/$ID.meta")
+else
+  W=$(fm_worker_label_new "$ID" "$KIND") || exit 1
+fi
+if [ "$RELAUNCH" -eq 0 ] && fm_worker_label_collides_with_session "$W"; then
+  echo "error: worker label '$W' is already a registered session name (fm-session registry); a worker label and a session name must never mean each other. Unregister that session or pick another task id" >&2
+  exit 1
+fi
 # A persistent secondmate's herdr identity: its leader label names its pane and
 # tab in the shared leader-space workspace (bin/fm-leader-label-lib.sh). Empty
 # for every other kind, and for a secondmate with no label on record.
@@ -5802,7 +5817,7 @@ rovo_endpoint_cleanup() {
   fi
   local tab_id=
   [ "$BACKEND" = zellij ] && tab_id=$ZELLIJ_TAB_ID
-  fm_backend_kill "$BACKEND" "$T" "$tab_id" "fm-$ID" 2>/dev/null && SPAWN_ENDPOINT_CLOSED=1 || true
+  fm_backend_kill "$BACKEND" "$T" "$tab_id" "$W" 2>/dev/null && SPAWN_ENDPOINT_CLOSED=1 || true
 }
 
 # OpenCode 2 takes its brief on the launch command (--prompt), but some 2.x
@@ -7334,7 +7349,7 @@ SPAWN_META_PATH=$SPAWN_META_TMP
 preserve_relaunch_meta() {
   awk -F= '
     BEGIN {
-      split("window endpoint_task_id worktree project harness kind mode yolo branch tasktmp base_branch upstream_consent forge backup_remote backup_prefix model effort opencode_version account account_provider omp_profile busy_gen spawn_gen approval_mode traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id leader_label zellij_session zellij_tab_id zellij_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id paseo_terminal_id paseo_workspace_id rex_server rex_session_id rex_window_id rex_block_id t3_thread_id t3_project_id tern_session_id tern_tab_id tern_block_id hc_session hc_terminal home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential", keys, " ")
+      split("window worker_label endpoint_task_id worktree project harness kind mode yolo branch tasktmp base_branch upstream_consent forge backup_remote backup_prefix model effort opencode_version account account_provider omp_profile busy_gen spawn_gen approval_mode traceparent backend herdr_session herdr_workspace_id herdr_tab_id herdr_pane_id leader_label zellij_session zellij_tab_id zellij_pane_id orca_worktree_id terminal cmux_workspace_id cmux_surface_id paseo_terminal_id paseo_workspace_id rex_server rex_session_id rex_window_id rex_block_id t3_thread_id t3_project_id tern_session_id tern_tab_id tern_block_id hc_session hc_terminal home projects control_relaunch_tx polytoken_session polytoken_port polytoken_credential", keys, " ")
       for (i in keys) owned[keys[i]] = 1
     }
     !($1 in owned)
@@ -7342,6 +7357,7 @@ preserve_relaunch_meta() {
 }
 {
   echo "window=$META_WINDOW"
+  echo "worker_label=$W"
   echo "endpoint_task_id=$ID"
   echo "worktree=$WT"
   echo "project=$PROJ_ABS"

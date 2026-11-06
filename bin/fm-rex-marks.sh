@@ -16,7 +16,7 @@
 #   anything else                    -> clear (no record)
 #
 # The record's msg is the status note, clipped, and its title is the task's
-# tab label, fm-<task>. Rex then shows the tab's
+# tab label (the worker label, fm-<task> by default). Rex then shows the tab's
 # blocked symbol, session-picker indicator, Activity sidebar entry, and Dock
 # badge. Because the app notifies only for a pane's main program status, a
 # mark that changes to a new non-clear state also carries one OSC 777 desktop
@@ -278,7 +278,7 @@ collect_tasks() { # [<task>]
     case "${kind:-ship}" in ship | scout | secondmate) ;; *) continue ;; esac
     target=$(meta_value "$meta" window)
     case "$target" in '' | *[[:space:]]*) continue ;; esac
-    TASKS+=("$id"$'\t'"${kind:-ship}"$'\t'"$target"$'\t'"fm-$id")
+    TASKS+=("$id"$'\t'"${kind:-ship}"$'\t'"$target"$'\t'"$(fm_worker_label_of_meta "$meta")")
   done
 }
 
@@ -331,7 +331,7 @@ sync_mark() {
   fi
   load_backend || return 1
   if [ "$mode" = off ]; then
-    fm_backend_rex_mark "$target" clear "" "" "fm-$task" || return 1
+    fm_backend_rex_mark "$target" clear "" "" "$(fm_worker_label_of_task "$STATE" "$task")" || return 1
     rm -f "$cache"
     return 0
   fi
@@ -347,7 +347,7 @@ sync_mark() {
     if [ "$P_STATE" != clear ] && [ "$P_STATE $P_KIND $P_MSG" != "$c_state $c_kind $c_msg" ]; then
       notify=$title
     fi
-    fm_backend_rex_mark "$target" "$P_STATE" "$P_KIND" "$P_MSG" "fm-$task" "$notify" "$title" || return 1
+    fm_backend_rex_mark "$target" "$P_STATE" "$P_KIND" "$P_MSG" "$(fm_worker_label_of_task "$STATE" "$task")" "$notify" "$title" || return 1
   fi
   if [ "$P_STATE" = clear ]; then
     rm -f "$cache"
@@ -395,7 +395,7 @@ sync_progress() {
   fi
   live=$(fm_backend_rex_mark_read "$target" "$FM_BACKEND_REX_PROGRESS_ID") || return 1
   if [ "$live" != "$live_want" ]; then
-    fm_backend_rex_progress "$target" "$G_PCT" "$G_MSG" "fm-$task" "$title" || return 1
+    fm_backend_rex_progress "$target" "$G_PCT" "$G_MSG" "$(fm_worker_label_of_task "$STATE" "$task")" "$title" || return 1
   fi
   if [ "$G_PCT" = clear ] && { [ "$mode" != on ] || [ "$P_STATE" != clear ]; }; then
     rm -f "$cache"
@@ -421,10 +421,10 @@ sync_tint() {
   fi
   load_backend || return 1
   if [ -n "$want" ]; then
-    fm_backend_rex_tint "$target" "$want" "fm-$task" || return 1
+    fm_backend_rex_tint "$target" "$want" "$(fm_worker_label_of_task "$STATE" "$task")" || return 1
     printf '%s\t%s\n' "$target" "$want" >"$cache" 2>/dev/null || return 1
   else
-    fm_backend_rex_tint "$target" reset "fm-$task" || return 1
+    fm_backend_rex_tint "$target" reset "$(fm_worker_label_of_task "$STATE" "$task")" || return 1
     rm -f "$cache"
   fi
   return 0
@@ -474,11 +474,11 @@ EOF
     # Clearing the mark also removes the progress record beneath it.
     if [ -f "$(cache_path "$task")" ] || [ -f "$(progress_cache_path "$task")" ]; then
       load_backend || return 1
-      fm_backend_rex_mark "$target" clear "" "" "fm-$task" || rc=1
+      fm_backend_rex_mark "$target" clear "" "" "$(fm_worker_label_of_task "$STATE" "$task")" || rc=1
     fi
     if [ -f "$(tint_cache_path "$task")" ]; then
       load_backend || return 1
-      fm_backend_rex_tint "$target" reset "fm-$task" || rc=1
+      fm_backend_rex_tint "$target" reset "$(fm_worker_label_of_task "$STATE" "$task")" || rc=1
     fi
   done
   rm -f "$(cache_path "$1")" "$(progress_cache_path "$1")" "$(tint_cache_path "$1")"

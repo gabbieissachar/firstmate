@@ -140,7 +140,7 @@ fm_pool_endpoint_present() {  # <meta-file>
   [ -n "$target" ] || return 1
   backend=$(fm_backend_of_meta "$meta")
   id=$(basename "$meta" .meta)
-  if fm_backend_target_exists "$backend" "$target" "fm-$id"; then
+  if fm_backend_target_exists "$backend" "$target" "$(fm_worker_label_of_meta "$meta")"; then
     return 0
   fi
   case "$(fm_backend_agent_state "$backend" "$target")" in

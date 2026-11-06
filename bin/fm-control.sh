@@ -118,9 +118,9 @@
 #
 # Targeting is EXACT: only a bare task id with a state/<id>.meta record in
 # THIS home is accepted, and the record must pass the shared endpoint-identity
-# validation (bin/fm-backend.sh's fm_backend_validate_task_endpoint). A legacy
-# fm-<id> label, an explicit session:window endpoint, and a bare window name
-# are all refused - a lifecycle command delivered to the wrong endpoint is far
+# validation (bin/fm-backend.sh's fm_backend_validate_task_endpoint). A worker
+# label (the legacy fm-<id> or the home's configured prefix), an explicit
+# session:window endpoint, and a bare window name are all refused - a lifecycle command delivered to the wrong endpoint is far
 # worse than a loud refusal.
 #
 # A remotely placed secondmate is refused by name: its agent runs on another
@@ -352,13 +352,9 @@ CONTROL_LOCK_HELD=1
 FM_COMPOSER_DIALOG_SINK=$STATE/$ID.composer-dialog
 META="$STATE/$ID.meta"
 if [ ! -f "$META" ]; then
-  case "$RAW_ID" in
-    fm-*)
-      if [ -f "$STATE/${RAW_ID#fm-}.meta" ]; then
-        die "'$RAW_ID' is a window label, not a task id; pass the exact task id '${RAW_ID#fm-}'"
-      fi
-      ;;
-  esac
+  if LABEL_ID=$(fm_worker_label_task_id "$RAW_ID" "$STATE"); then
+    die "'$RAW_ID' is a window label, not a task id; pass the exact task id '$LABEL_ID'"
+  fi
   die "no task '$ID' in $STATE (fm-control resolves an exact task id only)"
 fi
 
@@ -378,7 +374,7 @@ fi
 fm_backend_validate_task_endpoint "$META" "$ID" || exit 1
 BACKEND=$FM_BACKEND_VALIDATED_BACKEND
 T=$FM_BACKEND_VALIDATED_TARGET
-LABEL="fm-$ID"
+LABEL=$(fm_worker_label_of_meta "$META")
 RECORDED_HARNESS=$(fm_meta_get "$META" harness)
 KIND=$(fm_meta_get "$META" kind)
 WT=$(fm_meta_get "$META" worktree)

@@ -59,7 +59,7 @@ BACKEND=$(fm_backend_of_meta "$META")
 case "$BACKEND" in tmux | herdr) ;; *) exit 0 ;; esac
 TARGET=$(fm_backend_target_of_meta "$META")
 [ -n "$TARGET" ] || exit 0
-fm_backend_target_exists "$BACKEND" "$TARGET" "fm-$ID" || exit 0
+fm_backend_target_exists "$BACKEND" "$TARGET" "$(fm_worker_label_of_meta "$META")" || exit 0
 
 # pid_cwd: the working directory of one process, or nothing when it cannot be read.
 pid_cwd() {  # <pid>

@@ -476,6 +476,27 @@ test_hook_skips_unusable_labels_silently() {
   pass "the hook skips reserved, invalid and unreadable labels without a word"
 }
 
+# A home's custom worker prefix (config/worker-name-prefix) puts worker labels in
+# the session name space: a worker's own tab label must not register its agent
+# as a session, and a free label of the same shape still does.
+test_hook_never_takes_a_worker_label_as_a_session_name() {
+  local out
+  setup_case
+  start_sleeper
+  printf 'kind=ship\nwindow=none\nworker_label=on-task-1\n' > "$ROOT_HOME/state/task-1.meta"
+  set_label on-task-1
+  out=$(hook_payload sess-a | as_tab sess-a "$SLEEPER_PID" -- env FM_HOME="$ROOT_HOME" \
+    "$ROOT_BIN/fm-session.sh" hook --claude 2>&1)
+  assert_equals "" "$out" "the hook prints nothing for a label that is a worker label"
+  assert_equals "" "$(bound_name sess-a)" "a worker label never becomes a session name"
+  assert_absent "$REG/on-task-1.meta" "no session record is written for a worker label"
+  set_label on-learning
+  tab_hook_context sess-a >/dev/null
+  assert_equals on-learning "$(bound_name sess-a)" "a free label of the same shape still names the session"
+  stop_sleeper
+  pass "the hook will not name a session after a worker label of the home"
+}
+
 test_hook_never_takes_a_label_from_a_live_session_or_overrides_a_choice() {
   setup_case
   start_sleeper
@@ -783,6 +804,7 @@ fm_test_run \
   test_register_without_a_name_explains_every_refusal \
   test_hook_registers_the_tab_label_and_follows_a_rename \
   test_hook_skips_unusable_labels_silently \
+  test_hook_never_takes_a_worker_label_as_a_session_name \
   test_hook_never_takes_a_label_from_a_live_session_or_overrides_a_choice \
   test_unregister_keeps_the_hook_from_naming_the_session_again \
   test_hook_label_query_is_bounded \

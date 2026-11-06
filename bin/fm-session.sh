@@ -84,6 +84,8 @@ SCRIPT_DIR=$(CDPATH='' cd -P -- "$(dirname "$SCRIPT_PATH")" 2>/dev/null && pwd -
 . "$SCRIPT_DIR/fm-session-lib.sh"
 # shellcheck source=bin/fm-hook-host-lib.sh
 . "$SCRIPT_DIR/fm-hook-host-lib.sh"
+# shellcheck source=bin/fm-worker-label-lib.sh
+. "$SCRIPT_DIR/fm-worker-label-lib.sh"
 
 die() { printf 'fm-session: %s\n' "$*" >&2; exit 1; }
 
@@ -321,6 +323,13 @@ bind_session() {  # <name> <explicit|label> <harness> <session-id> <pid> <check-
   fi
   if fm_session_name_reserved "$name"; then
     BIND_ERR="'$name' is reserved for a fleet role or a built-in word; pick another name"
+    return 1
+  fi
+  # A home's custom worker prefix puts worker labels in the same name space as
+  # session names (docs/configuration.md "Worker name prefix"): a name that is
+  # the label of a worker in this home would mean both, so it is refused.
+  if fm_worker_label_is_worker_label "$name" "${FM_STATE_OVERRIDE:-${FM_HOME:-$(dirname -- "$SCRIPT_DIR")}/state}"; then
+    BIND_ERR="'$name' is the worker label of a task in this home; pick another name"
     return 1
   fi
   if fm_session_name_held_by_other "$REG" "$name" "$session_id" "$pid"; then

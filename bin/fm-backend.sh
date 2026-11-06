@@ -76,6 +76,10 @@ FM_ROOT="${FM_ROOT_OVERRIDE:-${FM_ROOT:-$FM_BACKEND_DEFAULT_ROOT}}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 FM_BACKEND_CONFIG_DIR="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 
+# The one rule for a worker's visible label (fm-<id> by default).
+# shellcheck source=bin/fm-worker-label-lib.sh
+. "$FM_BACKEND_LIB_DIR/fm-worker-label-lib.sh"
+
 # Verified backend adapters. Extend only after a backend gets its own
 # bin/backends/<name>.sh and empirical verification, mirroring AGENTS.md
 # section 4's harness-verification discipline. herdr is verified (P2;
@@ -540,7 +544,7 @@ fm_backend_worktree_identity_repair_hint() {  # <meta-file>
 
 fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
   local meta=$1 id=$2 backend_count backend window worktree project binding_count binding
-  local session pane recorded_session workspace tab terminal worktree_id surface rex_window rex_server thread block
+  local session pane recorded_session workspace tab terminal worktree_id surface rex_window rex_server thread block label
   FM_BACKEND_VALIDATED_BACKEND=
   FM_BACKEND_VALIDATED_TARGET=
   [ -f "$meta" ] && [ ! -L "$meta" ] || {
@@ -597,11 +601,13 @@ fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
     return 1
   fi
 
+  label=$(fm_worker_label_of_meta "$meta")
+
   case "$backend" in
     tmux)
       session=${window%%:*}
       pane=${window#*:}
-      if [ "$pane" = "$window" ] || [ "$pane" != "fm-$id" ] \
+      if [ "$pane" = "$window" ] || [ "$pane" != "$label" ] \
         || [ -z "$session" ]; then
         echo "REFUSED: tmux endpoint '$window' is malformed or does not belong to task $id; preserving task state." >&2
         return 1
@@ -657,7 +663,7 @@ fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
         echo "REFUSED: missing orca_worktree_id in $meta; cannot remove Orca worktree; preserving task state." >&2
         return 1
       }
-      if [ "$window" != "fm-$id" ] \
+      if [ "$window" != "$label" ] \
         || ! fm_backend_endpoint_atom_valid "$terminal" \
         || ! fm_backend_orca_worktree_id_valid "$worktree_id"; then
         echo "REFUSED: Orca endpoint metadata for task $id is malformed or inconsistent; preserving task state." >&2
@@ -726,7 +732,7 @@ fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
       }
       # T3 assigns the id (an MCP-launched thread reads mcp:<uuid>).
       case "$thread" in *[!0-9a-zA-Z:_-]*) thread= ;; esac
-      if [ "$window" != "fm-$id" ] || [ -z "$thread" ]; then
+      if [ "$window" != "$label" ] || [ -z "$thread" ]; then
         echo "REFUSED: T3 endpoint metadata for task $id is malformed or inconsistent; preserving task state." >&2
         return 1
       fi
@@ -816,15 +822,10 @@ fm_backend_task_id_for_selector() {  # <raw-target> <state-dir>
     printf '%s' "$raw"
     return 0
   fi
-  case "$raw" in
-    fm-*)
-      id=${raw#fm-}
-      [ -f "$state/$id.meta" ] || return 1
-      printf '%s' "$id"
-      return 0
-      ;;
-  esac
-  return 1
+  # A worker label: the label its record carries, the legacy fm-<id> spelling,
+  # or this home's configured prefix (bin/fm-worker-label-lib.sh).
+  id=$(fm_worker_label_task_id "$raw" "$state" 2>/dev/null) || return 1
+  printf '%s' "$id"
 }
 
 fm_backend_meta_for_selector() {  # <raw-target> <state-dir>
@@ -847,7 +848,7 @@ fm_backend_of_selector() {  # <raw-target> <resolved-target> <state-dir>
 fm_backend_expected_label_of_selector() {  # <raw-target> <state-dir>
   local raw=$1 state=$2 id
   id=$(fm_backend_task_id_for_selector "$raw" "$state" 2>/dev/null || true)
-  [ -n "$id" ] && printf 'fm-%s' "$id"
+  [ -n "$id" ] && fm_worker_label_of_task "$state" "$id"
   return 0
 }
 

@@ -79,6 +79,12 @@ unset _fm_classify_nounset
 # shellcheck disable=SC1091
 . "$_FM_CLASSIFY_LIB_DIR/fm-driver-lib.sh"
 
+# The worker label rule (fm-<id> or the home's configured prefix); a window
+# target with no record parses back to its task id through it.
+# shellcheck source=bin/fm-worker-label-lib.sh
+# shellcheck disable=SC1091
+. "$_FM_CLASSIFY_LIB_DIR/fm-worker-label-lib.sh"
+
 # Captain-relevant status verbs. A status line carrying any of these is work
 # firstmate must see. Lines without these verbs are no-verb signals: the watcher
 # absorbs them only with positive provably-working evidence, while the daemon uses
@@ -2257,7 +2263,7 @@ status_open_activities() {  # <status-file-or-dash>
 }
 
 # task id from a recorded window target, falling back to the tmux-shaped
-# "<session>:fm-<id>" form when no metadata state is available.
+# "<session>:<worker label>" form when no metadata state is available.
 window_to_task() {
   local w=$1 state=${2:-${STATE:-${FM_STATE_OVERRIDE:-}}} meta mw mt t3_thread t line
   if [ -n "$state" ]; then
@@ -2284,7 +2290,9 @@ window_to_task() {
       return 0
     done
   fi
-  t="${w##*:}"; t="${t#fm-}"; printf '%s' "$t"
+  t="${w##*:}"
+  t=$(fm_worker_label_task_id "$t" 2>/dev/null) || t="${w##*:}"
+  printf '%s' "$t"
 }
 
 # --- home-owned status-append ledger ----------------------------------------

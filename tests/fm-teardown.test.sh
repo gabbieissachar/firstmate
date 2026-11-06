@@ -996,6 +996,63 @@ test_local_only_merged_to_local_main_allows() {
   pass "local-only worktree with work merged into local main is torn down (no regression)"
 }
 
+# Land the worktree's HEAD on the project's origin main so a local-only
+# teardown sees genuinely landed work (the same steps as the merged-main case).
+land_wt_head_on_origin_main() {
+  local case_dir=$1 wt_head
+  wt_commit "$case_dir" "merged work"
+  wt_head=$(git -C "$case_dir/wt" rev-parse HEAD)
+  git -C "$case_dir/project" update-ref refs/heads/main "$wt_head"
+  git -C "$case_dir/project" push -q origin main
+}
+
+# Home-scoped worker name prefix (config/worker-name-prefix, bin/fm-worker-label-lib.sh):
+# teardown checks the endpoint against the label the record was launched with,
+# never against whatever the home is configured to use now.
+test_teardown_uses_the_recorded_worker_label_across_a_prefix_change() {
+  local case_dir rc
+  # A worker launched as on-<id> under an on- config.
+  case_dir=$(make_case prefix-on-recorded)
+  printf 'on-' > "$case_dir/config/worker-name-prefix"
+  write_meta "$case_dir" local-only ship
+  sed -i.bak 's/^window=.*/window=firstmate:on-task-x1/' "$case_dir/state/task-x1.meta"
+  printf 'worker_label=on-task-x1\n' >> "$case_dir/state/task-x1.meta"
+  land_wt_head_on_origin_main "$case_dir"
+  set +e
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  expect_code 0 "$rc" "prefix-on-recorded: teardown of an on- worker should succeed: $(cat "$case_dir/stderr")"
+  ! grep -q REFUSED "$case_dir/stderr" || fail "prefix-on-recorded: teardown printed a REFUSED line"
+
+  # A worker launched as fm-<id> before the home switched to on-.
+  case_dir=$(make_case prefix-fm-after-switch)
+  printf 'on-' > "$case_dir/config/worker-name-prefix"
+  write_meta "$case_dir" local-only ship
+  land_wt_head_on_origin_main "$case_dir"
+  set +e
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  expect_code 0 "$rc" "prefix-fm-after-switch: teardown of an fm- worker must still work under an on- config: $(cat "$case_dir/stderr")"
+  ! grep -q REFUSED "$case_dir/stderr" || fail "prefix-fm-after-switch: teardown printed a REFUSED line"
+
+  # A record whose window disagrees with its recorded label is refused, with its state kept.
+  case_dir=$(make_case prefix-mismatch)
+  printf 'on-' > "$case_dir/config/worker-name-prefix"
+  write_meta "$case_dir" local-only ship
+  printf 'worker_label=on-task-x1\n' >> "$case_dir/state/task-x1.meta"
+  land_wt_head_on_origin_main "$case_dir"
+  set +e
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "prefix-mismatch: a window that is not the recorded label must be refused"
+  grep -q 'does not belong to task task-x1' "$case_dir/stderr" || fail "prefix-mismatch: the refusal should name the endpoint check: $(cat "$case_dir/stderr")"
+  [ -f "$case_dir/state/task-x1.meta" ] || fail "prefix-mismatch: a refused teardown must keep the task record"
+  pass "teardown: the endpoint check follows the recorded worker label across a prefix change"
+}
+
 test_no_mistakes_origin_remote_allows() {
   local case_dir rc
   case_dir=$(make_case nm-origin)
@@ -6080,6 +6137,7 @@ test_teardown_closes_a_gitlab_task_with_its_merge_request_url_as_a_note
 test_teardown_manual_backend_leaves_the_backlog_to_the_operator
 test_local_only_truly_unpushed_refuses
 test_local_only_merged_to_local_main_allows
+test_teardown_uses_the_recorded_worker_label_across_a_prefix_change
 test_no_mistakes_origin_remote_allows
 test_no_mistakes_truly_unpushed_refuses
 test_local_only_force_overrides_unpushed

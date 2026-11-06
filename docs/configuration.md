@@ -9,7 +9,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | --- | --- |
 | Firstmate's code, private files, or project location | [FM_HOME](#fm_home) and [operational home layout](#operational-home-layout-and-state) |
 | Task windows and worker tools | [Runtime backend](#runtime-backend-configbackend--fm_backend) and [harness support](#harness-support) |
-| Worker permissions, accounts, or environment | [Codex approval review](#codex-automatic-approval-review), [Claude permission mode](#claude-permission-mode-configclaude-permission-mode), [Codex permission mode](#codex-permission-mode-configcodex-permission-mode), [persistent managed-policy failover](#persistent-managed-policy-failover), [worker account pin](#worker-account-pin-configclaude-account-configpi-account), [worker tool exclusions](#worker-tool-exclusions-configcrew-exclude-tools), [worker launch environment](#worker-launch-environment-configlaunch-env-allowlist), and its [Orca environment source](#orca-environment-source-configlaunch-env-tmux-session) |
+| Worker permissions, accounts, or environment | [Codex approval review](#codex-automatic-approval-review), [Claude permission mode](#claude-permission-mode-configclaude-permission-mode), [Codex permission mode](#codex-permission-mode-configcodex-permission-mode), [persistent managed-policy failover](#persistent-managed-policy-failover), [worker account pin](#worker-account-pin-configclaude-account-configpi-account), [worker name prefix](#worker-name-prefix-configworker-name-prefix), [worker tool exclusions](#worker-tool-exclusions-configcrew-exclude-tools), [worker launch environment](#worker-launch-environment-configlaunch-env-allowlist), and its [Orca environment source](#orca-environment-source-configlaunch-env-tmux-session) |
 | Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), and [startup memory budget](#startup-memory-budget-configstartup-memory-budget) |
 | Crews the captain works with directly | [Captain-driven crews](#captain-driven-crews-driver-in-the-task-record) |
 | Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [parked-wait wake gate](#parked-wait-wake-gate-configparked-wake-gate-off), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), and [Calm preference](#calm-preference-configcalm) |
@@ -1680,6 +1680,49 @@ Every spawn, control-plane relaunch, and automatic recovery reads the file again
 After changing a live mate's pin, use `bin/fm-control.sh <id> relaunch` to apply it.
 The file stays in the primary home and is not inherited or copied into the secondmate's home, because a secondmate does not launch secondmates.
 [`bin/fm-omp-profile-lib.sh`](../bin/fm-omp-profile-lib.sh) owns parsing and the refusals.
+
+## Worker name prefix (config/worker-name-prefix)
+
+Firstmate names every ship, scout, and crewmate worker `fm-<task id>`, and that label is the visible name of the worker's terminal tab, window, or terminal.
+A home whose other sessions follow a different convention can name its workers with another prefix instead, so they read like the rest of that home.
+The setting is opt-in and home-local; without it every worker keeps `fm-<task id>` exactly as before.
+
+`config/worker-name-prefix` is a local, gitignored file that holds one line, the prefix.
+An absent, empty, or blank file means `fm-`.
+For example, `on-` names the worker for task `2026-11-07-fix` as `on-2026-11-07-fix`.
+
+A valid prefix is a short lowercase slug that ends in `-`: a lowercase letter, then lowercase letters, digits, and single dashes, ending in one dash, at most 16 characters.
+The role-shaped words `leader-`, `secondmate-`, `scout-`, `crewmate-`, and `session-` are refused because `fm-who` and `fm-ask` already read them as something else.
+A value that breaks the rule refuses the spawn before any worker endpoint, local copy, or task record exists, and the refusal names the file and the rule.
+Firstmate never falls back to `fm-` once the file holds a bad value, so a typo cannot rename workers silently.
+
+Live workers keep working when the setting changes:
+
+- `fm-spawn.sh` records the label a worker was launched with as `worker_label=` in its task record, and every later operation reads it back.
+  That covers peek, send, control, relaunch, teardown, crew-state, liveness, the fleet snapshot, and the Herdr task-label check, so changing the file never renames or strands a running worker.
+- A record with no `worker_label=` predates the setting, so its label is `fm-<task id>`.
+- A relaunch reuses the recorded label rather than the configured one.
+- The legacy `fm-<task id>` spelling and the configured spelling stay accepted wherever a worker label is accepted as input, so `fm-send.sh`, `fm-peek.sh`, `fm-who.sh`, and `fm-ask.sh` reach any worker by its task id, its recorded label, or `fm-<task id>`.
+  `fm-control.sh` takes an exact task id only and names the task id when given a label.
+
+The prefix names ship, scout, and crewmate workers only.
+A persistent secondmate keeps `fm-<task id>` (and its leader label on Herdr) whatever the file says.
+
+Backends that scope titles to the owning home (zellij, cmux, paseo, rex, and tern) title a worker `fm-<home tag>-<task id>` and cannot carry a custom prefix.
+They map `fm-<task id>` and `<prefix><task id>` to that same title, so the setting changes nothing visible there.
+tmux, Herdr, Orca, and T3 Code carry the label as the window, tab, or thread name.
+
+A custom prefix puts worker labels in the same name space as the session names that `fm-session register` records, such as `on-learning`.
+A name never means both:
+
+- `fm-spawn.sh` refuses to launch a worker whose label is already a registered session name.
+- `fm-session.sh` refuses to register a name that is a worker label in the home, including a name taken from a Herdr tab label.
+- `fm-who.sh` and `fm-ask.sh` report a name that is both a worker label and a registered session as ambiguous (exit 2) and list both candidates, instead of picking one.
+
+The file is not inherited: it is outside the inherited-material set in [`bin/fm-config-inherit-lib.sh`](../bin/fm-config-inherit-lib.sh), so a secondmate and every other home keep their own setting and default to `fm-`.
+Create the file in each home that wants a prefix.
+
+[`bin/fm-worker-label-lib.sh`](../bin/fm-worker-label-lib.sh) owns the validation, the label a new worker gets, the label a record carries, and the parse from a label back to a task id.
 
 ## Lavish server address (config/lavish-axi-host)
 

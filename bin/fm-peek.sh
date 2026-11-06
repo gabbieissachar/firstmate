@@ -2,8 +2,9 @@
 # Print the tail of a crewmate endpoint (bounded, for cheap diagnosis).
 # Usage: fm-peek.sh <target> [lines=40]
 #        fm-peek.sh --help
-#   <target> may be an exact task id, a legacy fm-<id> task label resolved
-#   through this home's state/<id>.meta, or an explicit backend target.
+#   <target> may be an exact task id, a task's worker label (fm-<id>, or the
+#   home's configured prefix) resolved through this home's state/<id>.meta,
+#   or an explicit backend target.
 # A selector whose meta records remote_host= is a remote secondmate: its pane
 # lives on that host, so the capture routes over fm-on.sh to the host-local
 # capture (fm-remote-secondmate-control.sh), clamped to that command's

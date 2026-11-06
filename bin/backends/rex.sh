@@ -64,6 +64,11 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 
 # shellcheck source=bin/fm-backend-hometag-lib.sh
 . "$FM_BACKEND_REX_ROOT/bin/fm-backend-hometag-lib.sh"
+
+# The one worker-label rule: fm-<id> and a custom prefix's <prefix><id> both
+# map to the same home-scoped title (bin/fm-worker-label-lib.sh).
+# shellcheck source=bin/fm-worker-label-lib.sh
+. "$FM_BACKEND_REX_ROOT/bin/fm-worker-label-lib.sh"
 # shellcheck source=bin/fm-composer-lib.sh
 . "$FM_BACKEND_REX_ROOT/bin/fm-composer-lib.sh"
 # shellcheck source=bin/fm-agent-process-lib.sh
@@ -266,10 +271,7 @@ fm_backend_rex_home_label() {
 # label, used for duplicate refusal and list_live; never for routing.
 fm_backend_rex_scoped_name() {  # <fm-task-label>
   local label=$1 rest
-  case "$label" in
-    fm-*) rest=${label#fm-} ;;
-    *) rest=$label ;;
-  esac
+  rest=$(fm_worker_label_plain_id "$label")
   printf 'fm-%s-%s' "$(fm_backend_rex_home_label)" "$rest"
 }
 

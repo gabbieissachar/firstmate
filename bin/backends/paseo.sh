@@ -92,6 +92,11 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 # shellcheck source=bin/fm-backend-hometag-lib.sh
 . "$FM_BACKEND_PASEO_ROOT/bin/fm-backend-hometag-lib.sh"
 
+# The one worker-label rule: fm-<id> and a custom prefix's <prefix><id> both
+# map to the same home-scoped title (bin/fm-worker-label-lib.sh).
+# shellcheck source=bin/fm-worker-label-lib.sh
+. "$FM_BACKEND_PASEO_ROOT/bin/fm-worker-label-lib.sh"
+
 # Shared composer-content classifier (empty|pending|unknown, and the fleet-wide
 # dead-shell-vs-agent-composer rule). Owned by bin/fm-composer-lib.sh, reused by
 # every backend so the decision cannot drift.
@@ -249,10 +254,7 @@ fm_backend_paseo_home_label() {
 fm_backend_paseo_scoped_name() { # <fm-task-label>
   local label=$1 rest home
   home=$(fm_backend_paseo_home_label)
-  case "$label" in
-  fm-*) rest=${label#fm-} ;;
-  *) rest=$label ;;
-  esac
+  rest=$(fm_worker_label_plain_id "$label")
   printf 'fm-%s-%s' "$home" "$rest"
 }
 

@@ -119,6 +119,11 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 # shellcheck source=bin/fm-backend-hometag-lib.sh
 . "$FM_BACKEND_ZELLIJ_ROOT/bin/fm-backend-hometag-lib.sh"
 
+# The one worker-label rule: fm-<id> and a custom prefix's <prefix><id> both
+# map to the same home-scoped title (bin/fm-worker-label-lib.sh).
+# shellcheck source=bin/fm-worker-label-lib.sh
+. "$FM_BACKEND_ZELLIJ_ROOT/bin/fm-worker-label-lib.sh"
+
 # Shared composer classification (the fleet-wide shape catalogue and verdict
 # owner; this adapter contributes only capture and capability facts).
 # shellcheck source=bin/fm-composer-lib.sh
@@ -159,10 +164,7 @@ fm_backend_zellij_home_label() {
 fm_backend_zellij_scoped_title() {  # <fm-task-label>
   local label=$1 rest home
   home=$(fm_backend_zellij_home_label)
-  case "$label" in
-    fm-*) rest=${label#fm-} ;;
-    *) rest=$label ;;
-  esac
+  rest=$(fm_worker_label_plain_id "$label")
   printf 'fm-%s-%s' "$home" "$rest"
 }
 

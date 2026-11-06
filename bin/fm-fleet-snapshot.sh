@@ -665,7 +665,7 @@ prefetch_task_observations() {  # <meta> <id>
     backend=$(fm_backend_of_meta "$meta")
     target=$(fm_backend_target_of_meta "$meta")
     if [ -n "$target" ]; then
-      if fm_backend_target_exists "$backend" "$target" "fm-$id" >/dev/null 2>&1; then
+      if fm_backend_target_exists "$backend" "$target" "$(fm_worker_label_of_meta "$meta")" >/dev/null 2>&1; then
         endpoint_exists=true
       else
         endpoint_exists=false
@@ -1627,7 +1627,7 @@ terminal_evidence_json() {  # <parent-task-json> <event-note> <evidence-contradi
       '{provenance:"remote-direct-report-terminal",trust:"untrusted-supplement",captured:false,observed_at:$observed,freshness:"not-collected",reason:$reason,lines:0,bytes:0,event_note_seen:false,contradiction:false}'
     return 0
   fi
-  expected="fm-$id"
+  expected=$(fm_worker_label_of_task "$SNAPSHOT_TASK_DIR" "$id")
   if [ -z "$target" ] || [ "$exists" = false ]; then
     [ "$exists" = false ] && reason="recorded endpoint is absent" || reason="no recorded endpoint"
     jq -n --arg observed "$SNAPSHOT_NOW" --arg reason "$reason" \

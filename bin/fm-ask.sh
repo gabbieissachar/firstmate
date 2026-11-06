@@ -7,8 +7,10 @@
 #   fm-ask.sh status <request-id> [--json]
 #   fm-ask.sh wait <request-id> [--timeout <seconds>] [--json]
 #
-# <role> is big-boss, leader-*, a Firstmate worker (fm-<task-id>), or the name a
-# plain session registered with `fm-session register` (resolved by fm-who). A
+# <role> is big-boss, leader-*, a Firstmate worker (its worker label: fm-<task-id>
+# or the home's configured prefix), or the name a plain session registered with
+# `fm-session register` (resolved by fm-who). A name that is both a worker
+# label and a registered session is reported as ambiguous, never guessed. A
 # session target gets a durable record in the session registry
 # (bin/fm-session-lib.sh); its per-turn hook shows the request to the agent, a
 # Claude session that is idle is woken by its wake hook (bin/fm-session.sh),
@@ -34,6 +36,8 @@ FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/fm-backend.sh"
 # shellcheck source=bin/fm-leader-label-lib.sh
 . "$SCRIPT_DIR/fm-leader-label-lib.sh"
+# shellcheck source=bin/fm-worker-label-lib.sh
+. "$SCRIPT_DIR/fm-worker-label-lib.sh"
 # shellcheck source=bin/fm-task-inbox-lib.sh
 . "$SCRIPT_DIR/fm-task-inbox-lib.sh"
 # shellcheck source=bin/fm-session-lib.sh
@@ -133,12 +137,24 @@ who_line() {
   who_fields "$1" | paste -sd '\t' -
 }
 
+# The worker label of task <id>: the record's own label when a record is
+# reachable from this worker's environment, else the home's rule.
+worker_sender_label() {  # <task-id>
+  local id=$1 state
+  for state in "${FM_STATE_OVERRIDE:-}" "${FM_HOME:+$FM_HOME/state}" "${ROOT_HOME:+$ROOT_HOME/state}"; do
+    [ -n "$state" ] && [ -f "$state/$id.meta" ] || continue
+    fm_worker_label_of_meta "$state/$id.meta"
+    return 0
+  done
+  fm_worker_label_of_task "${ROOT_HOME:+$ROOT_HOME/state}" "$id"
+}
+
 sender_role() {
   local home marker_id meta meta_home label
   if [ -n "${FM_TASK_ID:-}" ]; then
-    printf 'fm-%s' "$FM_TASK_ID"
+    worker_sender_label "$FM_TASK_ID"
   elif [ -n "${FM_TASK_INBOX:-}" ]; then
-    printf 'fm-%s' "$(basename "${FM_TASK_INBOX%/}" .inbox)"
+    worker_sender_label "$(basename "${FM_TASK_INBOX%/}" .inbox)"
   elif [ -n "${FM_HOME:-}" ] && [ -f "$FM_HOME/.fm-secondmate-home" ]; then
     home=$(CDPATH='' cd -- "$FM_HOME" 2>/dev/null && pwd -P) || return 1
     marker_id=$(sed -n '1p' "$FM_HOME/.fm-secondmate-home")

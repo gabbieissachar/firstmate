@@ -795,7 +795,7 @@ stale_window_is_busy() {  # <window> <state>
   backend=$(task_window_backend "$win" "$state")
   harness=$(task_window_harness "$win" "$state")
   task=$(window_to_task "$win" "$state")
-  label="fm-$task"
+  label=$(fm_worker_label_of_task "$state" "$task")
   if [ "$backend" = t3code ]; then
     [ "$(fm_backend_agent_state "$backend" "$win" 2>/dev/null)" != missing ] || return 2
   else

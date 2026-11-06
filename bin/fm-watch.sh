@@ -586,7 +586,7 @@ window_harness() {
 window_label() {
   local w=$1 task
   task=$(window_to_task "$w" "$STATE")
-  [ -n "$task" ] && printf 'fm-%s' "$task"
+  [ -n "$task" ] && fm_worker_label_of_task "$STATE" "$task"
 }
 
 # The ONE derivation of a window's per-window marker key: `:`, `/` and `.` become
@@ -830,7 +830,7 @@ signal_turnend_panes_churned() {  # <file> ...
     fi
     key=
     [ -n "$w" ] && key=$(window_key "$w")
-    label="fm-$rec_task"
+    label=$(fm_worker_label_of_meta "$meta")
     snapshot_tasks+=("$rec_task")
     snapshot_kinds+=("$kind")
     snapshot_windows+=("$w")

@@ -1666,7 +1666,7 @@ fm_pending_reply_tick() {  # <state-dir>
         sm_home=
       fi
       if [ -n "$target" ]; then
-        label="fm-$task_id"
+        label=$(fm_worker_label_of_meta "$meta")
         observation=
         found=0
         for ((i = 0; i < ${#observation_tasks[@]}; i++)); do

@@ -34,6 +34,8 @@ FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # shellcheck source=bin/fm-leader-label-lib.sh
 . "$SCRIPT_DIR/fm-leader-label-lib.sh"
+# shellcheck source=bin/fm-worker-label-lib.sh
+. "$SCRIPT_DIR/fm-worker-label-lib.sh"
 # shellcheck source=bin/fm-secondmate-parent-lib.sh
 . "$SCRIPT_DIR/fm-secondmate-parent-lib.sh"
 # shellcheck source=bin/fm-backend.sh
@@ -191,10 +193,14 @@ candidate_lines() {
         fi
       else
         owner_home=${state%/state}
-        printf 'child\tfm-%s\t%s\t%s\t%s\t%s\n' "$id" "$owner_home" "$state" "$id" "$meta"
+        # The label the worker was launched with, the legacy fm-<id> spelling
+        # (accepted for every worker), and the bare task id.
+        label=$(fm_worker_label_of_meta "$meta")
+        printf 'child\t%s\t%s\t%s\t%s\t%s\n' "$label" "$owner_home" "$state" "$id" "$meta"
+        [ "$label" = "$FM_WORKER_LABEL_LEGACY_PREFIX$id" ] || printf 'child\t%s%s\t%s\t%s\t%s\t%s\n' "$FM_WORKER_LABEL_LEGACY_PREFIX" "$id" "$owner_home" "$state" "$id" "$meta"
         printf 'child\t%s\t%s\t%s\t%s\t%s\n' "$id" "$owner_home" "$state" "$id" "$meta"
         live_label=$(herdr_live_label "$meta" 2>/dev/null || true)
-        if [ -n "$live_label" ] && [ "$live_label" != "fm-$id" ] && [ "$live_label" != "$id" ]; then
+        if [ -n "$live_label" ] && [ "$live_label" != "$label" ] && [ "$live_label" != "$FM_WORKER_LABEL_LEGACY_PREFIX$id" ] && [ "$live_label" != "$id" ]; then
           printf 'child\t%s\t%s\t%s\t%s\t%s\n' "$live_label" "$owner_home" "$state" "$id" "$meta"
         fi
       fi
@@ -349,6 +355,15 @@ if [ "${#matches[@]}" -eq 0 ] && [ "$NO_SESSIONS" -eq 0 ] && resolve_session "$R
   exit 0
 fi
 
+# A registered session that shares a name with a fleet role or worker label is
+# a collision, never a quiet win for either side: a custom worker prefix
+# (config/worker-name-prefix) puts worker labels in the session name space, and
+# fm-ask would otherwise deliver a request to whichever it found first.
+if [ "${#matches[@]}" -ge 1 ] && [ "$NO_SESSIONS" -eq 0 ] && fm_session_name_valid "$ROLE" &&
+  [ -f "$(fm_session_meta_path "$(fm_session_registry_dir)" "$ROLE")" ]; then
+  matches+=("session"$'\t'"$ROLE"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+fi
+
 if [ "${#matches[@]}" -eq 0 ]; then
   suggestions=()
   while IFS=$'\t' read -r kind resolved home state task_id meta; do
@@ -453,7 +468,7 @@ fi
 RECORD_LABEL=
 HERDR_LABEL=
 if [ "$KIND" = child ]; then
-  RECORD_LABEL="fm-$TASK_ID"
+  RECORD_LABEL=$(fm_worker_label_of_meta "$META")
 elif [ -n "$META" ]; then
   RECORD_LABEL=$(fm_leader_label_of_meta "$META")
 fi
