@@ -932,7 +932,7 @@ tests/fm-send-secondmate-marker.test.sh 7574
 tests/fm-session-hook-live-e2e.test.sh 50
 tests/fm-session-lock-ancestry.test.sh 18918
 tests/fm-session-start.test.sh 363574
-tests/fm-session.test.sh 40000
+tests/fm-session.test.sh 52000
 tests/fm-sessionstart-hook-live-e2e.test.sh 50
 tests/fm-sessionstart-instruction-refresh-live-e2e.test.sh 49
 tests/fm-sessionstart-nudge.test.sh 71802

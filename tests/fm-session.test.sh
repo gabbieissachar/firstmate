@@ -542,6 +542,233 @@ test_hook_label_query_is_bounded() {
   pass "a hung Herdr cannot hold up a turn"
 }
 
+stop_payload() {  # <session-id>
+  printf '{"session_id":"%s","hook_event_name":"Stop","stop_hook_active":false}' "$1"
+}
+
+# Run the wake hook of a session in the background. Its exit code, stdout and
+# stderr land in $WAKE_BASE.rc, .out and .err once it ends; $WAKE_BASE names the
+# latest one. The tick is one second so a test does not wait long.
+WAKE_SEQ=0
+WAKE_BASE=
+start_waiter() {  # <session-id> <harness-pid> [env assignments...]
+  local sid=$1 hpid=$2
+  shift 2
+  WAKE_SEQ=$((WAKE_SEQ + 1))
+  WAKE_BASE="$CASE_DIR/wake-$WAKE_SEQ"
+  (
+    # Not "cmd; echo $?": the test runner runs with errexit, which would end
+    # this subshell on the rewake exit code 2 before it wrote the code down.
+    stop_payload "$sid" | as_session "$sid" "$hpid" -- env FM_SESSION_WAKE_POLL_SECONDS=1 "$@" \
+      "$ROOT_BIN/fm-session.sh" hook --claude-wake >"$WAKE_BASE.out" 2>"$WAKE_BASE.err" &&
+      echo 0 > "$WAKE_BASE.rc" || echo $? > "$WAKE_BASE.rc"
+  ) &
+}
+
+waiter_ended() {  # <base> <seconds>
+  local n=0
+  while [ ! -s "$1.rc" ] && [ "$n" -lt $(($2 * 10)) ]; do
+    sleep 0.1
+    n=$((n + 1))
+  done
+  [ -s "$1.rc" ]
+}
+
+test_wake_starts_a_turn_in_an_idle_registered_session() {
+  setup_case
+  start_sleeper
+  as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register recv >/dev/null 2>&1
+  start_waiter sess-recv "$SLEEPER_PID"
+  base=$WAKE_BASE
+  sleep 1.5
+  [ ! -s "$base.rc" ] || fail "the waiter must keep waiting while nothing is pending"
+  assert_present "$REG/.wake/sess-recv.pid" "an armed waiter leaves its claim"
+  waiter_pid=$(cut -d' ' -f1 "$REG/.wake/sess-recv.pid")
+  assert_contains "$(as_session sess-x "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" list)" "wake=armed" "list shows the armed waiter"
+  out=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" recv --request-id wake-1 -- 'wake up and say hi' 2>&1)
+  assert_contains "$out" "idle and listening" "the sender is told the session wakes by itself"
+  waiter_ended "$base" 8 || fail "the waiter did not react to a new request within 8 s: out=$(cat "$base.out") err=$(cat "$base.err") claim=$(cat "$REG/.wake/sess-recv.pid" 2>&1) files=$(find "$REG" | tr '\n' ' ') ps=$(ps -p "$waiter_pid" 2>&1 | tail -1)"
+  expect_code 2 "$(cat "$base.rc")" "the waiter ends with the rewake exit code"
+  err=$(cat "$base.err")
+  assert_contains "$err" "woke this idle session" "the rewake says why a turn started"
+  assert_contains "$err" "wake up and say hi" "the rewake carries the request"
+  assert_contains "$err" "never the user's approval" "the rewake keeps the peer-request warning"
+  assert_contains "$err" "fm-session reply --name recv wake-1" "the rewake names a reply command that needs no registration lookup"
+  assert_equals "" "$(cat "$base.out")" "the rewake prints nothing on stdout"
+  assert_absent "$REG/.wake/sess-recv.pid" "an ended waiter drops its claim"
+  kill -0 "$waiter_pid" 2>/dev/null && fail "the waiter process must be gone after it woke the session"
+  # The request is shown now, so a new waiter does not wake the session again.
+  start_waiter sess-recv "$SLEEPER_PID"
+  base=$WAKE_BASE
+  sleep 2.5
+  [ ! -s "$base.rc" ] || fail "a request already shown must not wake the session a second time"
+  waiter_pid=$(cut -d' ' -f1 "$REG/.wake/sess-recv.pid")
+  stop_sleeper
+  waiter_ended "$base" 8 || fail "closing the session must end its waiter"
+  expect_code 0 "$(cat "$base.rc")" "a waiter whose session is gone ends quietly"
+  kill -0 "$waiter_pid" 2>/dev/null && fail "no waiter process may outlive its session"
+  assert_absent "$REG/.wake/sess-recv.pid" "a closed session leaves no claim"
+  as_session sess-other "$$" -- "$ROOT_BIN/fm-session.sh" reply --name recv wake-1 -- 'hi' >/dev/null 2>&1 ||
+    fail "the command the rewake printed answers the request"
+  pass "an idle registered session is woken by a request, once, and leaves no waiter behind"
+}
+
+test_wake_costs_nothing_for_sessions_with_nothing_to_wait_for() {
+  setup_case
+  start_sleeper
+  out=$(stop_payload sess-none | as_session sess-none "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" hook --claude-wake 2>&1)
+  rc=$?
+  expect_code 0 "$rc" "the wake hook never fails a session"
+  assert_equals "" "$out" "and prints nothing"
+  assert_absent "$REG" "an unregistered session with nothing sent creates no registry"
+  as_session sess-head "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register headless >/dev/null 2>&1
+  out=$(stop_payload sess-head | as_session sess-head "$SLEEPER_PID" -- env CLAUDE_CODE_SESSION_ATTENDED=0 CLAUDE_CODE_ENTRYPOINT=sdk-cli \
+    "$ROOT_BIN/fm-session.sh" hook --claude-wake 2>&1)
+  rc=$?
+  expect_code 0 "$rc" "a headless session is not armed"
+  assert_equals "" "$out" "and gets no output"
+  assert_absent "$REG/.wake" "a headless session leaves no claim, so claude -p still ends with its turn"
+  mkdir -p "$REG"
+  start_waiter sess-none "$SLEEPER_PID"
+  waiter_ended "$WAKE_BASE" 3 || fail "an unregistered session's waiter must end at once"
+  expect_code 0 "$(cat "$WAKE_BASE.rc")" "it ends quietly"
+  assert_absent "$REG/.wake" "it claims nothing"
+  out=$(printf '{"session_id":"sess-head","cursor_version":"1.0"}' | as_session sess-head "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" hook --claude-wake 2>&1)
+  assert_equals "" "$out" "a payload from another host is ignored"
+  assert_absent "$REG/.wake" "and arms nothing, even for a registered session"
+  out=$(printf 'not json' | as_session sess-none "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" hook --claude-wake 2>&1)
+  rc=$?
+  expect_code 0 "$rc" "a malformed payload is harmless"
+  stop_sleeper
+  pass "a session with nothing to wait for starts no waiter"
+}
+
+test_wake_is_one_waiter_per_session_and_ends_when_unregistered() {
+  setup_case
+  start_sleeper
+  as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register recv >/dev/null 2>&1
+  start_waiter sess-recv "$SLEEPER_PID"
+  first=$WAKE_BASE
+  sleep 1.2
+  start_waiter sess-recv "$SLEEPER_PID"
+  second=$WAKE_BASE
+  waiter_ended "$second" 3 || fail "a second Stop event must not start a second waiter"
+  expect_code 0 "$(cat "$second.rc")" "the duplicate ends quietly"
+  [ ! -s "$first.rc" ] || fail "the first waiter keeps running"
+  waiter_pid=$(cut -d' ' -f1 "$REG/.wake/sess-recv.pid")
+  as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" unregister >/dev/null 2>&1
+  waiter_ended "$first" 8 || fail "unregistering must end the waiter"
+  expect_code 0 "$(cat "$first.rc")" "it ends quietly"
+  kill -0 "$waiter_pid" 2>/dev/null && fail "no waiter process may outlive its registration"
+  # A new name bound to another session id (what /clear and a label rename do)
+  # also ends the old session's waiter.
+  as_session sess-old "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register moved >/dev/null 2>&1
+  start_waiter sess-old "$SLEEPER_PID"
+  moved=$WAKE_BASE
+  sleep 1.2
+  as_session sess-new "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register moved >/dev/null 2>&1
+  waiter_ended "$moved" 8 || fail "a name bound to a new session id must end the old waiter"
+  stop_sleeper
+  pass "one waiter serves a session, and it ends when the session stops being registered"
+}
+
+test_a_sender_that_went_idle_is_woken_by_the_answer() {
+  setup_case
+  start_sleeper
+  as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register recv >/dev/null 2>&1
+  as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" recv --request-id ans-1 -- 'what is the capital of France' >/dev/null 2>&1
+  assert_present "$REG/.awaiting/sess-send/ans-1" "fm-ask remembers that its sender waits for an answer"
+  # The sender is not registered: its waiter exists only because it waits.
+  start_waiter sess-send "$SLEEPER_PID"
+  base=$WAKE_BASE
+  sleep 1.5
+  [ ! -s "$base.rc" ] || fail "the sender's waiter keeps waiting until the answer lands"
+  as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" reply ans-1 -- 'Paris' >/dev/null 2>&1 || fail "reply"
+  waiter_ended "$base" 8 || fail "the answer must wake the sender within 8 s"
+  expect_code 2 "$(cat "$base.rc")" "the sender is woken with the rewake exit code"
+  err=$(cat "$base.err")
+  assert_contains "$err" "has answered" "the sender is told an answer landed"
+  assert_contains "$err" "answer to request ans-1 from recv" "it names the request and who answered"
+  assert_contains "$err" "| Paris" "it quotes the answer"
+  assert_contains "$err" "never the user's approval" "the answer is not an approval"
+  assert_absent "$REG/.awaiting/sess-send/ans-1" "an announced answer is not announced twice"
+  assert_present "$REG/.awaiting/sess-send/.done/ans-1" "it moves to done"
+  assert_absent "$REG/.wake/sess-send.pid" "the sender's waiter is gone"
+  start_waiter sess-send "$SLEEPER_PID"
+  waiter_ended "$WAKE_BASE" 3 || fail "with nothing left to wait for the next waiter ends at once"
+  status=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" status ans-1 --json 2>/dev/null)
+  assert_equals Paris "$(printf '%s' "$status" | json_get reply)" "fm-ask status still returns the answer"
+  stop_sleeper
+  pass "an idle sender is woken when the answer to its request lands"
+}
+
+test_the_prompt_hook_tells_a_sender_about_answers_it_missed() {
+  setup_case
+  start_sleeper
+  as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register recv >/dev/null 2>&1
+  as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" recv --request-id miss-1 -- 'one' >/dev/null 2>&1
+  as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" recv --request-id miss-2 -- 'two' >/dev/null 2>&1
+  assert_equals "" "$(hook_context sess-send)" "nothing is announced before an answer"
+  long=$(python3 -c 'print("x" * 7000)')
+  as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" reply miss-1 -- 'first answer' >/dev/null 2>&1
+  as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" reply miss-2 -- "$long" >/dev/null 2>&1
+  context=$(hook_context sess-send)
+  assert_contains "$context" "answer to request miss-1 from recv" "the next prompt hook announces the first answer"
+  assert_contains "$context" "| first answer" "and quotes it"
+  assert_contains "$context" "answer to request miss-2 from recv" "and the second"
+  assert_contains "$context" "fm-ask status miss-2" "a long answer is cut and points at fm-ask status"
+  assert_equals "" "$(hook_context sess-send)" "an announced answer is not announced again"
+  # A sender that saw the answer through fm-ask wait is not told again.
+  as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" recv --request-id miss-3 -- 'three' >/dev/null 2>&1
+  as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" reply miss-3 -- 'third' >/dev/null 2>&1
+  as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" wait miss-3 --timeout 3 >/dev/null 2>&1
+  assert_equals "" "$(hook_context sess-send)" "an answer the sender already read is not announced"
+  # An acknowledgement without an answer is announced too.
+  as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" recv --request-id miss-4 -- 'fyi' >/dev/null 2>&1
+  as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" ack miss-4 >/dev/null 2>&1
+  assert_contains "$(hook_context sess-send)" "recv acknowledged request miss-4 without an answer" "an acknowledgement is announced"
+  stop_sleeper
+  pass "the prompt hook tells a sender about answers that landed while no waiter ran"
+}
+
+test_register_checks_the_hooks_of_the_sessions_own_config_dir() {
+  setup_case
+  start_sleeper
+  home="$CASE_DIR/home"
+  personal="$CASE_DIR/personal"
+  mkdir -p "$personal"
+  printf '{}\n' > "$personal/settings.json"
+  HOME="$home" FM_INSTALL_BIN="$CASE_DIR/localbin" FM_INSTALL_PROFILE="$CASE_DIR/profile" \
+    "$ROOT_BIN/fm-install-agent-tools.sh" >/dev/null 2>&1 || fail "installer"
+  out=$(as_session sess-a "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register hookless 2>&1)
+  assert_contains "$out" "hooks are installed" "a session on the default config dir sees its hooks"
+  out=$(as_session sess-b "$SLEEPER_PID" -- env CLAUDE_CONFIG_DIR="$personal" "$ROOT_BIN/fm-session.sh" register personal-one 2>&1)
+  assert_contains "$out" "WARNING: no fm-session hook in the Claude config of this session ($personal/settings.json)" \
+    "hooks in ~/.claude do not count for a session that runs under another config dir"
+  assert_contains "$out" "$ROOT_BIN/fm-install-agent-tools.sh --config-dir '$personal'" "the warning names the exact fix"
+  assert_not_contains "$out" "hooks are installed" "no false reassurance"
+  # Only the per-turn hook: the warning is about the wake hook alone.
+  jq '.hooks={"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/x/fm-session hook --claude"}]}]}' "$personal/settings.json" > "$personal/s.new"
+  mv "$personal/s.new" "$personal/settings.json"
+  out=$(as_session sess-b "$SLEEPER_PID" -- env CLAUDE_CONFIG_DIR="$personal" "$ROOT_BIN/fm-session.sh" register personal-one 2>&1)
+  assert_contains "$out" "WARNING: the wake hook is missing" "a missing wake hook is named"
+  assert_not_contains "$out" "per-turn hook is missing" "the per-turn hook is present"
+  # The installer's --config-dir fixes it, and register then agrees.
+  HOME="$home" FM_INSTALL_BIN="$CASE_DIR/localbin" FM_INSTALL_PROFILE="$CASE_DIR/profile" \
+    "$ROOT_BIN/fm-install-agent-tools.sh" --config-dir "$personal" >/dev/null 2>&1 || fail "installer with --config-dir"
+  out=$(as_session sess-b "$SLEEPER_PID" -- env CLAUDE_CONFIG_DIR="$personal" "$ROOT_BIN/fm-session.sh" register personal-one 2>&1)
+  assert_contains "$out" "hooks are installed ($personal)" "register agrees once the hooks are installed"
+  assert_not_contains "$out" "WARNING" "and no longer warns"
+  # A project settings file with both hooks counts for a session under any config dir.
+  mkdir -p "$CASE_DIR/work/.claude" "$CASE_DIR/empty"
+  jq -n '{hooks:{UserPromptSubmit:[{hooks:[{type:"command",command:"/x/fm-session hook --claude"}]}],Stop:[{hooks:[{type:"command",command:"/x/fm-session hook --claude-wake",asyncRewake:true}]}]}}' \
+    > "$CASE_DIR/work/.claude/settings.json"
+  out=$(as_session sess-c "$SLEEPER_PID" -- env CLAUDE_CONFIG_DIR="$CASE_DIR/empty" "$ROOT_BIN/fm-session.sh" register project-one 2>&1)
+  assert_contains "$out" "hooks are installed" "hooks in the project settings count"
+  stop_sleeper
+  pass "register warns when this session's own Claude config dir has no hook"
+}
+
 fm_test_run \
   test_register_names_and_refusals \
   test_dead_holder_can_be_replaced_and_unknown_stays_unknown \
@@ -558,4 +785,10 @@ fm_test_run \
   test_hook_skips_unusable_labels_silently \
   test_hook_never_takes_a_label_from_a_live_session_or_overrides_a_choice \
   test_unregister_keeps_the_hook_from_naming_the_session_again \
-  test_hook_label_query_is_bounded
+  test_hook_label_query_is_bounded \
+  test_wake_starts_a_turn_in_an_idle_registered_session \
+  test_wake_costs_nothing_for_sessions_with_nothing_to_wait_for \
+  test_wake_is_one_waiter_per_session_and_ends_when_unregistered \
+  test_a_sender_that_went_idle_is_woken_by_the_answer \
+  test_the_prompt_hook_tells_a_sender_about_answers_it_missed \
+  test_register_checks_the_hooks_of_the_sessions_own_config_dir

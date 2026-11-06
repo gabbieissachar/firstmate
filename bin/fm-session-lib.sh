@@ -26,6 +26,15 @@
 #                           from the session id the harness hands it
 #   .opt-out/<id>           the session ran `fm-session unregister`: the hook
 #                           must not register it by its Herdr tab label again
+#   .wake/<id>.pid          the idle-wake waiter of that Claude session: one line
+#                           "<waiter-pid> <harness-pid> <waiter start time>"
+#                           (bin/fm-session.sh, `hook --claude-wake`)
+#   .awaiting/<id>/<req>    a request the Claude session <id> sent with fm-ask to
+#                           a registered session and has not heard back on: three
+#                           lines, the reply file, the handled record and the
+#                           target name. The sender's hooks watch these, so a
+#                           reply reaches a sender that went idle. A notified or
+#                           observed one moves to .awaiting/<id>/.done/
 #
 # A meta record carries name_source=explicit|label. `explicit` (also what a
 # record without the key means) is a name the session typed; `label` is a name
@@ -226,4 +235,82 @@ fm_session_herdr_tab_label() {
   rm -f "$tmp"
   [ -n "$label" ] || return 2
   printf '%s' "$label"
+}
+
+# The wake waiter's claim file for a harness session (see the layout above).
+fm_session_wake_record() {  # <registry> <session-id>
+  printf '%s/.wake/%s.pid' "$1" "$2"
+}
+
+# What identifies a process beyond its pid, so a recycled pid is not mistaken
+# for the process that wrote a record: its start time.
+fm_session_process_identity() {  # <pid>
+  local started
+  started=$(ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ')
+  started=${started# }
+  printf '%s' "${started% }"
+}
+
+# Whether a live waiter is armed for <session-id>: its record names a running
+# waiter whose start time still matches.
+fm_session_wake_armed() {  # <registry> <session-id>
+  local record pid hpid ident
+  record=$(fm_session_wake_record "$1" "$2")
+  [ -f "$record" ] || return 1
+  IFS=' ' read -r pid hpid ident < "$record" || true
+  fm_session_pid_alive "$pid" && fm_session_pid_alive "$hpid" || return 1
+  [ "$(fm_session_process_identity "$pid")" = "$ident" ]
+}
+
+# Whether <name>'s inbox holds a request the agent has not been shown yet.
+# Builtins only: the wake waiter runs this every second.
+fm_session_has_fresh_request() {  # <registry> <name>
+  local inbox f
+  inbox=$(fm_session_inbox_dir "$1" "$2")
+  for f in "$inbox"/*.msg; do
+    [ -e "$f" ] || continue
+    [ -e "$inbox/.shown/${f##*/}" ] || return 0
+  done
+  return 1
+}
+
+# Sender side of a request to a session: remember that Claude session <id> is
+# waiting for an answer to <request-id>, so its hooks can tell it when one lands.
+fm_session_awaiting_add() {  # <registry> <session-id> <request-id> <reply-file> <handled-record> <target-name>
+  local dir tmp
+  case "$2" in ''|*[!A-Za-z0-9._:-]*) return 1 ;; esac
+  dir="$1/.awaiting/$2"
+  mkdir -p "$dir" || return 1
+  tmp=$(mktemp "$dir/.staging.XXXXXX") || return 1
+  printf '%s\n%s\n%s\n' "$4" "$5" "$6" > "$tmp" || { rm -f "$tmp"; return 1; }
+  mv "$tmp" "$dir/$3" || { rm -f "$tmp"; return 1; }
+}
+
+# The sender has learned the outcome of <request-id> some other way.
+fm_session_awaiting_done() {  # <registry> <session-id> <request-id>
+  local dir="$1/.awaiting/$2"
+  [ -f "$dir/$3" ] || return 0
+  mkdir -p "$dir/.done" && mv "$dir/$3" "$dir/.done/$3" 2>/dev/null || true
+}
+
+# Whether Claude session <id> has any request it still waits on.
+# Builtins only: the wake waiter runs this every tick.
+fm_session_awaiting_any() {  # <registry> <session-id>
+  local f
+  for f in "$1/.awaiting/$2"/*; do
+    [ -f "$f" ] && return 0
+  done
+  return 1
+}
+
+# Whether one of those requests has been answered or acknowledged by its target.
+fm_session_awaiting_ready() {  # <registry> <session-id>
+  local f reply handled
+  for f in "$1/.awaiting/$2"/*; do
+    [ -f "$f" ] || continue
+    { IFS= read -r reply; IFS= read -r handled; } < "$f" || true
+    [ -n "$reply" ] && [ -e "$reply" ] && return 0
+    [ -n "$handled" ] && [ -e "$handled" ] && return 0
+  done
+  return 1
 }

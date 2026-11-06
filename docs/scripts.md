@@ -41,10 +41,10 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-captain-typed.sh`    | Touch a crew's typing evidence when a prompt reaching its window is not Firstmate's own input; evidence only |
 | `fm-who.sh`              | Resolve a durable fleet role or a registered plain session to its home or registry, endpoint, Claude session, and readiness |
 | `fm-ask.sh`              | Send a durable peer request to a fleet role or a registered plain session and inspect its acknowledgement or reply |
-| `fm-session.sh`          | Register a plain agent session under a name (or its Herdr tab label), show it pending `fm-ask` requests through a Claude per-turn hook, and record its replies |
+| `fm-session.sh`          | Register a plain agent session under a name (or its Herdr tab label), show it pending `fm-ask` requests through a Claude per-turn hook, wake an idle Claude session (or an idle sender waiting for an answer) through a background Stop hook, and record its replies |
 | `fm-session-lib.sh`      | Single owner of the plain-session registry layout and name rules shared by `fm-session`, `fm-who`, and `fm-ask` |
 | `fm-sendmessage-guard.sh` | Redirect Claude SendMessage calls addressed to fleet roles to `fm-ask` |
-| `fm-install-agent-tools.sh` | Install the user-level fleet commands, skill, SendMessage guard, session hook, and main-home profile setting |
+| `fm-install-agent-tools.sh` | Install the user-level fleet commands, skill, SendMessage guard, session and wake hooks in every Claude config dir in use, and main-home profile setting |
 | `fm-brief.sh`            | Scaffold ship (explicit `--mode`, plus the project's registered `--forge` and `--pr`), scout, secondmate-charter, and Herdr-lab briefs, with Captain's intent and Firstmate spec subsections on ship/scout |
 | [`fm-dod-lib.sh`](../bin/fm-dod-lib.sh) | Own ship/scout worker role scope, ship definitions of done, the named-head reachability gate on ship `done:` acceptance, and the no-mistakes `--intent` contract |
 | `fm-brief-heading-lib.sh` | Single owner of reading a brief's sections, shared by the `--intent` contract, spawn and promotion validation, and `fm-dispatch-resolve.sh` |

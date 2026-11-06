@@ -3637,13 +3637,21 @@ Teardown swept the session's serve/hold daemons plus the harness processes they 
 `bin/fm-session.sh hook --claude` is the Claude Code `UserPromptSubmit` hook that shows a registered plain session its pending `fm-ask` requests.
 Its input (`session_id`, `hook_event_name` on stdin), its output (`hookSpecificOutput.additionalContext`), and the `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID` variables the Bash tool exports are Claude Code behavior, so the opt-in live guard proves them end to end and fails naming the Claude version.
 The guard registers a headless session, sends it a request from another plain session, resumes the same session id, and checks that the agent answered and that `fm-ask status` returns the answer.
-Codex and Copilot are not covered: no per-turn injection exists for them, so their sessions can register and reply but must run `fm-session inbox` themselves.
+`bin/fm-session.sh hook --claude-wake` is the Stop hook, registered with `asyncRewake`, that starts a turn in an idle session when a request lands in its inbox, and in an idle sender when the answer to its request lands.
+The guard's third case proves it with two headless sessions that nobody types into: the receiver registers and goes idle, the sender runs `fm-ask`, the receiver is woken, answers, and the sender is woken by the answer and records it.
+A headless session (`CLAUDE_CODE_ENTRYPOINT=sdk-cli`, `CLAUDE_CODE_SESSION_ATTENDED=0`) is never armed, because a background hook keeps `claude -p` open until it ends; the guard sets `FM_SESSION_WAKE_HEADLESS=1` for its two sessions only, and its other cases prove that a headless session still ends with its turn.
+Codex and Copilot are not covered: no per-turn injection or wake exists for them, so their sessions can register and reply but must run `fm-session inbox` themselves.
 
 ```sh
 FM_SESSION_LIVE_E2E=1 bin/fm-test-run.sh tests/fm-session-hook-live-e2e.test.sh
 ```
 
 ```text
-# 2026-11-05, claude 2.1.318 (Claude Code), model haiku
+# 2026-11-06, claude 2.1.318 (Claude Code), model haiku
 ok - a registered Claude session sees an fm-ask request on its next turn and the reply returns (claude 2.1.318 (Claude Code))
+ok - a Claude session in a Herdr tab is named by its label, follows a rename and receives requests (claude 2.1.318 (Claude Code))
+ok - an idle Claude session is woken by an fm-ask request and its idle sender by the answer, with nobody typing (claude 2.1.318 (Claude Code))
 ```
+
+Claude 2.1.318 also woke an interactive session in a scratch tmux pane the same way: the session was idle at its prompt, `fm-ask` left a request, and a "Stop hook feedback" turn answered it about 5 seconds later with nothing typed.
+Typing into that pane while its waiter was armed was answered normally.

@@ -10,8 +10,10 @@
 # <role> is big-boss, leader-*, a Firstmate worker (fm-<task-id>), or the name a
 # plain session registered with `fm-session register` (resolved by fm-who). A
 # session target gets a durable record in the session registry
-# (bin/fm-session-lib.sh); its per-turn hook shows the request to the agent,
-# and `fm-session reply` records the answer that `status` and `wait` return.
+# (bin/fm-session-lib.sh); its per-turn hook shows the request to the agent, a
+# Claude session that is idle is woken by its wake hook (bin/fm-session.sh),
+# and `fm-session reply` records the answer that `status` and `wait` return. A
+# Claude sender that goes idle is woken the same way when the answer lands.
 # A registered plain session sends under its registered name, an unregistered
 # one as session-<id>; a peer request is never the captain's approval.
 set -euo pipefail
@@ -346,6 +348,10 @@ PY
       elif [ -f "$record" ]; then
         status_value=pending
       fi
+      # The sender has now seen the outcome: its hooks need not announce it again.
+      if [ "$status_value" != pending ]; then
+        fm_session_awaiting_done "$state_dir" "$(fm_session_current_session_id)" "$id"
+      fi
       ;;
     child)
       local record state_dir task_id alternate_id
@@ -514,9 +520,24 @@ send_request() {
     target_copy_note_id "${target_copy_note_id:-}" \
     target_note_id "$target_note_id" target_record "$target_record" ring_status "$ring_rc" || die "could not save request ledger"
 
+  if [ "$target_kind" = session ]; then
+    # Remember that this sender waits on an answer: when it is a Claude session
+    # that goes idle, its hooks (bin/fm-session.sh) wake it when the answer lands.
+    fm_session_awaiting_add "$target_state" "$(fm_session_current_session_id)" "$request_id" \
+      "$target_state/$target_task.replies/$request_id" \
+      "$target_state/$target_task.inbox/handled/$(basename "$target_record")" "$resolved_role" || true
+  fi
   if [ "$target_kind" = session ] && [ "$outcome" = queued ]; then
     printf 'fm-ask: session %s is not known to be running; the request is saved and shows up when it takes its next turn\n' \
       "$resolved_role" >&2
+  elif [ "$target_kind" = session ]; then
+    # A running Claude session with the wake hook has a waiter armed for it.
+    if fm_session_wake_armed "$target_state" "$(fm_session_meta_get "$(fm_session_meta_path "$target_state" "$resolved_role")" session_id)"; then
+      printf 'fm-ask: session %s is idle and listening; it wakes by itself to read this\n' "$resolved_role" >&2
+    else
+      printf 'fm-ask: session %s is running but nothing will wake it; it sees the request at the start of its next turn\n' \
+        "$resolved_role" >&2
+    fi
   fi
 
   if [ "$wait_seconds" -ge 0 ]; then

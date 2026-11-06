@@ -38,6 +38,9 @@ test_installer_converges_links_settings_and_profile() {
   jq -e --arg command "$FAKE_HOME/.local/bin/fm-session hook --claude" '
     ([.hooks.UserPromptSubmit[] | .hooks[] | select(.command == $command)] | length) == 1
   ' "$FAKE_HOME/.claude/settings.json" >/dev/null || fail "the session hook must be installed exactly once"
+  jq -e --arg command "$FAKE_HOME/.local/bin/fm-session hook --claude-wake" '
+    ([.hooks.Stop[] | .hooks[] | select(.command == $command and .asyncRewake == true and .timeout == 28800)] | length) == 1
+  ' "$FAKE_HOME/.claude/settings.json" >/dev/null || fail "the wake hook must be installed exactly once as a background Stop hook"
   # shellcheck disable=SC2016
   assert_grep 'export PATH="$HOME/.local/bin:$PATH"' "$PROFILE" "profile must expose the installed commands"
   # shellcheck disable=SC2016
@@ -49,4 +52,37 @@ test_installer_converges_links_settings_and_profile() {
   pass "the user installer converges links, the Claude hook, and shell identity settings"
 }
 
-fm_test_run test_installer_converges_links_settings_and_profile
+has_hooks() {  # <settings-file>  exactly one prompt hook, one wake hook, one guard
+  jq -e --arg bin "$MULTI_HOME/.local/bin" '
+    ([.hooks.UserPromptSubmit[]?.hooks[]? | select(.command == ($bin + "/fm-session hook --claude"))] | length) == 1 and
+    ([.hooks.Stop[]?.hooks[]? | select(.command == ($bin + "/fm-session hook --claude-wake") and .asyncRewake == true)] | length) == 1 and
+    ([.hooks.PreToolUse[]? | select(.matcher == "SendMessage")] | length) == 1
+  ' "$1" >/dev/null
+}
+
+test_installer_covers_every_claude_config_dir_in_use() {
+  local out
+  MULTI_HOME="$TMP_ROOT/multi"
+  mkdir -p "$MULTI_HOME/.claude-personal" "$MULTI_HOME/.claude-bare" "$MULTI_HOME/elsewhere" "$MULTI_HOME/env-dir"
+  printf '%s\n' '{"permissions":{"allow":["Bash"]}}' > "$MULTI_HOME/.claude-personal/settings.json"
+  : > "$MULTI_HOME/.claude.json"
+
+  out=$(HOME="$MULTI_HOME" FM_INSTALL_PROFILE="$TMP_ROOT/multi-profile" CLAUDE_CONFIG_DIR="$MULTI_HOME/env-dir" \
+    "$ROOT/bin/fm-install-agent-tools.sh" --config-dir "$MULTI_HOME/elsewhere" 2>&1) || fail "installer failed: $out"
+  HOME="$MULTI_HOME" FM_INSTALL_PROFILE="$TMP_ROOT/multi-profile" CLAUDE_CONFIG_DIR="$MULTI_HOME/env-dir" \
+    "$ROOT/bin/fm-install-agent-tools.sh" --config-dir "$MULTI_HOME/elsewhere" >/dev/null 2>&1 || fail "second installer run failed"
+
+  for dir in .claude .claude-personal elsewhere env-dir; do
+    has_hooks "$MULTI_HOME/$dir/settings.json" || fail "$dir must carry each hook exactly once after two runs"
+    assert_equals "$ROOT/skills/fm-fleet-messaging" "$(readlink "$MULTI_HOME/$dir/skills/fm-fleet-messaging")" \
+      "$dir must get the fleet skill"
+    assert_contains "$out" "Claude hooks installed in $MULTI_HOME/$dir/settings.json" "the installer names $dir"
+  done
+  jq -e '.permissions.allow == ["Bash"]' "$MULTI_HOME/.claude-personal/settings.json" >/dev/null ||
+    fail "existing settings in a discovered config dir must be preserved"
+  assert_absent "$MULTI_HOME/.claude-bare/settings.json" "a ~/.claude-* directory without settings.json is not a config dir in use"
+  assert_absent "$MULTI_HOME/.claude.json/settings.json" "a file next to the config dirs is left alone"
+  pass "the installer covers ~/.claude, \$CLAUDE_CONFIG_DIR, ~/.claude-* with settings and --config-dir, each once"
+}
+
+fm_test_run test_installer_converges_links_settings_and_profile test_installer_covers_every_claude_config_dir_in_use

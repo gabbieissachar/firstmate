@@ -9,7 +9,10 @@
 # when a release changes them. A second case proves the tab-label path: in a
 # Herdr tab (a stub client stands in for Herdr, so no real tab is queried) a
 # session nobody registered is named by the hook from the tab label, and the
-# name follows a rename. Spends a few Haiku turns; opt-in.
+# name follows a rename. A third case proves the wake: a registered session that
+# is idle starts a turn by itself when fm-ask leaves it a request (the Stop hook
+# with asyncRewake, nothing typed anywhere), answers it, and the sending session,
+# also idle, is woken by the answer. Spends a few Haiku turns; opt-in.
 # Everything lives in a temporary lab outside every Firstmate home; Claude keeps
 # its existing managed authentication, and no live fleet session is touched.
 set -u
@@ -119,6 +122,55 @@ test_hook_names_a_tab_session_by_its_label_and_follows_a_rename() {
   pass "a Claude session in a Herdr tab is named by its label, follows a rename and receives requests (claude $CLAUDE_VERSION)"
 }
 
+wait_for() {  # <seconds> <command...>  -> 0 when the command succeeds within the time
+  local seconds=$1 n=0
+  shift
+  while ! "$@" 2>/dev/null; do
+    [ "$n" -lt "$seconds" ] || return 1
+    sleep 1
+    n=$((n + 1))
+  done
+}
+
+file_exists() { [ -f "$1" ]; }
+waiter_armed() { [ -f "$LAB/registry/live-wake.meta" ] && compgen -G "$LAB/registry/.wake/*.pid" >/dev/null; }
+
+# A headless session that stays alive while its Stop hook waits in the
+# background (the hook skips headless sessions unless FM_SESSION_WAKE_HEADLESS
+# is set, so the other cases end with their turn); it ends by itself when the
+# waiter reaches its (shortened) limit.
+claude_background() {  # <dir> <prompt> <output-file>
+  (cd "$1" && lab_env FM_SESSION_WAKE_HEADLESS=1 FM_SESSION_WAKE_POLL_SECONDS=1 FM_SESSION_WAKE_MAX_SECONDS=75 \
+    claude -p "$2" --model haiku --settings "$LAB/settings.json" --setting-sources project \
+    --allowedTools "Bash(fm-session:*)" "Bash(fm-ask:*)" "Write" --output-format stream-json --verbose > "$3" 2>&1) &
+}
+
+test_idle_sessions_wake_for_a_request_and_for_its_answer() {
+  local recv_prompt send_prompt recv_pid send_pid status armed
+  install_tools
+  mkdir -p "$LAB/send2"
+  recv_prompt="Run the shell command 'fm-session register live-wake' and reply with the single word: registered. After that, whenever a message tells you a peer request woke you, answer it with the exact fm-session reply command that message names, then reply with the single word: answered. Use no other tool and do nothing else."
+  claude_background "$LAB/recv" "$recv_prompt" "$LAB/recv.out"
+  recv_pid=$!
+  wait_for 150 waiter_armed || fail "the receiving session never registered and armed its waiter (claude $CLAUDE_VERSION): registry=$(find "$LAB/registry" | tr '\n' ' ') out=$(grep -o '"type":"result"[^}]*"result":"[^"]*"' "$LAB/recv.out" | tail -c 400)"
+  # Nobody types into the receiver from here on: it is idle at its prompt.
+  send_prompt="Run exactly this shell command once, without --wait: fm-ask live-wake --request-id live-w1 -- 'What is the capital of France? Answer in one word.'  Then reply with the single word: sent. After that, whenever a message tells you a session answered, use the Write tool to create the file $LAB/sender-got.txt containing just the answer word, then reply with the single word: noted. Use no other tool."
+  claude_background "$LAB/send2" "$send_prompt" "$LAB/send.out"
+  send_pid=$!
+  wait_for 150 file_exists "$LAB/registry/live-wake.replies/live-w1" ||
+    fail "the idle receiver was not woken by the request and did not answer it (claude $CLAUDE_VERSION): $(tail -c 600 "$LAB/recv.out")"
+  wait_for 150 file_exists "$LAB/sender-got.txt" ||
+    fail "the idle sender was not woken by the answer (claude $CLAUDE_VERSION): $(tail -c 600 "$LAB/send.out")"
+  assert_contains "$(tr '[:upper:]' '[:lower:]' < "$LAB/sender-got.txt")" "paris" "the sender must learn the answer it was woken with"
+  status=$(lab_env CLAUDE_CODE_SESSION_ID=plain-sender "$ROOT_BIN/fm-ask.sh" status live-w1 --json 2>/dev/null)
+  assert_equals replied "$(printf '%s' "$status" | jq -r .outcome)" "fm-ask status must report the reply"
+  wait "$recv_pid" "$send_pid" 2>/dev/null
+  armed=$(find "$LAB/registry/.wake" -name '*.pid' 2>/dev/null | wc -l | tr -d ' ')
+  assert_equals 0 "$armed" "no waiter claim may outlive the sessions"
+  pass "an idle Claude session is woken by an fm-ask request and its idle sender by the answer, with nobody typing (claude $CLAUDE_VERSION)"
+}
+
 fm_test_run \
   test_hook_delivers_a_request_to_a_resumed_claude_session \
-  test_hook_names_a_tab_session_by_its_label_and_follows_a_rename
+  test_hook_names_a_tab_session_by_its_label_and_follows_a_rename \
+  test_idle_sessions_wake_for_a_request_and_for_its_answer
