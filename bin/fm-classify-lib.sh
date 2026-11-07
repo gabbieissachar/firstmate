@@ -80,10 +80,13 @@ unset _fm_classify_nounset
 . "$_FM_CLASSIFY_LIB_DIR/fm-driver-lib.sh"
 
 # The worker label rule (fm-<id> or the home's configured prefix); a window
-# target with no record parses back to its task id through it.
-# shellcheck source=bin/fm-worker-label-lib.sh
-# shellcheck disable=SC1091
-. "$_FM_CLASSIFY_LIB_DIR/fm-worker-label-lib.sh"
+# target with no record parses back to its task id through it. Optional here: a
+# trimmed copy of this library without it keeps the plain fm-<id> parse.
+if [ -r "$_FM_CLASSIFY_LIB_DIR/fm-worker-label-lib.sh" ]; then
+  # shellcheck source=bin/fm-worker-label-lib.sh
+  # shellcheck disable=SC1091
+  . "$_FM_CLASSIFY_LIB_DIR/fm-worker-label-lib.sh"
+fi
 
 # Captain-relevant status verbs. A status line carrying any of these is work
 # firstmate must see. Lines without these verbs are no-verb signals: the watcher
@@ -2291,7 +2294,11 @@ window_to_task() {
     done
   fi
   t="${w##*:}"
-  t=$(fm_worker_label_task_id "$t" 2>/dev/null) || t="${w##*:}"
+  if type -t fm_worker_label_task_id >/dev/null 2>&1; then
+    t=$(fm_worker_label_task_id "$t" 2>/dev/null) || t="${w##*:}"
+  else
+    t="${t#fm-}"
+  fi
   printf '%s' "$t"
 }
 

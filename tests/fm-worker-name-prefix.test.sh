@@ -21,6 +21,7 @@
 #      register a name that is a worker label in the home.
 #   6. The key is home-local: it is not in the inherited-material set.
 # The teardown cases live in tests/fm-teardown.test.sh beside its fixtures.
+# shellcheck disable=SC2016 # the single-quoted snippets expand in the child shell.
 set -u
 
 # shellcheck source=tests/fixtures.sh

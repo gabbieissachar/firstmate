@@ -83,6 +83,8 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 export STATE
+# shellcheck source=bin/fm-worker-label-lib.sh
+. "$SCRIPT_DIR/fm-worker-label-lib.sh" || exit 1
 
 FM_REX_MARKS_CONFIG="rex-status-marks"
 FM_REX_MARKS_CACHE_PREFIX=".rex-mark-"
