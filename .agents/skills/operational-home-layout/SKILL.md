@@ -104,6 +104,7 @@ state/               runtime records and signals; gitignored
   <id>.cortex-plugin/  firstmate-owned per-task Cortex Code plugin directory (mode 700; busy-state hooks and Herdr pane registration) passed through --plugin-dir so no user or project config is edited; bin/fm-cortex-plugin.sh owns it; removed by teardown
   <id>.kiro-home/    firstmate-owned per-task Kiro CLI home, reached by relocating KIRO_HOME, holding the agent config whose hook scripts carry the busy-state and turn-end wiring plus the trust setting and this task's sessions, so nothing is written into the project's own .kiro/; removed whole by teardown
   <id>.muse-session  muse busy-source binding (sessions root plus task worktree) written by fm-spawn; removed by teardown
+  <id>.codex-session  last Codex session id reported to Herdr for a codex crewmate pane, plus <id>.codex-session.watch (mtime marks the latest launch watcher start); written by bin/fm-codex-session-report.sh; removed by teardown
   <id>.cursor-session  cursor busy-source binding (projects root, task worktree, prior conversations) written by fm-spawn; removed by teardown
   <id>.git-hooks/    per-task git hooksPath that strips AI commit trailers at the commit object unless config/keep-ai-trailers is present; written by fm-spawn, removed by teardown (bin/fm-git-strip-ai-trailers.sh)
   <id>.reconcile-nudged  epoch second of the last inventory-reconcile nudge sent to this secondmate; bin/fm-secondmate-reconcile.sh owns its per-home cooldown window

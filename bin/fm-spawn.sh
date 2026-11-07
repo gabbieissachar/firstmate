@@ -562,7 +562,15 @@
 #                  own leading space, and is empty on every fresh spawn and for
 #                  every other harness)
 #     __TURNEND__  absolute path to state/<task-id>.turn-ended (for harnesses whose
-#                  turn-end signal rides the launch command, e.g. codex -c notify=[...])
+#                  turn-end signal rides the launch command; the codex launch builds its
+#                  notify program from this path via __CODEXNOTIFY__)
+#     __CODEXREPORTER__ / __CODEXSESSION__ / __CODEXNOTIFY__  codex crewmate and
+#                  scout launches only: bin/fm-codex-session-report.sh, the
+#                  state/<task-id>.codex-session record it keeps, and the quoted
+#                  -c notify=[...] value that touches __TURNEND__ and reports the
+#                  session id to Herdr. The launch runs the script's `launch` wrapper,
+#                  which watches for the session's rollout and execs codex.
+#                  docs/herdr-backend.md "Codex session reporting" owns the contract.
 #     __PIEXT__    absolute path to state/<task-id>.pi-ext.ts (pi busy-state extension,
 #                  written by this script; outside the worktree to avoid pi's trust gate;
 #                  a secondmate loads it beside its two primary extensions)
@@ -2805,7 +2813,9 @@ launch_template() {
   # OPERATOR's machine-level ~/.codex/hooks.json plus any project-local
   # .codex/hooks.json, and a crewmate needs none of them: its turn-end signal is
   # the -c notify= program on this same launch (verified still firing with hooks
-  # disabled, codex-cli 0.151.0), and firstmate's own .codex/hooks.json registers
+  # disabled, codex-cli 0.151.0; it also reports the session id to Herdr, which the
+  # disabled Herdr integration no longer does - bin/fm-codex-session-report.sh
+  # owns that), and firstmate's own .codex/hooks.json registers
   # PRIMARY-session infrastructure that already stands down in a child worktree.
   # This is the opposite of --dangerously-bypass-hook-trust, which RUNS untrusted
   # hooks; when honored, disabling the feature runs none of them and leaves the
@@ -2836,7 +2846,7 @@ launch_template() {
     if [ "$kind" = secondmate ]; then
       printf '%s' 'codex __MODELFLAG____EFFORTFLAG____CODEXSMSKILLS____CODEXAPPROVALFLAG__ __BRIEFDOORBELL__'
     else
-      printf '%s' 'codex __MODELFLAG____EFFORTFLAG____CODEXAPPROVALFLAG__ --disable hooks -c "notify=[\"bash\",\"-c\",\"touch __TURNEND__\"]" __BRIEFDOORBELL__'
+      printf '%s' 'bash __CODEXREPORTER__ launch __CODEXSESSION__ __WORKTREE__ -- codex __MODELFLAG____EFFORTFLAG____CODEXAPPROVALFLAG__ --disable hooks -c __CODEXNOTIFY__ __BRIEFDOORBELL__'
     fi
     ;;
   opencode) printf '%s' 'OPENCODE_CONFIG_CONTENT='\''{"permission":{"*":"allow"}__EFFORTFLAG__}'\'' __OPENCODEBIN__ __MODELFLAG__--prompt "$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
@@ -7527,6 +7537,27 @@ sq_ompext=$(shell_quote "$STATE/$ID.omp-ext.ts")
 sq_ompcfg=$(shell_quote "${OMP_WORKER_CFG:-$FM_ROOT/.omp/fm-worker-overlay.yml}")
 sq_opinput=$(shell_quote "$FM_ROOT/bin/fm-operational-input.sh")
 sq_worktree=$(shell_quote "$WT")
+sq_codex_reporter=$(shell_quote "$FM_ROOT/bin/fm-codex-session-report.sh")
+sq_codex_session=$(shell_quote "$STATE_REAL/$ID.codex-session")
+# The Codex crewmate turn-end program: touch the turn-end file, then report the
+# session id to Herdr (bin/fm-codex-session-report.sh owns both). The path
+# values sit inside a TOML array inside a shell word, so escape for TOML and
+# shell-quote the whole value; a control character cannot be escaped for either.
+codex_toml_str() {
+  local v=$1
+  case "$v" in *[[:cntrl:]]*) return 1 ;; esac
+  v=${v//\\/\\\\}
+  v=${v//\"/\\\"}
+  printf '"%s"' "$v"
+}
+sq_codex_notify=
+if [ "$HARNESS" = codex ] && [ "$KIND" != secondmate ]; then
+  codex_notify_toml="notify=[\"bash\",$(codex_toml_str "$FM_ROOT/bin/fm-codex-session-report.sh" || echo '"?"'),\"notify\",$(codex_toml_str "$TURNEND" || echo '"?"'),$(codex_toml_str "$STATE_REAL/$ID.codex-session" || echo '"?"')]"
+  case "$codex_notify_toml" in
+    *'"?"'*) echo "error: a path in the codex notify program contains a control character, so the worker was not launched" >&2; exit 1 ;;
+  esac
+  sq_codex_notify=$(shell_quote "$codex_notify_toml")
+fi
 MODELFLAG=$(model_flag_for_harness "$HARNESS" "$MODEL" "$OPENCODE_MAJOR")
 # A pinned Pi launch confines Pi's model lookup to the declared provider.
 [ -z "$WORKER_ACCOUNT_PROVIDER" ] || MODELFLAG="--provider $(shell_quote "$WORKER_ACCOUNT_PROVIDER") $MODELFLAG"
@@ -7578,6 +7609,9 @@ if [ "$HARNESS" = rovo ]; then
 fi
 LAUNCH=${LAUNCH//__BRIEF__/$sq_brief}
 LAUNCH=${LAUNCH//__TURNEND__/$sq_turnend}
+LAUNCH=${LAUNCH//__CODEXREPORTER__/$sq_codex_reporter}
+LAUNCH=${LAUNCH//__CODEXSESSION__/$sq_codex_session}
+LAUNCH=${LAUNCH//__CODEXNOTIFY__/$sq_codex_notify}
 LAUNCH=${LAUNCH//__PIEXT__/$sq_piext}
 LAUNCH=${LAUNCH//__PITURNEND__/$sq_piturnend}
 LAUNCH=${LAUNCH//__PIWATCH__/$sq_piwatch}

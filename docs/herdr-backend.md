@@ -26,6 +26,7 @@ Herdr provides the terminal session while Treehouse continues to provide task wo
 | What task metadata records for a Herdr endpoint | [Endpoint metadata](#endpoint-metadata) |
 | How text and keys reach a worker and how delivery is confirmed | [Current transport behavior](#current-transport-behavior) and [Composer and injection safety](#composer-and-injection-safety) |
 | What happens after a Herdr server restart and how liveness is judged | [Restart and liveness behavior](#restart-and-liveness-behavior) |
+| How a Codex worker pane gets its session id into `herdr pane list` | [Codex session reporting](#codex-session-reporting) |
 | Keeping Firstmate from starting a server a service manager owns | [Externally managed servers](#externally-managed-servers) |
 | How blocked transitions arrive and what happens without protocol 16 | [Push events and polling fallback](#push-events-and-polling-fallback) |
 | Where the away daemon runs and how it stops | [Away-mode supervisor support](#away-mode-supervisor-support) |
@@ -893,6 +894,25 @@ The session file may not exist any more: Pi creates it at exactly that path, so 
 The read grants no send, close, or lifecycle authority of its own - it is a read of Herdr's record.
 The portable halves are pinned by `tests/fm-backend-herdr.test.sh` (the read, against a canned CLI) and `tests/fm-control.test.sh` (the per-adapter rule), and `tests/fm-control-herdr-smoke.test.sh` exercises the relaunch path against the real binary; the versioned live measurement, including the reproduction and the resume that lifts it, is [`verification/runtime-backends.md`](verification/runtime-backends.md) "Pane status authority across a relaunch".
 
+## Codex session reporting
+
+Herdr's own Codex integration reports a pane's Codex session id from a Codex lifecycle hook.
+Firstmate launches crewmate and scout Codex workers with `--disable hooks` so a hook-trust prompt never parks them, which also turns that integration off, so such a pane would show no `agent_session` in `herdr pane list`.
+Under the Herdr backend, `bin/fm-codex-session-report.sh` sends the same report without hooks: `pane.report_agent_session` with source `herdr:codex` and agent `codex`, through `herdr pane report-agent-session`, to the server the pane's own `HERDR_*` environment names.
+Its header owns the mechanics.
+
+Two triggers carry it, and both go through one step that skips when the record `state/<id>.codex-session` already holds the id, so each session id is reported once:
+
+- A watcher that the launch starts reports the session as soon as Codex creates the rollout for the launch prompt, so a pane is identified within seconds.
+  A rollout qualifies when it appeared after the watcher started, its `session_meta` cwd is the task worktree, and it is a root thread rather than a subagent.
+- The `-c notify=` program that already carries the turn-end signal reports the payload's `thread-id` whenever a turn completes, which picks up a session id that changed later in the same pane (a resume or a new session).
+  It never reports a subagent's thread.
+
+Outside a Herdr-managed pane, with `jq` or Herdr missing, or when the report fails, the reporter stays quiet and never delays the turn-end signal.
+A failed report is not recorded, so the next completed turn retries.
+Secondmates run Codex with hooks on, so Herdr's own integration reports for them and none of this applies.
+The portable suite is `tests/fm-codex-session-report.test.sh`, and the dated live measurement of the Codex surfaces it relies on is [`verification/runtime-backends.md`](verification/runtime-backends.md) "Codex session reporting".
+
 ## Push events and polling fallback
 
 Protocol 16 can subscribe to `pane.agent_status_changed` over one bounded Unix-socket reader.
@@ -1004,6 +1024,8 @@ tests/fm-control-herdr-smoke.test.sh
 tests/fm-herdr-session-cleanup.test.sh
 tests/fm-herdr-session-cleanup-e2e.test.sh
 tests/fm-herdr-groups.test.sh
+tests/fm-codex-session-report.test.sh
+tests/fm-codex-session-report-live-e2e.test.sh
 tests/fm-herdr-attached-viewer-live-e2e.test.sh
 tests/fm-afk-inject-herdr-e2e.test.sh
 tests/fm-afk-pi-herdr-return-e2e.test.sh

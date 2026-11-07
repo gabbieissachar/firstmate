@@ -867,6 +867,44 @@ It covers writing once, preserving explicit and concurrent settings, invoking gu
 These behavior tests do not verify an actual vendor-refusal recovery or live relaunch; the prior live automatic-review probe verifies the fallback's capabilities, not that complete recovery path.
 There is no automatic detector or harness-output classifier to verify, and a generic login error does not establish a defeated bypass.
 
+## Codex session reporting
+
+Verified 2026-11-07 with codex-cli 0.160.0 and herdr 0.9.5 (protocol 22) on macOS, using a private `CODEX_HOME` and a private tmux server so no real Herdr server or Codex session store was touched.
+
+The notify program's payload carries the session id and fires only when a turn completes.
+The program was `-c 'notify=["<recorder>"]'` on an interactive `codex --disable hooks --sandbox read-only --ask-for-approval never`, and the recorder logged its arguments after one prompt:
+
+```text
+{"type":"agent-turn-complete","thread-id":"01a1b5d2-a08f-7c21-8b3b-7bcdf2abf360","turn-id":"01a1b5d3-e858-79e2-9643-0efd42a8f26d","cwd":"<launch directory>","client":"codex-tui","input-messages":["Reply with the single word ok."],"last-assistant-message":"ok"}
+```
+
+The `thread-id` equals the id in the rollout's filename, `sessions/YYYY/MM/DD/rollout-<time>-<thread-id>.jsonl`.
+An idle TUI that had not yet received a prompt had written no `sessions` directory.
+The rollout appeared once a prompt was submitted, so the launch prompt Firstmate passes makes it appear within seconds of launch.
+Its first line is a `session_meta` record; a root session carries:
+
+```text
+{"type":"session_meta","payload":{"id":"01a1b5d2-...","session_id":"01a1b5d2-...","cwd":"<launch directory>","originator":"codex-tui","source":"cli","thread_source":"user",...}}
+```
+
+Subagent rollouts written into the same store by the same Codex carry `parent_thread_id` and an object-valued `source` (`{"subagent":{...}}`), with the launch's cwd.
+Of 69 rollouts surveyed, 22 were root sessions and 47 were subagents, so a cwd match alone is not enough to identify a pane's own session.
+
+`herdr pane report-agent-session` against a fake Unix socket answering `ping` with the client's own `version` and `protocol` sent exactly one `pane.report_agent_session` request after the handshake:
+
+```text
+{"id":"api-client:status","method":"ping","params":{}}
+{"id":"cli:request","method":"pane.report_agent_session","params":{"pane_id":"w9:p9","source":"herdr:codex","agent":"codex","seq":123,"agent_session_id":"01a1b5d2-a08f-7c21-8b3b-7bcdf2abf360"}}
+```
+
+These are the method and parameters `~/.codex/herdr-agent-state.sh` (integration version 10) builds, minus the optional `session_start_source`.
+The CLI refuses a server whose `protocol` differs from its own, so the portable wire test reads the client's protocol with `herdr status client --json` first.
+
+`tests/fm-codex-session-report-live-e2e.test.sh` is the command that refreshes this record.
+It submits one prompt, so it is opt-in: `FM_CODEX_SESSION_REPORT_LIVE=1 tests/fm-codex-session-report-live-e2e.test.sh`.
+On 2026-11-07 it passed with codex-cli 0.160.0: the launch watcher reported the id of the rollout Codex wrote, and the notify program, which inherited the pane's Herdr environment and had its own record, then reported the same id when the turn completed.
+`tests/fm-codex-session-report.test.sh` pins the portable logic, including the wire request, against stand-ins and a fake socket.
+
 ## Composer classification matrix
 
 The shared composer classifier (`bin/fm-composer-lib.sh`, `fm_composer_classify_screen`) owns every composer shape fleet-wide; each backend contributes only a capture and a capability descriptor.

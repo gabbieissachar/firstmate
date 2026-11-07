@@ -309,8 +309,17 @@ test_codex_launch_brief_rides_a_short_record_doorbell() {
     = "$(cat "$HOME_DIR/data/$id/launch-brief.md")" ] \
     || fail "open did not return the whole launch brief the codex worker must read"
   assert_contains "$launch" "--disable hooks" "the doorbell launch lost the codex hook-layer flag"
-  assert_contains "$launch" "touch '$(cd "$HOME_DIR/state" && pwd -P)/$id.turn-ended'" \
-    "the doorbell launch lost the codex turn-end signal"
+  # The notify program the launch hands Codex is a TOML array that is also valid
+  # JSON: run it the way Codex does (payload appended as the last argument) and
+  # require the turn-end signal to land.
+  local notify_json notify_argv=() turnend
+  turnend="$(cd "$HOME_DIR/state" && pwd -P)/$id.turn-ended"
+  notify_json=$(printf '%s' "$launch" | sed -n "s/.* -c 'notify=\(\[[^]]*\]\)'.*/\1/p")
+  [ -n "$notify_json" ] || fail "the doorbell launch carries no notify program: $launch"
+  while IFS= read -r word; do notify_argv+=("$word"); done < <(printf '%s' "$notify_json" | jq -r '.[]')
+  [ ! -e "$turnend" ] || fail "the turn-end file existed before the notify program ran: $turnend"
+  env -u HERDR_ENV -u HERDR_PANE_ID "${notify_argv[@]}" '{"type":"agent-turn-complete","thread-id":"01a1b5d2-a08f-7c21-8b3b-7bcdf2abf360"}'
+  assert_present "$turnend" "the doorbell launch lost the codex turn-end signal"
   pass "a codex launch publishes the brief as an operational-inbox record and passes only a short doorbell"
 }
 
@@ -817,6 +826,14 @@ test_codex_crewmate_launch_disables_the_hook_layer() {
   # launch rather than any hook.
   assert_contains "$launch" "notify=" \
     "codex crewmate launch lost the turn-end notify program"
+  # The disabled hook layer also took Herdr's Codex session reporting with it;
+  # the launch reports the session through bin/fm-codex-session-report.sh instead.
+  assert_contains "$launch" "fm-codex-session-report.sh' launch" \
+    "codex crewmate launch no longer runs the session reporter's launch wrapper"
+  assert_contains "$launch" '"notify","' \
+    "codex crewmate notify program no longer runs the session reporter"
+  assert_contains "$launch" ".codex-session" \
+    "codex crewmate launch names no session record"
   pass "a codex crewmate requests no hook layer and keeps its turn-end signal"
 }
 
@@ -2868,6 +2885,7 @@ test_codex_permission_modes() {
       if [ "$kind" = secondmate ]; then
         assert_not_contains "$launch" '--disable hooks' "secondmate must retain primary hooks"
         assert_not_contains "$launch" 'notify=' "secondmate must retain its own turn-end wiring"
+        assert_not_contains "$launch" 'fm-codex-session-report' "secondmate keeps hooks, so Herdr's own integration reports its session"
       else
         flags+='--disable hooks -c '
         assert_contains "$launch" 'notify=' "worker must retain its turn-end notification"
