@@ -333,6 +333,9 @@ An acknowledgement can remove none of the actor's rows while a presented row abo
 Such an acknowledgement is reported as having acknowledged nothing, together with the exact `--ack-through` and `--recovery-generation` command for that presented row.
 The presented set is read before any re-claim, so a row that arrived after presentation is never named for unseen acknowledgement.
 
+A successful acknowledgement may end its stdout with a `WAKE_ACK:` marker line saying whether the drain it follows found news; [`captain-asks.md`](captain-asks.md#pieces) describes the marker and the `bin/fm-wake-drain.sh` header owns what counts as news.
+The marker changes no consumption: it is printed after the rows are consumed, and only when every presented row was.
+
 If a branch offer loses the claim race to main, it rejects its settlement so the watcher retains the actionable close until Pi accepts its main follow-up.
 
 ### Branch eligibility and check rows

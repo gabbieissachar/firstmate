@@ -146,6 +146,10 @@
       "audience": "agent-runtime"
     },
     {
+      "path": ".agents/skills/captain-asks/SKILL.md",
+      "audience": "agent-runtime"
+    },
+    {
       "path": ".agents/skills/captain-hold-lifecycle/SKILL.md",
       "audience": "agent-runtime"
     },
@@ -364,6 +368,10 @@
     {
       "path": "docs/configuration.md",
       "audience": "operator-current"
+    },
+    {
+      "path": "docs/captain-asks.md",
+      "audience": "maintainer-architecture"
     },
     {
       "path": "docs/captain-hold-lifecycle.md",

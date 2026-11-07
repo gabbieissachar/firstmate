@@ -27,6 +27,10 @@
 #   wake is queued. When there is something to acknowledge it also prints a
 #   WAKE_ACK_REQUIRED line on stderr naming the exact --ack-through command to
 #   run after handling.
+#   An --ack-through ends its stdout with one marker line when it can say what
+#   the drain it follows found: `WAKE_ACK: nothing-new through=<N>` or
+#   `WAKE_ACK: news through=<N>`, nothing at all when it cannot (drain_verdict_begin
+#   below owns the verdict rule, docs/captain-asks.md the marker's purpose).
 #   Exit: 0 drained, 1 failure, 2 usage error.
 set -u
 
@@ -72,6 +76,7 @@ ACK_NOTICE_FINGERPRINTS=
 PRESENTATION_LOCK_TIMEOUT=${FM_STATUS_PRESENTATION_LOCK_TIMEOUT:-10}
 BRANCH_OUTCOMES_RC=0
 case "$PRESENTATION_LOCK_TIMEOUT" in ''|*[!0-9]*|0) PRESENTATION_LOCK_TIMEOUT=10 ;; esac
+VERDICT_FILE=
 
 # --- per-actor consume (docs/watcher-continuity.md "Per-actor acknowledgement") --
 # main (FM_SUPERVISION_ACTOR unset or "main", via fm-lease-lib.sh's fm_lease_actor
@@ -101,6 +106,69 @@ ELIGIBLE_OWNER_FILE="$STATE/.branch-eligible-owner"
 MAIN_ROWS_FILE="$STATE/.main-eligible-rows"
 
 rows_file_valid() { fm_wake_grant_rows_valid "$1"; }
+
+# --- the nothing-new verdict (the WAKE_ACK marker) ---------------------------
+# A plain drain decides whether what it presented was news, and the
+# acknowledgement that follows prints that verdict as its last stdout line, so a
+# reader can fold a wake turn that carried nothing. The verdict lives in
+# state/.wake-drain-verdict.<actor>.<recovery generation>: the actor because main
+# and the supervision branch drain the same generation separately, the
+# generation because the acknowledgement names it. It starts as nothing-new and
+# only ever moves to news, from any process of the drain's presentation, and an
+# unproven case is news: a signal row, a check row (a heartbeat, stale and
+# rearm-resurface wake alone are not news), an UNREAD STATUS, STATUS OUTCOME
+# BACKSTOP, RECORD DIVERGENCE or BRANCH OUTCOMES section, or any presentation
+# that failed or was skipped. OPEN DECISIONS and CAPTAIN-DRIVEN CREWS re-list
+# standing facts and are not news. A missing file means the verdict is unknown
+# and the acknowledgement prints nothing.
+drain_verdict_begin() {  # <generation> <rows-text>
+  local generation=$1 rows=${2:-} verdict=nothing-new
+  VERDICT_FILE=
+  case "$generation" in ''|*[!A-Za-z0-9._-]*) return 0 ;; esac
+  if [ -n "$rows" ] && printf '%s\n' "$rows" \
+    | awk -F '\t' '$3 == "signal" || ($3 == "check" && $4 != "rearm-resurface") { found = 1 } END { exit !found }'; then
+    verdict=news
+  fi
+  rm -f -- "$STATE/.wake-drain-verdict.$ACTOR".* 2>/dev/null || true
+  VERDICT_FILE="$STATE/.wake-drain-verdict.$ACTOR.$generation"
+  printf '%s\n' "$verdict" > "$VERDICT_FILE" 2>/dev/null || VERDICT_FILE=
+}
+
+drain_mark_news() {
+  [ -n "$VERDICT_FILE" ] || return 0
+  printf 'news\n' > "$VERDICT_FILE" 2>/dev/null || true
+}
+
+# A queued row newer than the cutoff that this actor would present: the
+# acknowledgement cannot call the wake settled while one waits.
+newer_actor_rows_exist() {  # <cutoff>
+  [ -s "$FM_WAKE_QUEUE" ] || return 1
+  awk -F '\t' -v cutoff="$1" -v seqs="$ELIGIBLE_ROWS_FILE" -v actor="$ACTOR" '
+    BEGIN { while ((getline line < seqs) > 0) reserved[line] = 1 }
+    NF >= 5 && $2 ~ /^[0-9]+$/ && $2 + 0 > cutoff + 0 {
+      if (actor == "branch" ? ($2 in reserved) : !($2 in reserved)) found = 1
+    }
+    END { exit !found }
+  ' "$FM_WAKE_QUEUE"
+}
+
+# The last stdout line of a successful acknowledgement: what the drain it
+# follows found, when that is known for this actor and generation and every row
+# that drain presented has now been consumed with none newer waiting.
+print_ack_marker() {
+  local file="$STATE/.wake-drain-verdict.$ACTOR.$ACK_GENERATION" verdict
+  [ "$RECOVERY_ACK_MOVED" != true ] || return 0
+  [ "$PRESENTED_MAX" -le "$ACK_THROUGH" ] || return 0
+  [ -f "$file" ] && [ ! -L "$file" ] || return 0
+  verdict=$(cat "$file" 2>/dev/null) || return 0
+  case "$verdict" in
+    nothing-new)
+      if newer_actor_rows_exist "$ACK_THROUGH"; then return 0; fi
+      printf 'WAKE_ACK: nothing-new through=%s\n' "$ACK_THROUGH"
+      ;;
+    news) printf 'WAKE_ACK: news through=%s\n' "$ACK_THROUGH" ;;
+  esac
+}
 
 # rotate_scratch_locked: remove scratch a dead drain left behind (header).
 rotate_scratch_locked() {
@@ -360,10 +428,12 @@ print_status_outcome_backstop_section() {  # <task-and-endpoint-snapshot>
   lock="$STATE/.branch-outcomes.lock"
   if [ -e "$store" ] || [ -L "$store" ]; then
     if [ ! -f "$store" ] || [ ! -r "$store" ] || [ -L "$store" ]; then
+      drain_mark_news
       printf 'STATUS OUTCOME BACKSTOP SKIPPED: branch outcome history could not be read safely; repair it before relying on drain recovery.\n'
       return 0
     fi
     if ! fm_lock_acquire_wait_bounded "$lock" "$PRESENTATION_LOCK_TIMEOUT"; then
+      drain_mark_news
       printf 'STATUS OUTCOME BACKSTOP SKIPPED: branch outcome history is busy; retry on the next drain.\n'
       return 0
     fi
@@ -372,6 +442,7 @@ print_status_outcome_backstop_section() {  # <task-and-endpoint-snapshot>
       if ! "$SCRIPT_DIR/fm-branch-outcome.sh" processed-init --held-lock >/dev/null 2>&1 \
         || ! outcome_index_ready_ok "$ready"; then
         fm_lock_release "$lock"
+        drain_mark_news
         printf 'STATUS OUTCOME BACKSTOP SKIPPED: bounded outcome indexes could not be rebuilt because the outcome store is unsafe; repair it before relying on drain recovery.\n'
         return 0
       fi
@@ -432,11 +503,13 @@ EOF
   if [ -e "$store" ] || [ -L "$store" ]; then fm_lock_release "$lock"; fi
   if [ "$rc" -eq 1 ]; then return 1; fi
   if [ "$rc" -eq 2 ]; then
+    drain_mark_news
     printf 'STATUS OUTCOME BACKSTOP SKIPPED: a bounded task outcome index could not be read safely; repair it before relying on drain recovery.\n'
     STATUS_OUTCOME_BACKSTOP_ACKNOWLEDGED=
     return 0
   fi
   [ "$shown" -gt 0 ] || [ "$omitted" -gt 0 ] || return 0
+  drain_mark_news
   printf 'STATUS OUTCOME BACKSTOP (newest captain-facing task event has no covering branch outcome):\n' || return 1
   printf '%s' "$output" || return 1
   if [ "$omitted" -gt 0 ]; then
@@ -465,6 +538,7 @@ print_unread_status_section() {
     [ -n "$line" ] || continue
     line="$task $line"
     if [ "$shown" -eq 0 ]; then
+      drain_mark_news
       printf 'UNREAD STATUS (new since last drain, not re-printed after this presentation):\n' || return 1
     fi
     printf '%s\n' "$line" || return 1
@@ -586,6 +660,7 @@ $diverged
 EOF
 
   [ "$shown" -gt 0 ] || [ "$omitted" -gt 0 ] || return 0
+  drain_mark_news
   printf 'RECORD DIVERGENCE (answered in the status log, still held in the backlog - nothing was closed automatically):\n' || return 1
   printf '%s' "$output" || return 1
   if [ "$omitted" -gt 0 ]; then
@@ -799,6 +874,7 @@ ROWS
     text="$text$ROUTINE_LINES"
   fi
   if [ -n "$text" ]; then
+    drain_mark_news
     printf '%s' "$text" || return 1
   fi
   [ "$through" -gt 0 ] || return 0
@@ -1094,6 +1170,7 @@ if [ -n "$ACK_THROUGH" ]; then
     printf 'wake drain: acknowledged wakes through %s (%s row(s) consumed), but a newer recovery episode is pending; re-run bin/fm-wake-drain.sh and use the new WAKE_ACK_REQUIRED command\n' \
       "$ACK_THROUGH" "$ACK_REMOVED" >&2
   fi
+  print_ack_marker
   exit 0
 fi
 
@@ -1114,8 +1191,9 @@ if [ ! -s "$FM_WAKE_QUEUE" ]; then
   esac
   fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   DRAIN_LOCK_HELD=false
-  (print_status_presentation) || true
-  print_branch_outcomes_section || BRANCH_OUTCOMES_RC=1
+  [ "$RECOVERY_ACK_REQUIRED" != true ] || drain_verdict_begin "${RECOVERY_MARKER_TOKEN##*:}" ''
+  (print_status_presentation) || drain_mark_news
+  print_branch_outcomes_section || { BRANCH_OUTCOMES_RC=1; drain_mark_news; }
   if [ "$RECOVERY_ACK_REQUIRED" = true ]; then
     printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh --ack-through 0 --recovery-generation %s\n' "${RECOVERY_MARKER_TOKEN##*:}" >&2
   fi
@@ -1194,12 +1272,14 @@ case "$RECOVERY_MARKER_TOKEN" in
   pending:*|announced:*|acked:*) ;;
   *) echo "wake drain: durable wakes have no recovery generation" >&2; exit 1 ;;
 esac
+# The verdict exists before the boundary that names its generation is printed.
+drain_verdict_begin "${RECOVERY_MARKER_TOKEN##*:}" "$RAW_ROWS"
 fm_lock_release "$FM_WAKE_QUEUE_LOCK"
 DRAIN_LOCK_HELD=false
 printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh --ack-through %s --recovery-generation %s\n' \
   "$ACK_THROUGH" "${RECOVERY_MARKER_TOKEN##*:}" >&2
 
-(print_status_presentation "$RAW_ROWS") || true
-print_branch_outcomes_section || BRANCH_OUTCOMES_RC=1
+(print_status_presentation "$RAW_ROWS") || drain_mark_news
+print_branch_outcomes_section || { BRANCH_OUTCOMES_RC=1; drain_mark_news; }
 assert_watcher_liveness
 exit "$BRANCH_OUTCOMES_RC"

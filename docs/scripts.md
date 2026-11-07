@@ -35,6 +35,8 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | [`fm-backlog-handoff.sh`](../bin/fm-backlog-handoff.sh) | Move queued backlog items into a secondmate home; its header owns route-specific wake outcomes and retries |
 | `fm-backlog-receive.sh`  | Idempotently ingest one confined remote handoff outbox through tasks-axi             |
 | `fm-captain-hold.sh`     | Hold tasks for the captain, record the captain's answers, gate investigation completion, and report record divergence between the status log and the backlog |
+| `fm-captain-ask.sh`      | Write typed records for keyed asks to the captain and record the keyed reply, closing each gate once all its cards are answered ([overview](captain-asks.md)) |
+| `fm-captain-ask-lib.sh`  | Storage and derived-state primitives shared by the typed-ask commands, with `fm-captain-ask.jq` holding the card, reply and state programs |
 | `fm-decision-hold.sh`    | One-release compatibility shim mapping the retired decision commands onto fm-captain-hold.sh |
 | `fm-driver.sh`           | Mark a crew as driven by the captain in its task record, clear the mark, and list marked crews or proposed ones ([contract](configuration.md#captain-driven-crews-driver-in-the-task-record)) |
 | `fm-driver-lib.sh`       | Shared readers for the captain-driven mark and the typing detector's evidence |
