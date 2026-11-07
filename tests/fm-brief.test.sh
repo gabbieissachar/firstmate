@@ -1086,6 +1086,27 @@ test_ship_and_scout_teach_validation_round_pause() {
   pass "fm-brief.sh: ship and scout scaffolds declare a validation-round pause once, then hold it"
 }
 
+test_crewmate_scaffolds_teach_the_optional_wait_on_tag() {
+  local home kind id brief
+  home="$TMP_ROOT/wait-on-tag-home"
+  mkdir -p "$home/data"
+  for kind in ship scout; do
+    id="brief-wait-on-tag-$kind"
+    if [ "$kind" = scout ]; then
+      FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" firstmate --scout >/dev/null 2>&1
+    else
+      FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" firstmate --mode no-mistakes >/dev/null 2>&1
+    fi
+    brief="$home/data/$id/brief.md"
+    # shellcheck disable=SC2016 # Literal backticks and brackets must remain unexpanded.
+    assert_grep '`[on=stakeholder|partner|system|<YYYY-MM-DD>]`' "$brief" \
+      "$kind brief did not teach the optional waiting-on tag"
+    assert_grep 'the tag is optional' "$brief" \
+      "$kind brief did not say the waiting-on tag is optional"
+  done
+  pass "fm-brief.sh: ship and scout scaffolds mention the optional paused [on=...] tag"
+}
+
 test_scout_and_secondmate_load_decision_hold_policy() {
   local home scout charter
   home="$TMP_ROOT/decision-policy-home"
@@ -1785,6 +1806,7 @@ test_scout_and_secondmate_load_decision_hold_policy
 test_scout_completion_write_exception_is_task_scoped
 test_captain_driven_sections_in_crew_briefs_and_the_charter
 test_scout_and_secondmate_scaffold
+test_crewmate_scaffolds_teach_the_optional_wait_on_tag
 test_scout_lavish_line_follows_presentation_floor
 test_inbox_listing_command_is_safe_on_empty_inbox
 test_workers_wait_without_spending_turns

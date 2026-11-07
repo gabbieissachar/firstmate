@@ -439,6 +439,32 @@ status_paused_until() {  # <status-line> -> epoch on stdout
   fm_utc_iso_to_epoch "$token"
 }
 
+# Optional waiting-on tag: a `paused:` line may name who or what the wait is on
+# with one "[on=<who>]" bracket tag before the first colon, in any order with
+# the other tags, for example:
+#   paused [on=partner] [at=1788576000]: waiting for the vendor's sandbox keys
+# <who> is stakeholder, partner, system, or a UTC date (YYYY-MM-DD) the wait
+# is expected to clear. Prints <who>; returns 1 when the line is not a pause,
+# carries no tag, carries more than one, or the value is outside that set, so a
+# bad tag reads as an untagged wait. The tag never changes how the line
+# classifies: verb, key, until and stamp parsing all end at the first bracket.
+status_line_wait_on() {  # <status-line> -> who on stdout
+  local line=$1 head rest value
+  status_is_paused "$line" || return 1
+  _fm_status_unstamped "$line" head
+  case "$head" in *:*) head=${head%%:*} ;; esac
+  case "$head" in *\[on=*\]*) ;; *) return 1 ;; esac
+  rest=${head#*\[on=}
+  value=${rest%%\]*}
+  case "${rest#*\]}" in *\[on=*) return 1 ;; esac
+  case "$value" in
+    stakeholder|partner|system) ;;
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+    *) return 1 ;;
+  esac
+  printf '%s' "$value"
+}
+
 # --- optional event emission time -------------------------------------------
 # New writers may append "[at=<epoch>]" before the first colon, alongside key
 # and corr tags in any order. Epoch is UTC Unix seconds: canonical unsigned

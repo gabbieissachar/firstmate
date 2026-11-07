@@ -18,6 +18,15 @@
 # through bin/fm-hold-reason-lib.sh, which owns the field-only decoding contract.
 # Decoded reasons use quoted strings so embedded line breaks remain intact.
 #
+# `add` (and its `create` alias) also records a UTC creation time: the new
+# task's body leads with `Created: <YYYY-MM-DDTHH:MM:SSZ>`, ahead of any --body
+# or --body-file text the caller passed, which tasks-axi receives as one --body
+# argument. The markdown backlog row keeps only a date, so this line is what a
+# reader uses to place a task in time; bin/fm-task-created-lib.sh owns the line
+# and its reader (fm_task_created_from_body). Older tasks and tasks created by
+# a bare tasks-axi carry no line and read as unknown. On a Beads backend the
+# line is a harmless extra body line beside the adapter's own creation time.
+#
 # Why it exists: a bare `tasks-axi` resolves the tracked `.tasks.toml` paths
 # against its working directory, so from the code root it forks the queue
 # whenever the home lives elsewhere; docs/configuration.md ("Backlog backend")
@@ -64,6 +73,8 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
 # shellcheck source=bin/fm-hold-reason-lib.sh disable=SC1091
 . "$SCRIPT_DIR/fm-hold-reason-lib.sh"
+# shellcheck source=bin/fm-task-created-lib.sh disable=SC1091
+. "$SCRIPT_DIR/fm-task-created-lib.sh"
 
 usage() {
   awk '
@@ -126,6 +137,10 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+case "${1:-}" in
+  add|create) fm_task_created_inject_add_args ;;
+esac
 
 command -v tasks-axi >/dev/null 2>&1 || fail "tasks-axi is not on PATH; run bin/fm-bootstrap.sh for the install command"
 

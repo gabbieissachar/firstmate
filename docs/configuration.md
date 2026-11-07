@@ -496,6 +496,22 @@ A markdown backlog is additionally addressed by an explicit `--file` at `<data>/
 
 Any other configured adapter is addressed by that root alone, because `--file` would override the adapter's own workspace path.
 
+### Task creation time
+
+A task created through [`bin/fm-tasks-axi.sh`](../bin/fm-tasks-axi.sh) `add` (or `create`), or by `fm-captain-hold.sh hold` when it creates the missing row, leads its body with `Created: <YYYY-MM-DDTHH:MM:SSZ>` in UTC.
+The markdown backlog row keeps only a date (`(since YYYY-MM-DD)`), so this line is what a reader uses to place a task in time.
+A held task still starts with its `Captain hold set:` stamp, and the created line sits below it.
+Tasks created before this line existed, or by a bare `tasks-axi`, carry none and read as unknown; nothing backfills them.
+[`bin/fm-task-created-lib.sh`](../bin/fm-task-created-lib.sh) owns the line and its one reader, `fm_task_created_from_body`.
+On a Beads backend the line is a harmless extra body line beside the adapter's own creation time.
+
+### Reply marks
+
+[`bin/fm-reply-mark.sh`](../bin/fm-reply-mark.sh) records the captain's correction of which transcript replies belong to a task, on the task's own record in the home that owns it, in `data/<task-id>/reply-marks.jsonl`.
+Each call appends one JSON line `{"turn":...,"mark":"in|out|clear","at":<epoch>,"by":"reader|card"}` and never stores reply text; the last line per turn wins.
+It refuses a task this home's backlog does not hold, creates `data/<task-id>/` when absent, and refuses the supervision branch.
+The script header owns the exact shape and exit codes.
+
 ### Exemptions and refusal conditions
 
 The gate does not apply to persistent secondmates, manual-backend homes, or markdown homes without a backlog file.
