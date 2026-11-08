@@ -29,6 +29,10 @@ set -u
 
 TMP_ROOT=$(fm_test_tmproot fm-worker-name-prefix)
 unset LAVISH_AXI_HOST ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN FM_SESSIONS_DIR
+# fm-who walks up from the working directory looking for a secondmate-parent
+# marker and then ignores FM_MAIN_HOME, so run from the scratch root rather than
+# from a checkout that may sit inside a secondmate home.
+cd "$TMP_ROOT" || exit 1
 
 # --- helpers ----------------------------------------------------------------
 
