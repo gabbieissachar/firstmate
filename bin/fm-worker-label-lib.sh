@@ -109,15 +109,19 @@ fm_worker_label_meta_value() {
   awk -F= -v key="$2" '$1 == key { sub(/^[^=]*=/, ""); value = $0 } END { if (value != "") print value }' "$1" 2>/dev/null
 }
 
-# fm_worker_label_of_meta <meta>: the label the record was launched with. A
-# record without `worker_label=` predates the setting (or is a secondmate), so
-# its label is `fm-<id>`; the id is the record's file name.
+# fm_worker_label_of_meta <meta> [task-id]: the label the record was launched
+# with. A record without `worker_label=` predates the setting (or is a
+# secondmate), so its label is `fm-<id>`; the id is <task-id> when the caller
+# knows it (a scratch copy of a record is not named <id>.meta), else the
+# record's file name.
 fm_worker_label_of_meta() {
-  local meta=$1 label id
+  local meta=$1 label id=${2:-}
   label=$(fm_worker_label_meta_value "$meta" worker_label)
   if [ -z "$label" ]; then
-    id=${meta##*/}
-    id=${id%.meta}
+    if [ -z "$id" ]; then
+      id=${meta##*/}
+      id=${id%.meta}
+    fi
     label="$FM_WORKER_LABEL_LEGACY_PREFIX$id"
   fi
   printf '%s' "$label"

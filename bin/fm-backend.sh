@@ -601,7 +601,7 @@ fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
     return 1
   fi
 
-  label=$(fm_worker_label_of_meta "$meta")
+  label=$(fm_worker_label_of_meta "$meta" "$id")
 
   case "$backend" in
     tmux)

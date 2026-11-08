@@ -2227,6 +2227,23 @@ test_windowless_legacy_record_with_gone_worktree_tears_down() {
   pass "a windowless leftover with no spawn_gen and no worktree tears down without --legacy-record"
 }
 
+test_windowless_leftover_follows_the_recorded_worker_label() {
+  local case_dir out
+  case_dir=$(make_case windowless-on-label)
+  printf 'on-' > "$case_dir/config/worker-name-prefix"
+  write_windowless_legacy_meta "$case_dir" no-mistakes ship "$case_dir/missing-wt"
+  printf 'worker_label=on-task-x1\n' >> "$case_dir/state/task-x1.meta"
+  seed_backlog_in_flight "$case_dir"
+
+  out=$(run_teardown "$case_dir") \
+    || fail "windowless-on-label: teardown refused a windowless leftover recorded under an on- label"
+  printf '%s\n' "$out" | grep -Fq 'legacy record accepted without spawn_gen: endpoint missing' \
+    || fail "windowless-on-label: the teardown line did not log the missing-endpoint leftover: $out"
+  assert_absent "$case_dir/state/task-x1.meta" \
+    "windowless-on-label: teardown left the leftover record"
+  pass "a windowless leftover recorded under a custom worker label tears down like an fm- one"
+}
+
 test_windowless_legacy_record_tears_down_with_the_legacy_flag() {
   local case_dir out
   case_dir=$(make_case windowless-flag)
@@ -6200,6 +6217,7 @@ test_captain_released_never_authorizes_discarding_unlanded_work
 test_gh_error_and_content_absent_refuses
 test_legacy_record_without_the_flag_refuses
 test_windowless_legacy_record_with_gone_worktree_tears_down
+test_windowless_leftover_follows_the_recorded_worker_label
 test_windowless_legacy_record_tears_down_with_the_legacy_flag
 test_windowless_legacy_record_still_refuses_unlanded_work
 test_windowless_record_outside_the_leftover_class_still_refuses
