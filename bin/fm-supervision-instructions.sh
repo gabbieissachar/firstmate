@@ -103,6 +103,24 @@ if [ -z "$HARNESS" ]; then
   HARNESS=$("$SCRIPT_DIR/fm-harness.sh" 2>/dev/null || printf unknown)
 fi
 
+# The review-only posture (config/review-only) replaces the whole supervision
+# block and the repair line: nothing here may tell a session to arm or repair.
+# shellcheck source=bin/fm-review-only-lib.sh
+. "$SCRIPT_DIR/fm-review-only-lib.sh"
+if fm_review_only_active "$CONFIG"; then
+  if [ "$REPAIR_LINE" -eq 1 ]; then
+    printf '%s\n' 'Review-only posture: this home supervises nothing; do not arm, repair, or restart a watcher, leader, or worker, and review and answer open items only.'
+    exit 0
+  fi
+  RULE='================================================================================'
+  printf '%s\n' "$RULE"
+  printf 'SUPERVISION OPERATING INSTRUCTIONS - review-only posture (primary harness: %s)\n' "$HARNESS"
+  printf '%s\n' "$RULE"
+  cat "$DOC_DIR/review-only.md"
+  printf '\n'
+  exit 0
+fi
+
 case "$HARNESS" in
   claude|codex|opencode|pi|grok|cursor|omp|agy) SNIPPET="$DOC_DIR/$HARNESS.md" ;;
   pi-signed) SNIPPET="$DOC_DIR/pi.md" ;;

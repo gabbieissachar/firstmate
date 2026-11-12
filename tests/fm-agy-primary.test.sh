@@ -62,7 +62,7 @@ install_scripts() {
            fm-session-lock-lib.sh fm-cursor-lib.sh fm-gemini-lib.sh fm-operational-input.sh \
            fm-supervision-instructions.sh fm-harness.sh fm-lock.sh \
            fm-gate-refuse-lib.sh fm-afk-contract.sh fm-classify-lib.sh fm-timeout-lib.sh \
-           fm-supervision-engine-lib.sh fm-lease-lib.sh; do
+           fm-supervision-engine-lib.sh fm-lease-lib.sh fm-review-only-lib.sh; do
     if [ -f "$ROOT/bin/$f" ]; then
       cp "$ROOT/bin/$f" "$dir/bin/$f"
       chmod +x "$dir/bin/$f"

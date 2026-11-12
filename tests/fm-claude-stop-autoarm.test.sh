@@ -29,6 +29,7 @@ install_autoarm_scripts() {
   cp "$ROOT/bin/fm-claude-stop-autoarm.sh" "$dir/bin/fm-claude-stop-autoarm.sh"
   cp "$ROOT/bin/fm-primary-scope-lib.sh" "$dir/bin/fm-primary-scope-lib.sh"
   cp "$ROOT/bin/fm-supervision-lib.sh" "$dir/bin/fm-supervision-lib.sh"
+  cp "$ROOT/bin/fm-review-only-lib.sh" "$dir/bin/fm-review-only-lib.sh"
   cp "$ROOT/bin/fm-wake-lib.sh" "$dir/bin/fm-wake-lib.sh"
   cp "$ROOT/bin/fm-path-lib.sh" "$dir/bin/fm-path-lib.sh"
   cp "$ROOT/bin/fm-session-lock-lib.sh" "$dir/bin/fm-session-lock-lib.sh"
@@ -361,6 +362,27 @@ test_inert_when_afk() {
   assert_present "$dir/state/.claude-autoarm-failure-notified" "AFK without positive recovery reset the failure notice"
   assert_present "$dir/state/.claude-autoarm-failure-alarmed" "AFK without positive recovery reset the attended alarm"
   pass "auto-arm: inert while AFK owns supervision"
+}
+
+# The review-only posture (config/review-only) is a home that supervises
+# nothing: in-flight work must not make the hook claim, arm, or rewake.
+test_inert_in_review_only_posture() {
+  local dir out status
+  dir=$(make_primary_dir "$TMP_ROOT/review-only-control")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" actionable
+  out=$(run_autoarm "$dir" 2>/dev/null); status=$?
+  expect_code 2 "$status" "control: the same home without the posture must arm and rewake"
+  [ -e "$dir/state/arm-ran" ] || fail "control: the home without the posture never armed"
+  dir=$(make_primary_dir "$TMP_ROOT/review-only")
+  : > "$dir/state/task.meta"
+  : > "$dir/config/review-only"
+  write_arm_fixture "$dir" actionable
+  out=$(run_autoarm "$dir" 2>/dev/null); status=$?
+  expect_code 0 "$status" "hook must never arm or rewake in the review-only posture"
+  [ ! -e "$dir/state/arm-ran" ] || fail "hook armed a home in the review-only posture"
+  [ ! -e "$dir/state/.claude-autoarm-epoch" ] || fail "hook claimed a generation in the review-only posture"
+  pass "auto-arm: inert in the review-only posture even with work in flight"
 }
 
 test_stale_lock_recovery_preserves_afk_and_need_gates() {
@@ -2012,6 +2034,7 @@ test_actionable_close_with_live_successor_rewakes_once
 test_attached_cycle_end_starts_handling_successor
 test_unconfirmed_handling_successor_still_rewakes
 test_failed_close_rewakes_with_failure_banner
+test_inert_in_review_only_posture
 test_failed_cycles_notify_once_and_keep_retrying
 test_failure_notice_marker_write_refuses_delivery_and_retries
 test_unverified_clean_close_exhausts_retries

@@ -206,6 +206,16 @@
 # Hosts without timeout, gtimeout, or perl use the shared pure-Bash watchdog, so
 # the digest never runs without the same hard bound and process-group cleanup.
 #
+# REVIEW-ONLY POSTURE: a home with config/review-only (bin/fm-review-only-lib.sh
+# owns the predicate, docs/configuration.md "Review-only posture" the contract)
+# still takes the lock, then prints the review (bin/fm-review-only.sh review) in
+# place of the fleet digest and supervises nothing. Every stage keeps its place
+# in the stage list so the truncation banner stays exact, but the mutating and
+# arming steps do not run: no stale Herdr cleanup, no bootstrap sweeps (the
+# detect-only diagnostics still run), no deferred network worker, no home-summary
+# publication, no wake-queue drain, and the supervision block is the review-only
+# block with no arm instruction.
+#
 # Usage: fm-session-start.sh [--reemit] [--source <source>]
 #   Prints the full ordered digest to stdout and always exits 0: this is a
 #   reporting command, not a gate. A lock refusal is reported as a loud
@@ -383,6 +393,8 @@ PRIMARY_HARNESS=$("$SCRIPT_DIR/fm-harness.sh" 2>/dev/null || printf unknown)
 . "$SCRIPT_DIR/fm-line-cap-lib.sh"
 # shellcheck source=bin/fm-hold-reason-lib.sh
 . "$SCRIPT_DIR/fm-hold-reason-lib.sh"
+# shellcheck source=bin/fm-review-only-lib.sh
+. "$SCRIPT_DIR/fm-review-only-lib.sh"
 
 # One tasks-axi compatibility verdict per session start. The probe costs three
 # tasks-axi subprocesses and this digest needs the same answer twice - here for
@@ -736,6 +748,14 @@ if [ "$LOCK_RC" -ne 0 ]; then
     printf '%s\n' "$BAR"
   }
 fi
+REVIEW_ONLY=0
+fm_review_only_active "$CONFIG" && REVIEW_ONLY=1
+if [ "$REVIEW_ONLY" -eq 1 ]; then
+  subsection "REVIEW-ONLY POSTURE"
+  printf 'config/review-only is present: this session takes the lock and shows the review below, and supervises nothing.\n'
+  printf 'No watcher, supervision host, or daemon is armed, the wake queue is not drained, and no leader or worker is relaunched.\n'
+  printf 'bin/fm-review-only.sh off ends the posture.\n'
+fi
 REBUILDING_SESSION_PID=$(fm_harness_ancestry_pid 2>/dev/null || true)
 print_agents_refresh_if_required "$REBUILDING_SESSION_PID"
 
@@ -756,7 +776,7 @@ if [ "$READ_ONLY" -eq 0 ]; then
   # A full locked start publishes this home's current structured summary.
   # Publication is side-band and best-effort, so it can never change the
   # session-start result. A context re-emit is not another session start.
-  if [ "$REEMIT" -eq 0 ]; then
+  if [ "$REEMIT" -eq 0 ] && [ "$REVIEW_ONLY" -eq 0 ]; then
     "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
   fi
   # Every network call and the potentially slow inactive-outcome startup scan
@@ -770,8 +790,12 @@ if [ "$READ_ONLY" -eq 0 ]; then
   # steer, or merge anyway, so it has no action left for an auth verdict to gate.
   NETWORK_STAGE_LOCKED=1
   [ "$REEMIT" -eq 0 ] || NETWORK_STAGE_LOCKED=0
-  "$SCRIPT_DIR/fm-startup-network.sh" start \
-    --locked "$NETWORK_STAGE_LOCKED" --harvest-pid $$ >/dev/null 2>&1 || true
+  # The review-only posture starts no worker at all: its sweeps relaunch leaders
+  # and refresh clones, which that posture never does.
+  if [ "$REVIEW_ONLY" -eq 0 ]; then
+    "$SCRIPT_DIR/fm-startup-network.sh" start \
+      --locked "$NETWORK_STAGE_LOCKED" --harvest-pid $$ >/dev/null 2>&1 || true
+  fi
 fi
 
 # --- 2. bootstrap --------------------------------------------------------
@@ -784,7 +808,7 @@ if [ "$READ_ONLY" -eq 1 ]; then
   BOOT_OUT=$(FM_BOOTSTRAP_DETECT_ONLY=1 FM_BOOTSTRAP_NETWORK=skip \
     FM_TASKS_AXI_COMPATIBLE="$TASKS_AXI_COMPATIBLE" \
     FM_TASKS_AXI_CHECK_REASON="$TASKS_AXI_CHECK_REASON" "$SCRIPT_DIR/fm-bootstrap.sh" 2>&1)
-elif [ "$REEMIT" -eq 1 ]; then
+elif [ "$REEMIT" -eq 1 ] || [ "$REVIEW_ONLY" -eq 1 ]; then
   BOOT_OUT=$(FM_BOOTSTRAP_DETECT_ONLY=1 FM_BOOTSTRAP_LOCKED=1 FM_BOOTSTRAP_NETWORK=skip \
     FM_TASKS_AXI_COMPATIBLE="$TASKS_AXI_COMPATIBLE" \
     FM_TASKS_AXI_CHECK_REASON="$TASKS_AXI_CHECK_REASON" "$SCRIPT_DIR/fm-bootstrap.sh" 2>&1)
@@ -824,6 +848,10 @@ if [ "$READ_ONLY" -eq 1 ]; then
   printf 'skipped (read-only session) - %s record(s) remain queued because this session lacks verified fleet-lock ownership.\n' "$QLEN"
   GUARD_OUT=$(FM_GUARD_READ_ONLY=1 "$SCRIPT_DIR/fm-guard.sh" 2>&1)
   [ -n "$GUARD_OUT" ] && printf '%s\n' "$GUARD_OUT"
+elif [ "$REVIEW_ONLY" -eq 1 ]; then
+  QLEN=0
+  [ -s "$STATE/.wake-queue" ] && QLEN=$(grep -c . "$STATE/.wake-queue" 2>/dev/null || printf '0')
+  printf 'skipped (review-only posture) - %s record(s) stay queued and untouched; this home drains and handles no wakes.\n' "$QLEN"
 else
   FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-branch-outcome.sh" seed-tail >/dev/null 2>&1 || true
   # Pi supervision-branch recovery, locked path only: clear leases whose
@@ -855,7 +883,7 @@ AFK_MODE=$(fm_afk_mode "$STATE")
 X_MODE_PRESENT=0
 [ -f "$CONFIG/x-mode.env" ] && X_MODE_PRESENT=1
 
-if [ "$PRIMARY_HARNESS" = pi ] || [ "$PRIMARY_HARNESS" = pi-signed ]; then
+if [ "$REVIEW_ONLY" -eq 0 ] && { [ "$PRIMARY_HARNESS" = pi ] || [ "$PRIMARY_HARNESS" = pi-signed ]; }; then
   PI_EXT="$FM_ROOT/.pi/extensions/fm-primary-pi-watch.ts"
   PI_TURNEND_EXT="$FM_ROOT/.pi/extensions/fm-primary-turnend-guard.ts"
   PI_WATCH_MARKER="$STATE/.pi-watch-extension-loaded"
@@ -875,7 +903,7 @@ fi
 # are a session started outside this home, an extension disabled in the omp
 # config, or a build older than the tracked file. The markers carry the loaded
 # build plus the loading pid, exactly as the Pi ones do (bin/fm-wake-lib.sh).
-if [ "$PRIMARY_HARNESS" = omp ]; then
+if [ "$REVIEW_ONLY" -eq 0 ] && [ "$PRIMARY_HARNESS" = omp ]; then
   OMP_EXT="$FM_ROOT/.omp/extensions/fm-primary-omp-watch.ts"
   OMP_TURNEND_EXT="$FM_ROOT/.omp/extensions/fm-primary-turnend-guard.ts"
   OMP_WATCH_MARKER="$STATE/.omp-watch-extension-loaded"
@@ -901,7 +929,7 @@ if [ "$PRIMARY_HARNESS" = omp ]; then
     fi
   fi
 fi
-"$SCRIPT_DIR/fm-supervision-instructions.sh" \
+FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" "$SCRIPT_DIR/fm-supervision-instructions.sh" \
   --harness "$PRIMARY_HARNESS" \
   --read-only "$READ_ONLY" \
   --afk "$AFK_PRESENT" \
@@ -916,6 +944,17 @@ fi
 # a stage that never ran, which the truncation banner names by stage.
 stage read-once
 section "READ-ONCE CONTRACT"
+if [ "$REVIEW_ONLY" -eq 1 ]; then
+cat <<'EOF'
+Everything below is printed in full for this session start: the review of this
+home's open and held items, then data/projects.md, data/secondmates.md,
+data/captain.md, data/captain-shared.md, and data/learnings.md.
+Do NOT re-read any of them after reading this digest. Go to a source directly
+only for a full task body (bin/fm-tasks-axi.sh show <id> --full), an older
+status history, a source this digest flagged ABSENT, or a STARTUP TRUNCATED
+banner's named stage.
+EOF
+else
 cat <<'EOF'
 Everything below is printed in full for this session start: every state/*.meta,
 a compact data/backlog.md listing, a bounded tail of every state/*.status,
@@ -940,12 +979,19 @@ Go to a source directly only when:
   - or a context re-emit opened with a read cue because the
     harness cut the digest short.
 EOF
+fi
 
 # --- 6. fleet-state digest ---------------------------------------------
 # Before CONTEXT: see this file's ORDERING note. Live fleet identity is what a
 # truncated tail must never take.
 stage fleet-state
 section "FLEET STATE"
+if [ "$REVIEW_ONLY" -eq 1 ]; then
+  # The review replaces the fleet digest: it is the one reader of the open and
+  # held items for this posture (bin/fm-review-only.sh owns it).
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
+    bash "$SCRIPT_DIR/fm-review-only.sh" review 2>&1 || printf 'The review failed to run; read data/backlog.md directly.\n'
+else
 print_backlog_compact "$DATA/backlog.md" "data/backlog.md"
 
 subsection "Work under way (state/*.meta)"
@@ -1055,6 +1101,7 @@ if fm_pf_relay_active "$FM_HOME" \
     printf '%s/bin/fm-public-followup.sh retire <id> --reason "...". Load fmx-respond for the procedure.\n' "$FM_ROOT"
   fi
 fi
+fi
 
 # --- 7. network checks ------------------------------------------------------
 # Deliberately here and not later: these lines are actionable (a stuck clone, a
@@ -1066,7 +1113,9 @@ fi
 # printed, and whatever it has not is named as not yet confirmed.
 stage network-checks
 section "NETWORK CHECKS"
-if [ "$READ_ONLY" -eq 1 ]; then
+if [ "$REVIEW_ONLY" -eq 1 ]; then
+  printf 'skipped (review-only posture) - no network check, clone refresh, leader liveness sweep, or handoff delivery runs in this home.\n'
+elif [ "$READ_ONLY" -eq 1 ]; then
   printf 'skipped (read-only session) - GitHub authentication, project clone refresh,\n'
   printf 'secondmate liveness and convergence, and pending handoff delivery were not run.\n'
   printf 'They need the fleet lock, and this session must not spawn, steer, or merge, so it\n'
@@ -1091,7 +1140,14 @@ print_file_or_absent "$DATA/learnings.md" "data/learnings.md"
 # --- 9. closing reminder -----------------------------------------------
 stage next-step
 section "NEXT STEP"
-if [ "$READ_ONLY" -eq 1 ]; then
+if [ "$REVIEW_ONLY" -eq 1 ]; then
+  cat <<'EOF'
+Review-only posture: present the review above, answer what the captain decides
+through the ordinary commands, and supervise nothing. Do not arm a watcher,
+drain wakes, or relaunch, nudge, or chase any leader or worker.
+
+EOF
+elif [ "$READ_ONLY" -eq 1 ]; then
   cat <<'EOF'
 This session did not acquire the fleet lock. Stay read-only: do not arm,
 drain, spawn, steer, merge, or repair fleet state from here. Only a session

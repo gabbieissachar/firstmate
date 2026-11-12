@@ -58,6 +58,14 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# The review-only posture supervises nothing: no checkpoint is taken there.
+# shellcheck source=bin/fm-review-only-lib.sh
+. "$SCRIPT_DIR/fm-review-only-lib.sh"
+if fm_review_only_active "$CONFIG"; then
+  fm_review_only_stand_down_line watcher
+  exit 0
+fi
+
 case "$SECONDS_ARG" in
   ''|*[!0-9]*) echo "error: --seconds must be a positive integer" >&2; exit 2 ;;
   0) echo "error: --seconds must be greater than zero" >&2; exit 2 ;;

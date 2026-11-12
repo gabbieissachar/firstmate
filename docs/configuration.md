@@ -12,7 +12,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Worker permissions, accounts, or environment | [Codex approval review](#codex-automatic-approval-review), [Claude permission mode](#claude-permission-mode-configclaude-permission-mode), [Codex permission mode](#codex-permission-mode-configcodex-permission-mode), [persistent managed-policy failover](#persistent-managed-policy-failover), [worker account pin](#worker-account-pin-configclaude-account-configpi-account), [worker name prefix](#worker-name-prefix-configworker-name-prefix), [worker tool exclusions](#worker-tool-exclusions-configcrew-exclude-tools), [worker launch environment](#worker-launch-environment-configlaunch-env-allowlist), and its [Orca environment source](#orca-environment-source-configlaunch-env-tmux-session) |
 | Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), and [startup memory budget](#startup-memory-budget-configstartup-memory-budget) |
 | Crews the captain works with directly | [Captain-driven crews](#captain-driven-crews-driver-in-the-task-record) |
-| Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [parked-wait wake gate](#parked-wait-wake-gate-configparked-wake-gate-off), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), and [Calm preference](#calm-preference-configcalm) |
+| Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [review-only posture](#review-only-posture-configreview-only), [parked-wait wake gate](#parked-wait-wake-gate-configparked-wake-gate-off), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), and [Calm preference](#calm-preference-configcalm) |
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) and [context rollover](#context-rollover-configrollover-live-configrollover-crew-live-configrollover-off-configrollover) |
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
 | Per-run overrides and tuning | [Environment variables](#environment-variables) |
@@ -423,6 +423,65 @@ The flag is off when absent, is not inherited, and has no effect on other primar
 The host reads its presence at each hand-back, so enabling it needs no session restart.
 Removing it stops further retries and leaves the current watcher for the ordinary next park.
 [Supervision host](supervision-host.md#acknowledged-hand-back) owns the acknowledgement, retry transport, and limits.
+
+## Review-only posture (config/review-only)
+
+A review-only home runs no fleet supervision.
+A session that opens it takes the lock, prints the open and held items, and does nothing else.
+Use it for a primary home whose captain wants to open the session on demand to decide what is waiting, without that session relaying worker outcomes, nudging leaders, or chasing replies.
+
+The posture is on exactly while the local, gitignored file `config/review-only` exists as a regular file; a symlink is ignored.
+The file's content is a free-form note and is never read for meaning.
+`bin/fm-review-only.sh on [<note>]` creates it, `bin/fm-review-only.sh off` removes it, and `bin/fm-review-only.sh status` and `active` report it.
+Turning it on changes no running process: the turn-end guard and every auto-arm stand down at once, and the next session start prints the review, but a watcher an open session already started keeps running until that session ends.
+Turning it off needs no restart either: the next session start supervises again.
+The file is home-local and not inherited, because `bin/fm-config-inherit-lib.sh` propagates an explicit allowlist and this file is not on it, so a secondmate home keeps its own setting.
+[`bin/fm-review-only-lib.sh`](../bin/fm-review-only-lib.sh) owns the predicate, and [`bin/fm-review-only.sh`](../bin/fm-review-only.sh) owns the switch and the review.
+
+### The review
+
+`bin/fm-review-only.sh review` prints the review, and a session start in the posture prints it in place of the fleet digest.
+It is read-only and also works in a home that is not in the posture.
+Its sections, in order:
+
+- **NEEDS YOU** lists captain holds that are live now, then in-flight work with an open worker decision.
+  A hold whose deferral date has passed is live.
+- **IN FLIGHT** lists backlog rows in flight, each with its current state and the last line of its status log.
+- **QUEUED** lists queued rows that are not held, bounded by `FM_REVIEW_ONLY_QUEUED_LIMIT` (default 20) with the remainder counted.
+- **PARKED** lists captain holds that are not live, each with why: a future date, an unfinished blocker, or an age with no date.
+- **LEADERS** lists each registered secondmate with its on-demand mark and the last line of its parent-channel status log.
+
+Each section names the item, its repository and kind, and its title.
+Every status line is a past event rather than current state, and each is capped per line.
+The review reuses the fleet snapshot's local backlog read for the hold classification, `bin/fm-crew-state.sh` with the forge read off for current state, and the status classifier's open-decision fold.
+It reads no remote home, writes no cache, and takes no lock of its own.
+`FM_REVIEW_ONLY_TIMEOUT` (default 30 seconds) bounds the backlog read, `FM_REVIEW_ONLY_STATE_TIMEOUT` (default 8) bounds each state read, and `FM_REVIEW_ONLY_STATE_BUDGET` (default 40) bounds all state reads together, so the session-start digest keeps its own runtime bound.
+A backlog the review cannot read is reported in one line and never fails the session start.
+
+### What stands down
+
+In the posture, each of these stops before it arms, drains, relaunches, or writes anything:
+
+| Place | Owner of the stand-down |
+| --- | --- |
+| The session-start digest: no stale Herdr cleanup, no bootstrap sweeps, no deferred network worker, no home-summary publication, no wake-queue drain, and the review-only operating block in place of the supervision block | `bin/fm-session-start.sh` |
+| Bootstrap's mutating sweeps (leader convergence, liveness relaunch, nudges, handoff retry, clone refresh), whoever runs it | `bin/fm-bootstrap.sh` |
+| The operating block and the repair line, on every harness | `bin/fm-supervision-instructions.sh` |
+| The Claude Stop hook, the turn-end guard on every harness, the watcher-down guard (`bin/fm-guard.sh`), and the OpenCode plugin, through the shared need predicate, which reports no need for supervision | `bin/fm-supervision-lib.sh` |
+| The watcher, the arm wrapper, the foreground checkpoint, the supervision host, and the away daemon | each script, exiting 0 with one line |
+
+The Pi, omp, and OpenCode watch integrations arm only by running the arm wrapper or the host, so they stand down through those even where they skip the need predicate.
+A session that ends a turn with work in flight is expected there.
+
+Captain answers given in that session still work through the ordinary commands: `bin/fm-captain-hold.sh answer` for a held call and `bin/fm-send.sh` for a worker steer.
+The session never starts supervision for them.
+Queued wakes stay durable and untouched until the posture ends.
+
+### Relation to the on-demand route mark
+
+The `; on-demand` token in `data/secondmates.md` ([`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md) owns it) is a per-leader mark that keeps one closed leader from being relaunched while the rest of the home supervises as usual.
+The posture is per-home and covers the whole home, so no leader is relaunched in it whatever its mark.
+The two do not conflict: ending the posture leaves every on-demand mark as it was, and the review shows each leader's mark.
 
 ## Warm-cache compaction (config/warm-compact)
 

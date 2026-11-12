@@ -2516,6 +2516,86 @@ EOF
   pass "--reemit reprints the digest without repeating startup's mutating sweeps and still drains queued wakes"
 }
 
+# The review-only posture (config/review-only): the session takes the lock,
+# prints the review of the open and held items, and supervises nothing. The
+# fixture has a leader route, a queued wake, and a mutating sweep that a full
+# startup does run (the leader liveness sweep reports in the deferred network
+# stage), so each thing the posture must not do is observable by its absence.
+test_review_only_posture_shows_the_review_and_supervises_nothing() {
+  local rec root home fakebin out status queue_before section_order
+  rec=$(new_world review-only)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  mkdir -p "$home/other-secondmate/state"
+  fm_write_secondmate_meta "$home/state/sm-r.meta" "$home/other-secondmate" "firstmate:fm-sm-r" alpha
+  append_wake "$home/state" signal task-r "done: queued before the review" || fail "seed wake failed"
+  queue_before=$(cat "$home/state/.wake-queue")
+  cat > "$home/data/backlog.md" <<'MD'
+## In flight
+- [ ] work-a - Build the thing under way (repo: demo) (kind: ship) (since 2026-11-01)
+## Queued
+- [ ] ask-live - Pick the delivery route (repo: demo) (kind: captain) (since 2026-11-02) (hold: Pick route A or route B) (hold-kind: captain)
+- [ ] ask-dated - Revisit the vendor choice (repo: demo) (kind: captain) (since 2026-11-02) (hold: Revisit after the trial) (hold-kind: captain) (hold-until: 2099-01-01)
+- [ ] later-b - Plain queued work (repo: demo) (kind: ship) (since 2026-11-03)
+MD
+  printf '%s\n' 'working [at=1]: first line' 'working [at=2]: the newest line for work-a' > "$home/state/work-a.status"
+  : > "$home/config/review-only"
+
+  status=0
+  out=$(FM_FAKE_HARNESS_PID=$$ run_session_start "$home" "$root" "$fakebin:$BASE_PATH") || status=$?
+  expect_code 0 "$status" "the review-only session start must exit 0"
+
+  assert_contains "$out" "lock acquired" "the review-only posture must still take the lock"
+  assert_contains "$out" "REVIEW-ONLY POSTURE" "the posture was not announced"
+  assert_contains "$out" "REVIEW - open and held items for $home" "the review was not printed"
+  section_order=$(printf '%s\n' "$out" | grep -n -E '^(NEEDS YOU|IN FLIGHT|QUEUED|PARKED|LEADERS)' | sed 's/^[0-9]*://; s/ (.*//' | tr '\n' ',')
+  [ "$section_order" = "NEEDS YOU,IN FLIGHT,QUEUED,PARKED,LEADERS," ] \
+    || fail "review sections are out of order or missing: $section_order"
+  assert_contains "$out" "- ask-live [demo/captain] Pick the delivery route" "the live captain hold is not under NEEDS YOU"
+  assert_contains "$out" "ask: Pick route A or route B" "the hold reason is not shown"
+  assert_contains "$out" "- work-a [demo/ship] Build the thing under way" "the in-flight item is missing"
+  assert_contains "$out" "latest: working [at=2]: the newest line for work-a" "the latest status line is not shown"
+  assert_not_contains "$out" "first line" "an older status line was shown as the latest"
+  assert_contains "$out" "- later-b [demo/ship] Plain queued work" "the plain queued item is missing"
+  assert_contains "$out" "- ask-dated [demo/captain] Revisit the vendor choice" "the dated hold is missing"
+  assert_contains "$out" "parked until 2099-01-01" "the parked date is not shown"
+
+  # Nothing is armed, drained, relaunched, or started.
+  assert_contains "$out" "skipped (review-only posture) - 1 record(s) stay queued" "the wake queue was not left alone"
+  assert_not_contains "$out" "WAKE_ACK_REQUIRED" "the review-only session drained the wake queue"
+  [ "$(cat "$home/state/.wake-queue")" = "$queue_before" ] || fail "the wake queue changed in the review-only posture"
+  assert_contains "$out" "review-only posture (primary harness: claude)" "the supervision block was not the review-only block"
+  assert_not_contains "$out" "fm-watch-arm" "the review-only digest names a watcher arm"
+  assert_not_contains "$out" "Stop-owned auto-arm" "the review-only digest names the auto-arm"
+  assert_contains "$out" "Review-only posture: present the review above" "the next step was not the review-only one"
+  assert_contains "$out" "skipped (review-only posture) - no network check" "the network section did not report itself skipped"
+  assert_not_contains "$out" "SECONDMATE_LIVENESS" "a leader liveness sweep ran in the review-only posture"
+  assert_not_contains "$out" "SECONDMATE_SYNC" "a leader convergence sweep ran in the review-only posture"
+  [ ! -e "$home/state/.startup-network.status" ] || fail "the deferred network worker started in the review-only posture"
+  [ ! -e "$home/state/home-summary.json" ] || fail "the home summary was published in the review-only posture"
+  assert_contains "$out" "CONTEXT" "the context digest was dropped"
+
+  # The same fixture without the posture does run those steps, so the absences
+  # above are the posture's doing and not an artifact of the fixture.
+  rec=$(new_world review-only-control)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  mkdir -p "$home/other-secondmate/state"
+  fm_write_secondmate_meta "$home/state/sm-r.meta" "$home/other-secondmate" "firstmate:fm-sm-r" alpha
+  FM_FAKE_HARNESS_PID=$$ run_session_start "$home" "$root" "$fakebin:$BASE_PATH" >/dev/null
+  wait_for_network_stage "$home" "$root" || fail "the control fixture's deferred network stage never published"
+  assert_contains "$(network_stage_report "$home" "$root")" "SECONDMATE_LIVENESS" \
+    "the control fixture did not exercise the leader liveness sweep"
+
+  pass "review-only posture: the session shows the review and arms, drains, relaunches, and starts nothing"
+}
+
 test_agents_baseline_stays_at_true_start_and_reemits_on_every_drifted_pi_compact() {
   local rec root home fakebin startup compact_equal compact_first compact_second clear_out resume_out reset_out baseline baseline_after expected_hash refresh_line bootstrap_line
   rec=$(new_world agents-refresh)
@@ -3199,6 +3279,7 @@ test_runtime_bound_leaves_a_healthy_digest_untouched
 test_runtime_bound_leaves_harness_ancestry_headroom
 test_reemit_skips_startup_sweeps_but_keeps_the_wake_drain
 test_reemit_cue_survives_the_hook_output_preview
+test_review_only_posture_shows_the_review_and_supervises_nothing
 test_agents_baseline_stays_at_true_start_and_reemits_on_every_drifted_pi_compact
 test_read_only_pi_compact_refreshes_against_its_own_session_identity
 test_codex_unreachable_reset_sources_do_not_claim_instruction_refresh

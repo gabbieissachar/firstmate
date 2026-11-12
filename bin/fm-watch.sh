@@ -221,6 +221,13 @@ FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
+# The review-only posture supervises nothing: never start a watcher there, whoever asks.
+# shellcheck source=bin/fm-review-only-lib.sh
+. "$SCRIPT_DIR/fm-review-only-lib.sh"
+if fm_review_only_active "$CONFIG"; then
+  fm_review_only_stand_down_line watcher
+  exit 0
+fi
 mkdir -p "$STATE"
 # Hold this state directory open for the main loop's teardown check: a
 # directory recreated at the same path is then a different directory, and the

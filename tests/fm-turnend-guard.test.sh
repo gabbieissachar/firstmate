@@ -190,6 +190,7 @@ install_guard_scripts() {
   cp "$ROOT/bin/fm-harness.sh" "$dir/bin/fm-harness.sh"
   cp "$ROOT/bin/fm-primary-scope-lib.sh" "$dir/bin/fm-primary-scope-lib.sh"
   cp "$ROOT/bin/fm-supervision-lib.sh" "$dir/bin/fm-supervision-lib.sh"
+  cp "$ROOT/bin/fm-review-only-lib.sh" "$dir/bin/fm-review-only-lib.sh"
   cp "$ROOT/bin/fm-supervision-engine-lib.sh" "$dir/bin/fm-supervision-engine-lib.sh"
   cp "$ROOT/bin/fm-wake-lib.sh" "$dir/bin/fm-wake-lib.sh"
   cp "$ROOT/bin/fm-path-lib.sh" "$dir/bin/fm-path-lib.sh"
@@ -320,6 +321,31 @@ test_hook_blocks_when_fresh_beacon_has_no_live_lock() {
   expect_code 2 "$status" "hook must block when a fresh beacon has no live watcher lock"
   assert_contains "$out" "$REQUIRED_REASON" "block reason must contain the exact required instruction"
   pass "fm-turnend-guard: blocks when a fresh beacon has no live watcher lock"
+}
+
+# The review-only posture (config/review-only) is a home that supervises
+# nothing, so work in flight with no watcher must never block a stop - in the
+# default mode, in --claude mode, and through the shared predicate.
+test_hook_stands_down_in_review_only_posture() {
+  local dir out status
+  dir=$(make_primary_dir "$TMP_ROOT/hook-review-only-control")
+  : > "$dir/state/task1.meta"
+  out=$(run_hook "$dir" false); status=$?
+  expect_code 2 "$status" "control: in-flight work with no watcher must block without the posture"
+  dir=$(make_primary_dir "$TMP_ROOT/hook-review-only")
+  : > "$dir/state/task1.meta"
+  mkdir -p "$dir/config"
+  : > "$dir/config/review-only"
+  out=$(run_hook "$dir" false); status=$?
+  expect_code 0 "$status" "hook must not block a stop in the review-only posture"
+  [ -z "$out" ] || fail "hook produced output in the review-only posture: $out"
+  out=$(printf '{"stop_hook_active":false,"session_id":"sess-review-only"}' | CLAUDECODE=1 FM_HOME="$(cd "$dir" && pwd)" bash "$dir/bin/fm-turnend-guard.sh" --claude 2>&1); status=$?
+  expect_code 0 "$status" "--claude mode must not block a stop in the review-only posture"
+  [ -z "$out" ] || fail "--claude hook produced output in the review-only posture: $out"
+  # shellcheck disable=SC2016 # the single-quoted script expands inside the child bash
+  out=$(FM_HOME="$(cd "$dir" && pwd)" bash -c '. "$1"; fm_supervision_status "$2" 300; printf "%s %s %s" "$FM_SUP_IN_FLIGHT" "$FM_SUP_NEEDED" "$FM_SUP_REVIEW_ONLY"' _ "$dir/bin/fm-supervision-lib.sh" "$dir/state")
+  [ "$out" = "1 false true" ] || fail "the shared predicate must count the task but not need supervision, got: $out"
+  pass "fm-turnend-guard: stands down in the review-only posture with work in flight"
 }
 
 test_hook_blocks_source_only_home() {
@@ -2567,6 +2593,7 @@ test_predicate_task_pr_poll_is_not_a_custom_check
 test_predicate_relay_shim_is_not_a_custom_check
 test_hook_silent_when_no_work_in_flight
 test_hook_blocks_when_fresh_beacon_has_no_live_lock
+test_hook_stands_down_in_review_only_posture
 test_hook_blocks_source_only_home
 test_hook_blocks_when_dead_lock_has_fresh_beacon
 test_hook_silent_with_live_lock_and_fresh_beacon

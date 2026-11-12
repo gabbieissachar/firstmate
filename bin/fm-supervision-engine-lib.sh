@@ -49,6 +49,13 @@
 
 FM_SUPERVISION_ENGINES_VERIFIED='claude'
 
+# The review-only posture (bin/fm-review-only-lib.sh) runs no host. A copy of this
+# file made without its sibling (an older fixture) never sees the posture.
+if [ -f "$(dirname "${BASH_SOURCE[0]}")/fm-review-only-lib.sh" ]; then
+  # shellcheck source=bin/fm-review-only-lib.sh
+  . "$(dirname "${BASH_SOURCE[0]}")/fm-review-only-lib.sh"
+fi
+
 # fm_supervision_host_primary: print the primary harness the home gate judges
 # (bin/fm-harness.sh, whose supervision-branch pin names the primary inside an
 # engine turn), or "unknown".
@@ -65,12 +72,15 @@ fm_supervision_host_primary() {
 }
 
 # fm_supervision_host_enabled <config-dir> [<primary-harness>]: 0 iff this home
-# runs the supervision host. A present supervision-host-off opts out on every
-# primary; otherwise a supervision-host file opts in, and with neither file a
+# runs the supervision host. A home in the review-only posture never does. A
+# present supervision-host-off opts out on every primary; otherwise a supervision-host file opts in, and with neither file a
 # Claude primary runs the host at its default engine and every other primary
 # does not. The primary is detected (fm_supervision_host_primary) only when
 # both files are absent and the caller did not name one.
 fm_supervision_host_enabled() {
+  if declare -F fm_review_only_active >/dev/null 2>&1 && fm_review_only_active "$1"; then
+    return 1
+  fi
   [ ! -e "$1/supervision-host-off" ] && [ ! -L "$1/supervision-host-off" ] || return 1
   [ ! -f "$1/supervision-host" ] || return 0
   [ "${2-$(fm_supervision_host_primary)}" = claude ]

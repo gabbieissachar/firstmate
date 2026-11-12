@@ -181,6 +181,17 @@ PROJECTS="${FM_PROJECTS_OVERRIDE:-$FM_HOME/projects}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
+# The review-only posture (config/review-only, bin/fm-review-only-lib.sh) never
+# runs the mutating sweeps: they converge, relaunch, and nudge secondmates and
+# refresh clones. Every run of this script is detect-only there, so a caller
+# that did not ask for it - /updatefirstmate, a restart helper - cannot restart
+# a leader this posture leaves alone.
+# shellcheck source=bin/fm-review-only-lib.sh disable=SC1091
+. "$SCRIPT_DIR/fm-review-only-lib.sh"
+if fm_review_only_active "$CONFIG"; then
+  FM_BOOTSTRAP_DETECT_ONLY=1
+  export FM_BOOTSTRAP_DETECT_ONLY
+fi
 # shellcheck source=bin/fm-tasks-axi-lib.sh disable=SC1091
 . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
 # shellcheck source=bin/fm-backlog-transition-lib.sh disable=SC1091

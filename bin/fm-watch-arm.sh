@@ -155,6 +155,13 @@ fi
 # artifact. Relay, when active, is sourced second so its required 30s cadence
 # remains authoritative for an opted-in home.
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
+# The review-only posture supervises nothing: stand down before any state is touched.
+# shellcheck source=bin/fm-review-only-lib.sh
+. "$SCRIPT_DIR/fm-review-only-lib.sh"
+if fm_review_only_active "$CONFIG"; then
+  fm_review_only_stand_down_line watcher
+  exit 0
+fi
 # shellcheck source=/dev/null
 [ -f "$CONFIG/watch.env" ] && . "$CONFIG/watch.env"
 # shellcheck source=/dev/null

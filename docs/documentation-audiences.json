@@ -526,6 +526,10 @@
       "audience": "agent-runtime"
     },
     {
+      "path": "docs/supervision-protocols/review-only.md",
+      "audience": "agent-runtime"
+    },
+    {
       "path": "docs/supervision-protocols/supervision-host.md",
       "audience": "agent-runtime"
     },

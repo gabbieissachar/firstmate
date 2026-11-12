@@ -1964,6 +1964,13 @@ trim_log() {
 fm_super_main() {
   local STATE
   STATE="$(_state_root)"
+  # The review-only posture supervises nothing: no daemon starts there.
+  # shellcheck source=bin/fm-review-only-lib.sh
+  . "$FM_DAEMON_DIR/fm-review-only-lib.sh"
+  if fm_review_only_active "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"; then
+    fm_review_only_stand_down_line "away daemon"
+    return 0
+  fi
   mkdir -p "$STATE"
 
   # Source the portable lock helpers (works on macOS where flock is absent).

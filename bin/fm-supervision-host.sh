@@ -224,6 +224,14 @@ case "${1:-}" in
   *) echo "usage: fm-supervision-host.sh park [--restart]" >&2; exit 2 ;;
 esac
 
+# The review-only posture supervises nothing: stand down before any record is written.
+# shellcheck source=bin/fm-review-only-lib.sh
+. "$SCRIPT_DIR/fm-review-only-lib.sh"
+if fm_review_only_active "$CONFIG"; then
+  echo "supervision-host stood down: review-only posture (config/review-only); this home supervises nothing"
+  exit 0
+fi
+
 numeric_or() {  # <value> <default>
   case "$1" in ''|0*|*[!0-9]*) printf '%s\n' "$2" ;; *) printf '%s\n' "$1" ;; esac
 }
