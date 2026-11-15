@@ -1206,6 +1206,64 @@ ok - opencode (1.18.33): the doorbell reached a real worker, which acted and ack
 OpenCode needed `FM_SEND_INBOX_LIVE_TIMEOUT=560` because its configured model was still mid-turn at the default 240 seconds.
 Pi 0.87.1 was installed but not verified: its configured model returned an account error (`The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account`) before it read the inbox.
 
+### Herdr lab: named Claude worker in a 119-column pane
+
+This run exercises the steering-inbox delivery changes against a real idle Claude worker launched the way `bin/fm-spawn.sh` launches one.
+It ran on 2026-11-16 on macOS arm64 (Darwin 25.4.0) with Herdr 0.9.5 (protocol 22) and Claude Code 2.1.325.
+"Old" is the tree before the delivery changes (`92fa2945`); "new" is the tree with them (`88ec0ce1`).
+
+The lab used a named session from `bin/fm-herdr-lab.sh`, a scratch home (`bin/fm-lab-home.sh create`) outside every directory that holds a `CLAUDE.md`, and trust from `bin/fm-claude-trust.sh --lab-home`.
+A parent directory with a `CLAUDE.md` makes Claude load that file and open the external-imports dialog, so the scratch home cannot sit under a Firstmate home.
+New panes of a headless lab server are 119 columns by 40 rows; a pane created while a client was attached with its sidebar was 93 columns.
+Each worker ran in its own tab labelled `fm-<id>` with the launch shape of `fm-spawn.sh`: `FM_TASK_INBOX` exported, `--settings <scratch file>`, `--setting-sources project`, `--name fm-<id>`, the task-channel `--append-system-prompt`, and a startup prompt carrying the doorbell contract.
+The "hook" worker's settings carry only the Stop `asyncRewake` entry that `fm-spawn.sh` writes for `bin/fm-task-inbox-wake.sh`; the "no hook" worker's settings carry no hooks.
+Every `herdr` call went through a PATH guard that logged it and refused any call not scoped to the lab session: 208 calls were scoped to the lab, and the two dry-run probes aimed at `default` or no session were refused.
+All commands ran under `env -i` with the home, state, ask, main, root, and sessions variables pointing into the scratch lab.
+
+```sh
+bin/fm-herdr-lab.sh run "$S" tab create --workspace w2 --cwd "$LAB_HOME" --label fm-lab-nohook --no-focus
+bin/fm-herdr-lab.sh run "$S" pane run w2:p7 ". launch-lab-nohook.sh"   # export FM_TASK_INBOX=...; claude --settings ... --setting-sources project --name fm-lab-nohook ...
+FM_ROOT=<old tree> bin/fm-send.sh lab-nohook "LAB steer a: reply with exactly the single word alpha and nothing else."
+FM_ROOT=<new tree> bin/fm-send.sh lab-nohook "LAB steer c: reply with exactly the single word charlie and nothing else."
+```
+
+| Case | Code and worker | Observed |
+| --- | --- | --- |
+| a | Old code, no hook, idle worker, 174-character doorbell | `fm-send` printed `doorbell did not reach <session>:w2:p7; the steer is durably recorded at .../001.msg and the watcher will re-ring` and exited 0. The pane showed only Claude's `Ctrl+Y to paste deleted text` hint, still showed no new turn 40 seconds later, and `001.msg` stayed unhandled. |
+| c | New code, no hook, same worker, 93-character doorbell | `fm-send` printed `recorded=.../001.msg ring=reached read=unconfirmed`. The doorbell sat on one row in the composer, was submitted, and the worker read it, ran `mv` into `handled/`, and replied `charlie` within 9 seconds. |
+| b1 | New code, hook worker, record written with `fm_task_inbox_write` (no `fm-send`, no ring) | The waiter claimed the record 2 seconds after the write (`.woken` mtime) and the pane showed `Stop hook feedback`. The `herdr` calls in that window were one `pane read` (the capture); nothing was typed. The worker read the record and replied `bravo`; its compound `mkdir -p && mv` acknowledgement was blocked by Claude auto mode on that turn, so the record stayed in the inbox. |
+| b2 | New code, hook worker re-armed by hand, `fm-send` | `fm-send` printed `ring=reached` (never `rewake-armed`). Both paths fired: the hook woke the worker at +3 seconds and the typed one-row doorbell followed. The worker acknowledged and replied within 12 seconds. |
+| d | New code, no hook worker whose composer held a half-typed draft | `fm-send` printed `ring=skipped-pending` and the notice below. The watcher's `inbox_steer_check` (watcher functions sourced, `FM_TASK_INBOX_GRACE_SECS=2 FM_TASK_INBOX_RING_MAX=2`) skipped two rings and then queued the escalation below. After the draft was cleared, typing the named line made the worker read and acknowledge the record within 7 seconds. |
+
+```text
+fm-send: recorded, NOT yet read at <lab-home>/state/lab-nohook.inbox/002.msg; the doorbell was skipped because the composer holds pending text. Type exactly : Firstmate instruction waiting in tab <session>:w2:p7 or run <new tree>/bin/fm-send.sh\ lab-nohook\ --ring --ring.
+stale: <session>:w2:p7 (unread firstmate instruction: <lab-home>/state/lab-nohook.inbox/002.msg still unhandled after 2 doorbell delivery attempts with an idle pane; last ring verdict=skipped-pending; do not auto-restart; type exactly ': Firstmate instruction waiting' in tab <session>:w2:p7 or run '<new tree>/bin/fm-send.sh lab-nohook --ring')
+```
+
+Wrapped titled composer, probed on the idle no-hook pane with a 143-character draft that wraps onto a second row under the `fm-lab-nohook` title rule:
+
+```text
+old classifier: composer_state=unknown content_len=0
+new classifier: composer_state=pending content_len=143
+new classifier, draft cleared: composer_state=empty content_len=0
+```
+
+Open findings from this run:
+
+- The inbox rewake works once per inbox and then stays disarmed.
+  `bin/fm-task-inbox-wake.sh` writes its owner pid into `.wake-owner/pid`, but its exit trap and its stale-owner reclaim both call `rmdir` on that non-empty directory, so neither removes it.
+  After the first wake every later Stop-hook waiter reads the dead pid, fails the `rmdir`, and exits 0 without arming.
+  A second record written to the hook worker was not woken for 93 seconds, and `bash -x` of a waiter showed `kill -0 <dead pid>`, `rmdir .../.wake-owner`, `return 1`, `exit 0`.
+  Moving the stale `.wake-owner` aside and ending one ordinary turn let the next waiter arm and wake for the waiting record, which confirms the stale directory is the only blocker.
+  `tests/fm-task-inbox-wake.test.sh` does not see it: its second waiter run expects exit 0 and empty output, and a refused claim produces the same result as an empty inbox.
+- The re-ring command in `fm-send`'s notice is malformed.
+  `fm_send_ring_notice` passes `fm-send.sh <task> --ring` through `%q` and then appends `--ring` again, so the printed text is one escaped word followed by `--ring`; running it fails with `No such file or directory`.
+  The watcher escalation prints the same command correctly.
+- Both texts name the endpoint (`<session>:w2:p7`) as "the tab", not the tab label a person sees (`fm-lab-nohook`).
+- Claude auto mode blocked the acknowledgement of one of the two hook-woken turns that tried it (the other and every typed-doorbell turn were allowed), so a hook-woken record can stay unacknowledged; the watcher's re-ring ladder is then the backstop.
+
+Refresh this section after the rewake owner fix and again after a Claude or Herdr upgrade.
+
 ## Waiting-worker command ceilings
 
 The `# Waiting` section of the ship and scout briefs (`bin/fm-brief.sh`) has a worker hold every external wait inside one blocking shell command, bounded by what its harness lets one command run.
