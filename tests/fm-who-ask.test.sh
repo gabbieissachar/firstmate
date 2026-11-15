@@ -207,6 +207,30 @@ test_unavailable_child_can_be_handled_after_start() {
   pass "queued child work remains durable until the target handles it"
 }
 
+test_large_reply_survives_fm_ask_status() {
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  set +e
+  FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" leader-a \
+    --request-id large-reply --json -- 'large reply request' >/dev/null 2>/dev/null
+  rc=$?
+  set -e
+  expect_code 0 "$rc" "the large-reply request is recorded"
+  note=$(find "$A_HOME/state/inbox" -maxdepth 1 -name '*.note' -print -quit)
+  note_id=$(basename "$note" .note)
+  large_reply=$(printf '%*s' 8192 '' | tr ' ' r)
+  printf '%s' "$large_reply" | FM_HOME="$A_HOME" FM_STATE_OVERRIDE="$A_HOME/state" \
+    "$ROOT_BIN/fm-inbox.sh" reply "$note_id" - >/dev/null \
+    || fail "a large reply should be recorded"
+  status=$(FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" \
+    "$ROOT_BIN/fm-ask.sh" status large-reply --json 2>/dev/null)
+  assert_equals replied "$(printf '%s' "$status" | json_get outcome)" \
+    "status reports a large reply"
+  assert_equals "$large_reply" "$(printf '%s' "$status" | json_get reply)" \
+    "status returns the complete large reply without argv truncation"
+  pass "fm-ask status reads large receipts and replies through files and stdin"
+}
+
 fm_test_run \
   test_who_resolves_roles_and_near_miss \
   test_who_refuses_duplicate_labels \
@@ -214,4 +238,5 @@ fm_test_run \
   test_child_routing_and_both_leader_copies \
   test_leader_to_child_and_child_to_leader \
   test_secondmate_sender_uses_leader_label \
-  test_unavailable_child_can_be_handled_after_start
+  test_unavailable_child_can_be_handled_after_start \
+  test_large_reply_survives_fm_ask_status

@@ -153,8 +153,11 @@ LEDGER="$DATA/pipeline-spend.jsonl"
 
 RUN_DIR=$WT
 [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR" ] || RUN_DIR=$STATE
+REASON_FILE=$(command -p mktemp "${TMPDIR:-/tmp}/fm-pipeline-spend-reason.XXXXXX") || fail "could not stage the pipeline spend reason for $ID"
+trap 'command -p rm -f -- "$REASON_FILE"' EXIT
+printf '%s' "$REASON" > "$REASON_FILE" || fail "could not stage the pipeline spend reason for $ID"
 fm_nm_bounded "$RUN_DIR" "$TIMEOUT" python3 - "$LEDGER" "$ID" "$SPAWN_GEN" \
-    "$REPO" "$BRANCH" "$SINCE" "$DB" "$REASON" <<'PY' || fail "could not build the pipeline spend record for $ID"
+    "$REPO" "$BRANCH" "$SINCE" "$DB" "$REASON_FILE" <<'PY' || fail "could not build the pipeline spend record for $ID"
 import fcntl
 import json
 import os
@@ -164,7 +167,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-ledger, task, spawn_gen, repo, branch, since, database, reason = sys.argv[1:]
+ledger, task, spawn_gen, repo, branch, since, database, reason_file = sys.argv[1:]
+reason = Path(reason_file).read_text(encoding="utf-8", errors="replace")
 COUNTERS = ("input", "output", "cache_read")
 TOKENS = tuple(f + "_tokens" for f in COUNTERS) + ("cache_creation_tokens",)
 

@@ -50,7 +50,11 @@ if [ -n "${FAKE_NM_REPO:-}" ]; then
   printf 'bin: no-mistakes\nrepo: %s\ncurrent_branch: fm/task\n' "$FAKE_NM_REPO"
   exit 0
 fi
-printf "error: repo not initialized (run 'no-mistakes init' first)\n"
+if [ -n "${FAKE_NM_ERROR:-}" ]; then
+  printf 'error: %s\n' "$FAKE_NM_ERROR"
+else
+  printf "error: repo not initialized (run 'no-mistakes init' first)\n"
+fi
 printf 'help[1]: Run `no-mistakes init` to set up the gate in this repository\n'
 exit 1
 SH
@@ -253,6 +257,20 @@ EOF
   assert_equals '"unavailable"' "$(field "$out" .source)" 'state without invocation records is unavailable'
   assert_contains "$(field "$out" .reason)" 'agent_invocations' 'the reason names the missing records'
   pass 'absent spend reads as zero only when no run exists, and as unavailable when it cannot be read'
+}
+
+test_large_unavailable_reason_survives_pipeline_record() {
+  local d out reason actual prefix
+  d=$(make_case large-reason)
+  seed_db "$d" current </dev/null
+  reason=$(printf '%*s' 8192 '' | tr ' ' r)
+  out=$(FAKE_NM_REPO='' FAKE_NM_ERROR="$reason" recorded "$d") \
+    || fail "a long unavailable reason should still be recorded"
+  actual=$(printf '%s\n' "$out" | jq -r .reason)
+  prefix='no-mistakes resolved no repository for the task copy: error: '
+  assert_equals "$(( ${#reason} + ${#prefix} ))" "${#actual}" \
+    'the full long no-mistakes reason survives without Python argv expansion'
+  pass 'pipeline spend records long unavailable reasons through a file path'
 }
 
 test_older_state_without_delta_columns_counts_only_provable_rounds() {
@@ -471,6 +489,7 @@ test_refusals() {
 test_known_spend_including_failed_and_cancelled_is_attributed_to_the_task
 test_repeated_review_rounds_in_a_resumed_session_are_not_double_counted
 test_absent_spend_is_zero_or_unavailable_never_invented
+test_large_unavailable_reason_survives_pipeline_record
 test_older_state_without_delta_columns_counts_only_provable_rounds
 test_record_appends_once_per_task_incarnation
 test_disabled_record_does_not_read_or_create_spend_data
