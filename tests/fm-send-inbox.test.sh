@@ -212,6 +212,21 @@ test_resend_enqueues_new_sequence() {
   pass "fm-send inbox: a re-send is a new durable record, never a retyped payload"
 }
 
+# The notice's manual re-ring command must read back, word for word, as the
+# fm-send executable, the task, and --ring: pasted into a shell it runs as three
+# words, not one escaped word or a doubled flag.
+assert_notice_ring_command() { # <err-file> <task> <label>
+  local err=$1 task=$2 label=$3 notice cmd
+  notice=$(grep 'NOT yet read' "$err" | head -n 1)
+  cmd=${notice#*or run: }
+  [ "$cmd" != "$notice" ] || fail "$label: the notice names no re-ring command:"$'\n'"$notice"
+  eval "set -- $cmd"
+  [ "$#" -eq 3 ] || fail "$label: the re-ring command should be three shell words, got $#: $cmd"
+  [ "${1##*/}" = fm-send.sh ] || fail "$label: the first word should be fm-send.sh, got $1"
+  [ "$2" = "$task" ] || fail "$label: the second word should be the task $task, got $2"
+  [ "$3" = --ring ] || fail "$label: the last word should be --ring, got $3"
+}
+
 test_pending_composer_skips_ring_advisorily() {
   local dir err rc
   dir=$(setup_case pendingskip)
@@ -223,6 +238,7 @@ test_pending_composer_skips_ring_advisorily() {
   [ ! -s "$dir/send.log" ] || fail "a visibly pending composer should skip the ring:"$'\n'"$(cat "$dir/send.log")"
   assert_contains "$(cat "$err")" "recorded, NOT yet read" \
     "the skip notice should state that reading is unconfirmed"
+  assert_notice_ring_command "$err" t1 "the skip notice"
   pass "fm-send inbox: a visibly pending composer skips the ring, and the steer stays durably sent"
 }
 
@@ -236,6 +252,7 @@ test_failed_ring_is_still_sent() {
   [ -f "$dir/home/state/t1.inbox/001.msg" ] || fail "the steer was not recorded"
   assert_contains "$(cat "$err")" "recorded, NOT yet read" \
     "the failed-ring notice should state that reading is unconfirmed"
+  assert_notice_ring_command "$err" t1 "the failed-ring notice"
   pass "fm-send inbox: a failed doorbell is still a durably sent steer"
 }
 

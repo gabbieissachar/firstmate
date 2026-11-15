@@ -65,6 +65,53 @@ test_waiter_claims_one_owner() {
   pass "task-inbox waiter uses one owner and emits one wake for a record"
 }
 
+# Each Stop hook starts a fresh waiter, so a worker's second and third steers
+# must wake exactly like its first: the previous waiter's exit must not leave a
+# claim that silences every later one.
+test_waiter_wakes_for_every_later_record() {
+  local state="$TMP_ROOT/later/state" inbox out rc n
+  mkdir -p "$state"
+  inbox="$state/t1.inbox"
+  out="$TMP_ROOT/later/out"
+  for n in 1 2 3; do
+    write_record "$state" t1 "steer $n"
+    : > "$out"
+    rc=0
+    FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
+      FM_TASK_INBOX_WAKE_MAX_SECS=3 FM_SESSION_WAITER_TICK_SECS=1 \
+      bash "$WAKE" >"$out" || rc=$?
+    [ "$rc" -eq 2 ] || fail "steer $n should wake its waiter (exit 2), got $rc"
+    [ -s "$out" ] || fail "steer $n woke without emitting the doorbell"
+    mv "$inbox/00$n.msg" "$inbox/handled/"
+  done
+  [ "$(grep -c '^00[123].msg$' "$inbox/.woken")" -eq 3 ] || fail "each of the three records should be woken exactly once"
+  pass "task-inbox waiter wakes for the second and third record of one inbox"
+}
+
+# A waiter killed outright (the harness exits mid-wait) runs no exit handler, so
+# the next waiter must recognise the dead owner and take over.
+test_waiter_takes_over_from_a_killed_owner() {
+  local state="$TMP_ROOT/killed/state" inbox out rc idle
+  mkdir -p "$state"
+  inbox="$state/t1.inbox"
+  mkdir -p "$inbox/handled"
+  FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
+    FM_TASK_INBOX_WAKE_MAX_SECS=30 FM_SESSION_WAITER_TICK_SECS=1 \
+    bash "$WAKE" >/dev/null 2>&1 & idle=$!
+  sleep 2
+  kill -KILL "$idle" 2>/dev/null || fail "the idle waiter exited before it could be killed"
+  wait "$idle" 2>/dev/null || true
+  write_record "$state" t1 'after a killed owner'
+  out="$TMP_ROOT/killed/out"
+  rc=0
+  FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
+    FM_TASK_INBOX_WAKE_MAX_SECS=3 FM_SESSION_WAITER_TICK_SECS=1 \
+    bash "$WAKE" >"$out" || rc=$?
+  [ "$rc" -eq 2 ] || fail "a new waiter should take over from a killed owner and wake, got $rc"
+  [ -s "$out" ] || fail "the takeover waiter woke without emitting the doorbell"
+  pass "task-inbox waiter takes over from a killed owner"
+}
+
 test_waiter_stops_for_headless_and_dead_harness() {
   local state="$TMP_ROOT/stop/state" inbox out harness rc
   mkdir -p "$state"
@@ -92,6 +139,8 @@ test_waiter_stops_for_headless_and_dead_harness() {
 
 test_waiter_wakes_once_and_ignores_handled
 test_waiter_claims_one_owner
+test_waiter_wakes_for_every_later_record
+test_waiter_takes_over_from_a_killed_owner
 test_waiter_stops_for_headless_and_dead_harness
 printf 'FM_TEST_COMPLETE\n'
 # End of tests.

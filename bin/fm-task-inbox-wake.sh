@@ -20,20 +20,30 @@ WOKEN="$INBOX/.woken"
 MAX_SECS=${FM_TASK_INBOX_WAKE_MAX_SECS:-28500}
 case "$MAX_SECS" in ''|*[!0-9]*) MAX_SECS=28500 ;; esac
 
+# The owner directory holds the owner's pid file, so it is never empty and a
+# plain rmdir cannot retire it. A stale directory (its pid dead, or no pid) is
+# renamed aside, which is atomic, so exactly one claimant retires it and every
+# other claimant looks again instead of racing a second removal.
 claim_owner() {
-  local old
-  if mkdir "$OWNER_DIR" 2>/dev/null; then
-    printf '%s\n' "$$" > "$OWNER_PID" || return 1
-    return 0
-  fi
-  old=$(cat "$OWNER_PID" 2>/dev/null || true)
-  case "$old" in
-    ''|*[!0-9]*) : ;;
-    *) kill -0 "$old" 2>/dev/null && return 1 ;;
-  esac
-  rmdir "$OWNER_DIR" 2>/dev/null || return 1
-  mkdir "$OWNER_DIR" 2>/dev/null || return 1
-  printf '%s\n' "$$" > "$OWNER_PID" || return 1
+  local old stale attempt=0
+  while [ "$attempt" -lt 3 ]; do
+    attempt=$((attempt + 1))
+    if mkdir "$OWNER_DIR" 2>/dev/null; then
+      printf '%s\n' "$$" > "$OWNER_PID" || return 1
+      return 0
+    fi
+    old=$(cat "$OWNER_PID" 2>/dev/null || true)
+    case "$old" in
+      ''|*[!0-9]*) : ;;
+      *) kill -0 "$old" 2>/dev/null && return 1 ;;
+    esac
+    stale="$OWNER_DIR.stale.$$"
+    if mv "$OWNER_DIR" "$stale" 2>/dev/null; then
+      rm -f "$stale/pid" 2>/dev/null || true
+      rmdir "$stale" 2>/dev/null || true
+    fi
+  done
+  return 1
 }
 
 claim_record() {  # <record-path>
@@ -57,8 +67,15 @@ next_record() {
 }
 
 claim_owner || exit 0
-cleanup() { rmdir "$OWNER_DIR" 2>/dev/null || true; }
-trap cleanup EXIT HUP INT TERM
+# Release only a claim that is still ours, and exit on a signal so a waiter
+# never keeps running after it has given up ownership.
+cleanup() {
+  [ "$(cat "$OWNER_PID" 2>/dev/null || true)" = "$$" ] || return 0
+  rm -f "$OWNER_PID" 2>/dev/null || true
+  rmdir "$OWNER_DIR" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 143' HUP INT TERM
 
 start=$(date +%s)
 while :; do

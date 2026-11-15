@@ -614,6 +614,10 @@
       "audience": "maintainer-verification"
     },
     {
+      "path": "docs/verification/python-argv.md",
+      "audience": "maintainer-verification"
+    },
+    {
       "path": "docs/verification/rovo.md",
       "audience": "maintainer-verification"
     },

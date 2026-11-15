@@ -344,16 +344,18 @@ PY
 }
 
 fm_send_ring_notice() {  # <ring-status> <target> <task> <record>
+  local ring_cmd
+  ring_cmd=$(printf '%q %q --ring' "$FM_ROOT/bin/fm-send.sh" "$3")
   case "$1" in
     reached|rewake-armed) return 0 ;;
     skipped-pending)
-      printf 'fm-send: recorded, NOT yet read at %s; the doorbell was skipped because the composer holds pending text. Type exactly : Firstmate instruction waiting in tab %s or run %q --ring.\n' "$4" "$2" "$FM_ROOT/bin/fm-send.sh $3 --ring" >&2
+      printf 'fm-send: recorded, NOT yet read at %s; the doorbell was skipped because the composer holds pending text. Type exactly : Firstmate instruction waiting in tab %s or run: %s\n' "$4" "$2" "$ring_cmd" >&2
       ;;
     failed|send-failed)
-      printf 'fm-send: recorded, NOT yet read at %s; the doorbell send failed. Type exactly : Firstmate instruction waiting in tab %s or run %q --ring.\n' "$4" "$2" "$FM_ROOT/bin/fm-send.sh $3 --ring" >&2
+      printf 'fm-send: recorded, NOT yet read at %s; the doorbell send failed. Type exactly : Firstmate instruction waiting in tab %s or run: %s\n' "$4" "$2" "$ring_cmd" >&2
       ;;
     agent-exited)
-      printf 'fm-send: recorded, NOT yet read at %s; the agent in tab %s has exited. Do not auto-restart. Type exactly : Firstmate instruction waiting in that tab after recovery or run %q --ring.\n' "$4" "$2" "$FM_ROOT/bin/fm-send.sh $3 --ring" >&2
+      printf 'fm-send: recorded, NOT yet read at %s; the agent in tab %s has exited. Do not auto-restart. Type exactly : Firstmate instruction waiting in that tab after recovery or run: %s\n' "$4" "$2" "$ring_cmd" >&2
       ;;
   esac
 }
