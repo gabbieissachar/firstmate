@@ -6588,13 +6588,16 @@ BUSY_GEN=
     j_gauge_status=$(json_escape "$gauge_cmd statusline $(shell_quote "$STATE_REAL") 2>/dev/null")
     j_gauge_stop=$(json_escape "$gauge_cmd stop $(shell_quote "$STATE_REAL") 2>/dev/null || true")
     gauge_stop_hook="{\"type\":\"command\",\"command\":\"$j_gauge_stop\",\"async\":true}"
+    inbox_wake_cmd="bash $(shell_quote "$FM_ROOT/bin/fm-task-inbox-wake.sh")"
+    j_inbox_wake=$(json_escape "$inbox_wake_cmd")
+    inbox_wake_hook="{\"type\":\"command\",\"command\":\"$j_inbox_wake\",\"asyncRewake\":true,\"timeout\":28800}"
     statusline_json="\"statusLine\":{\"type\":\"command\",\"command\":\"$j_gauge_status\"},"
     busy_cmd_prefix="$(shell_quote "$FM_ROOT/bin/fm-busy-event.sh") apply $(shell_quote "$STATE_REAL") $(shell_quote "$ID")"
     busy_suffix="--gen $(shell_quote "$BUSY_GEN") --source claude-hook"
     j_submit=$(json_escape "$busy_cmd_prefix busy $busy_suffix --event user-prompt-submit 2>/dev/null || true")
     j_stopfail=$(json_escape "$busy_cmd_prefix idle $busy_suffix --event stop-failure 2>/dev/null || true")
     j_sessionend=$(json_escape "$busy_cmd_prefix idle $busy_suffix --event session-end 2>/dev/null || true")
-    stop_entry="\"Stop\":[{\"hooks\":[$gauge_stop_hook]}],"
+    stop_entry="\"Stop\":[{\"hooks\":[$gauge_stop_hook,$inbox_wake_hook]}],"
     if [ "$KIND" = secondmate ] && grep -qF '.fm-busy-stop' "$WT/bin/fm-turnend-guard.sh" 2>/dev/null; then
       {
         printf 'writer=%s\n' "$FM_ROOT/bin/fm-busy-event.sh"
@@ -6609,7 +6612,7 @@ BUSY_GEN=
         stop_turnend="touch $(shell_quote "$TURNEND"); "
       fi
       j_stop=$(json_escape "${stop_turnend}$busy_cmd_prefix idle $busy_suffix --event stop 2>/dev/null || true")
-      stop_entry="\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stop\"},$gauge_stop_hook]}],"
+      stop_entry="\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stop\"},$gauge_stop_hook,$inbox_wake_hook]}],"
     fi
     j_sendmessage=$(json_escape "$(shell_quote "$FM_ROOT/bin/fm-sendmessage-guard.sh") --claude")
     sendmessage_entry="\"PreToolUse\":[{\"matcher\":\"SendMessage\",\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sendmessage\"}]}],"

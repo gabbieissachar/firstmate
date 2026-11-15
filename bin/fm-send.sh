@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Steer a task by durable record: write the message into the task's steering
 # inbox and ring a constant doorbell through its backend endpoint, best-effort.
-# Usage: fm-send.sh <target> [--resolve-key <key>]... [--fire-and-forget <delivery-id>] <text...>
+# Usage: fm-send.sh <target> [--resolve-key <key>]... [--fire-and-forget <delivery-id>] [--json] [--strict-ring] <text...>
+#        fm-send.sh <target> --ring [--json] [--strict-ring]
 #        fm-send.sh --help
 #   <target> may be an exact task id, a task's worker label (fm-<id>, or the
 #   home's configured prefix) resolved through this home's state/<id>.meta,
@@ -328,6 +329,35 @@ fm_send_record_interrupt() { # <key>
   }
 }
 
+fm_send_emit_inbox_result() {  # <record> <ring> [json]
+  local record=$1 ring=$2 json_mode=${3:-0}
+  ring=$(fm_task_inbox_public_ring_verdict "$ring")
+  if [ "$json_mode" -eq 1 ]; then
+    python3 - "$record" "$ring" <<'PY'
+import json, sys
+print(json.dumps({"schema": "fm-send.v1", "recorded": sys.argv[1],
+                  "ring": sys.argv[2], "read": "unconfirmed"}, separators=(",", ":")))
+PY
+  else
+    printf 'recorded=%s ring=%s read=unconfirmed\n' "$record" "$ring"
+  fi
+}
+
+fm_send_ring_notice() {  # <ring-status> <target> <task> <record>
+  case "$1" in
+    reached|rewake-armed) return 0 ;;
+    skipped-pending)
+      printf 'fm-send: recorded, NOT yet read at %s; the doorbell was skipped because the composer holds pending text. Type exactly : Firstmate instruction waiting in tab %s or run %q --ring.\n' "$4" "$2" "$FM_ROOT/bin/fm-send.sh $3 --ring" >&2
+      ;;
+    failed|send-failed)
+      printf 'fm-send: recorded, NOT yet read at %s; the doorbell send failed. Type exactly : Firstmate instruction waiting in tab %s or run %q --ring.\n' "$4" "$2" "$FM_ROOT/bin/fm-send.sh $3 --ring" >&2
+      ;;
+    agent-exited)
+      printf 'fm-send: recorded, NOT yet read at %s; the agent in tab %s has exited. Do not auto-restart. Type exactly : Firstmate instruction waiting in that tab after recovery or run %q --ring.\n' "$4" "$2" "$FM_ROOT/bin/fm-send.sh $3 --ring" >&2
+      ;;
+  esac
+}
+
 fm_send_meta_for_key_value() { # <state-dir> <key> <value>
   local state=$1 key=$2 value=$3 meta got
   for meta in "$state"/*.meta; do
@@ -540,6 +570,9 @@ fi
 # message exactly as before, so ordinary sends are byte-identical.
 RESOLVE_KEYS=
 FIRE_AND_FORGET_ID=
+RING_ONLY=0
+SEND_JSON=0
+STRICT_RING=0
 fm_send_add_resolve_key() { # <key>
   local k=$1
   case "$k" in
@@ -590,12 +623,70 @@ while :; do
     FIRE_AND_FORGET_ID=${1#--fire-and-forget=}
     shift
     ;;
+  --ring)
+    [ "$RING_ONLY" -eq 0 ] || {
+      echo "error: duplicate --ring" >&2
+      exit 1
+    }
+    RING_ONLY=1
+    shift
+    ;;
+  --json)
+    SEND_JSON=1
+    shift
+    ;;
+  --strict-ring)
+    STRICT_RING=1
+    shift
+    ;;
   *) break ;;
   esac
 done
 
 if [ "$TARGET_BACKEND" != remote ]; then
   fm_backend_validate "$TARGET_BACKEND" || exit 1
+fi
+
+if [ "$RING_ONLY" -eq 1 ]; then
+  [ "$TARGET_SELECTOR" = 1 ] && [ -n "$TARGET_META" ] || {
+    echo "error: --ring requires a recorded task selector" >&2
+    exit 1
+  }
+  [ "$TARGET_BACKEND" != remote ] || {
+    echo "error: --ring cannot target a remote secondmate from this home" >&2
+    exit 1
+  }
+  [ "$#" -eq 0 ] || {
+    echo "error: --ring cannot accompany message text" >&2
+    exit 1
+  }
+  ring_task=$(fm_send_id_from_meta "$TARGET_META")
+  ring_record=$(fm_task_inbox_oldest_unhandled "$STATE" "$ring_task" 2>/dev/null || true)
+  [ -n "$ring_record" ] || {
+    echo "error: no unhandled steering-inbox record exists for $ring_task" >&2
+    exit 1
+  }
+  fm_task_inbox_clear_escalated "$STATE" "$ring_task" "$ring_record" || {
+    echo "error: could not clear the steering-inbox escalation marker for $ring_task" >&2
+    exit 1
+  }
+  ring_rc=0
+  FM_COMPOSER_HARNESS=$TARGET_HARNESS \
+    fm_task_inbox_ring "$TARGET_BACKEND" "$T" "$ring_record" "$EXPECTED_LABEL" || ring_rc=$?
+  ring_status=$(fm_task_inbox_ring_verdict "$ring_rc")
+  if fm_task_inbox_wake_armed "$STATE" "$ring_task" "$ring_record"; then
+    ring_status=rewake-armed
+  fi
+  fm_task_inbox_record_ring "$STATE" "$ring_task" "$ring_record" "$ring_status" || {
+    echo "error: re-ring reached its endpoint but the steering-inbox ladder could not be recorded" >&2
+    exit 1
+  }
+  fm_send_emit_inbox_result "$ring_record" "$ring_status" "$SEND_JSON"
+  fm_send_ring_notice "$ring_status" "$T" "$ring_task" "$ring_record" || true
+  if [ "$STRICT_RING" -eq 1 ]; then
+    case "$ring_status" in reached|rewake-armed) ;; *) exit 4 ;; esac
+  fi
+  exit 0
 fi
 
 # Classify a from-firstmate -> secondmate request. Only a task selector resolved
@@ -1162,6 +1253,10 @@ else
     # bounded re-ring ladder or direct unavailable-endpoint recovery.
     ring_rc=0
     fm_task_inbox_ring "$TARGET_BACKEND" "$T" "$INBOX_RECORD" "$EXPECTED_LABEL" || ring_rc=$?
+    ring_status=$(fm_task_inbox_ring_verdict "$ring_rc")
+    if fm_task_inbox_wake_armed "$STATE" "$INBOX_TASK_ID" "$INBOX_RECORD"; then
+      ring_status=rewake-armed
+    fi
     ring_retry="the watcher will re-ring"
     if [ -n "$FIRE_AND_FORGET_ID" ] \
       && [ -e "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/wait-no-turns" ]; then
@@ -1176,10 +1271,19 @@ else
       esac
     fi
     case "$ring_rc" in
-    1) echo "fm-send: doorbell skipped (composer visibly holds pending text); the steer is durably recorded at $INBOX_RECORD and $ring_retry" >&2 ;;
-    2) echo "fm-send: doorbell did not reach $T; the steer is durably recorded at $INBOX_RECORD and $ring_retry" >&2 ;;
-    3) echo "fm-send: doorbell not typed because the agent in $T has exited; the steer is durably recorded at $INBOX_RECORD for recovery (stuck-crewmate-recovery), and the watcher will not re-ring a dead pane" >&2 ;;
+    1|2)
+      if [ -n "$FIRE_AND_FORGET_ID" ]; then
+        echo "fm-send: recorded, NOT yet read at $INBOX_RECORD; the doorbell $ring_status and $ring_retry" >&2
+      else
+        fm_send_ring_notice "$ring_status" "$T" "$INBOX_TASK_ID" "$INBOX_RECORD"
+      fi
+      ;;
+    3) fm_send_ring_notice "$ring_status" "$T" "$INBOX_TASK_ID" "$INBOX_RECORD" ;;
     esac
+    fm_send_emit_inbox_result "$INBOX_RECORD" "$ring_status" "$SEND_JSON"
+    if [ "$STRICT_RING" -eq 1 ]; then
+      case "$ring_status" in reached|rewake-armed) ;; *) exit 4 ;; esac
+    fi
     exit 0
   fi
   # Slash commands open a completion popup in some TUIs (verified on codex);

@@ -449,6 +449,47 @@ test_routine_working_and_covered_done_stay_silent_on_the_empty_queue() {
   pass "routine working and branch-covered done lines print nothing on an empty-queue drain"
 }
 
+test_captain_note_wake_waits_for_note_ack() {
+  local dir state out err pair sequence generation
+  dir=$(make_case captain-note-ack)
+  state="$dir/state"
+  out="$dir/drain.out"
+  err="$dir/drain.err"
+  mkdir -p "$state/inbox/handled"
+  cat > "$state/inbox/note-u4.note" <<'EOF'
+id=note-u4
+at=2026-11-16T00:00:00Z
+source=text
+announce_marker=1
+--
+captain note that must be handled
+EOF
+  append_wake "$state" check inbox:note-u4 'check: captain inbox note note-u4' \
+    || fail "could not queue the captain inbox note wake"
+
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$out" 2> "$err" \
+    || fail "drain failed for the pending captain inbox note"
+  pair=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation \([A-Za-z0-9._-]*\)$/\1\t\2/p' "$err")
+  sequence=${pair%%$'\t'*}
+  generation=${pair#*$'\t'}
+  [ -n "$sequence" ] && [ -n "$generation" ] \
+    || fail "pending captain note drain did not print its acknowledgement boundary"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" --ack-through "$sequence" \
+    --recovery-generation "$generation" > /dev/null 2> "$dir/pending-ack.err" \
+    || fail "acknowledging the drain failed while the note was still pending"
+  grep -F "inbox:note-u4" "$state/.wake-queue" >/dev/null \
+    || fail "the pending captain note wake was acknowledged before the note itself"
+
+  mv "$state/inbox/note-u4.note" "$state/inbox/handled/note-u4.note" \
+    || fail "could not acknowledge the captain inbox note fixture"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" --ack-through "$sequence" \
+    --recovery-generation "$generation" > /dev/null 2> "$dir/handled-ack.err" \
+    || fail "acknowledging the drain failed after the note was handled"
+  [ ! -s "$state/.wake-queue" ] \
+    || fail "the handled captain note wake remained queued after its second ack"
+  pass "captain inbox note wakes remain queued until the note moves to handled"
+}
+
 test_incident_note_answer_buried_under_routine_note_surfaces_both
 test_already_presented_notes_are_not_replayed
 test_brand_new_note_after_presentation_is_surfaced
@@ -463,3 +504,4 @@ test_snapshot_failure_is_visible
 test_open_decisions_fold_is_unchanged
 test_empty_queue_does_not_swallow_later_signal_annotation
 test_routine_working_and_covered_done_stay_silent_on_the_empty_queue
+test_captain_note_wake_waits_for_note_ack

@@ -27,8 +27,8 @@
 #   <task>.inbox/handled/      the worker's `mv` here IS the acknowledgement
 #   <task>.inbox/.seq.lock     serializes sequence allocation across writers
 #                              (the session and the away daemon)
-#   <task>.inbox/.ring-state   watcher re-ring ladder: "<msg>\t<count>\t<epoch>"
-#   <task>.inbox/.busy-state   consecutive busy deferrals: "<msg>\t<count>"
+#   <task>.inbox/.ring-state   watcher re-ring ladder: "<msg>\t<count>\t<epoch>\t<verdict>"
+#   <task>.inbox/.busy-state   busy interval: "<msg>\t<count>\t<first-epoch>"
 #   <task>.inbox/.escalated    oldest-message name already surfaced as stale,
 #                              so later polls suppress another escalation
 #   <task>.inbox/.retry-ring   name of a fire-and-forget record still owed its
@@ -56,8 +56,8 @@
 # FM_TASK_INBOX_RING_MAX attempts without an acknowledgement it escalates. The
 # caller owns the busy and recovery-grade endpoint checks: due actions deferred
 # by the caller's delivery guard consume a separate durable consecutive-poll budget,
-# FM_TASK_INBOX_BUSY_MAX. At that bound the same escalation path surfaces a
-# stuck-busy reason without submission. An allowed due check or acknowledgement
+# elapsed FM_TASK_INBOX_BUSY_SECS. At that bound the same escalation path
+# surfaces a stuck-busy reason without submission. An allowed due check or acknowledgement
 # resets this budget. fm-busy-lib.sh owns the backend-specific delivery guard.
 # Fire-and-forget retries remain outside escalation. A positively
 # dead or missing endpoint skips delivery and the ladder and escalates directly.
@@ -92,7 +92,8 @@
 # Tunables (env):
 #   FM_TASK_INBOX_GRACE_SECS   default 90; delivery-attempt grace and spacing
 #   FM_TASK_INBOX_RING_MAX     default 3; delivery attempts before escalation
-#   FM_TASK_INBOX_BUSY_MAX     default 2; consecutive busy-deferred due polls before escalation
+#   FM_TASK_INBOX_BUSY_SECS    default 3600 or BUSY_TURN_MAX_SECS; elapsed busy bound
+#   FM_TASK_INBOX_BUSY_MAX     test/compatibility override for count-based escalation
 
 _FM_TASK_INBOX_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Both dependencies are canonical lint roots in their own right. Keep them as
@@ -131,22 +132,42 @@ fm_task_inbox_busy_max() {
   printf '%s' "$m"
 }
 
+fm_task_inbox_busy_secs() {
+  local s=${FM_TASK_INBOX_BUSY_SECS:-${BUSY_TURN_MAX_SECS:-3600}}
+  case "$s" in ''|*[!0-9]*) s=3600 ;; esac
+  printf '%s' "$s"
+}
+
 # Persist before returning the new count, so a fresh watcher continues the same
 # bounded wait. A removed or acknowledged record is a quiet no-op.
 fm_task_inbox_record_busy() {  # <state-dir> <task-id> <record-path>
-  local dir base previous count
+  local dir base previous count first_epoch now
   dir=$(fm_task_inbox_dir "$1" "$2")
   base=${3##*/}
-  { IFS=$(printf '\t') read -r previous count < "$dir/.busy-state"; } 2>/dev/null || true
+  { IFS=$(printf '\t') read -r previous count first_epoch < "$dir/.busy-state"; } 2>/dev/null || true
   [ "${previous:-}" = "$base" ] || count=0
   case "${count:-}" in ''|*[!0-9]*) count=0 ;; esac
+  case "${first_epoch:-}" in ''|*[!0-9]*) first_epoch=0 ;; esac
   [ -f "$3" ] || { printf '0'; return 0; }
   count=$((count + 1))
-  if ! { printf '%s\t%s\n' "$base" "$count" > "$dir/.busy-state"; } 2>/dev/null; then
+  now=$(date +%s)
+  [ "$first_epoch" -gt 0 ] || first_epoch=$now
+  if ! { printf '%s\t%s\t%s\n' "$base" "$count" "$first_epoch" > "$dir/.busy-state"; } 2>/dev/null; then
     [ -f "$3" ] || { printf '0'; return 0; }
     return 1
   fi
   printf '%s' "$count"
+}
+
+fm_task_inbox_busy_age() {  # <state-dir> <task-id>
+  local dir first now
+  dir=$(fm_task_inbox_dir "$1" "$2")
+  IFS=$(printf '\t') read -r _ _ first < "$dir/.busy-state" 2>/dev/null || first=0
+  case "$first" in ''|*[!0-9]*) first=0 ;; esac
+  [ "$first" -gt 0 ] || { printf '0'; return 0; }
+  now=$(date +%s)
+  [ "$now" -ge "$first" ] || now=$first
+  printf '%s' "$((now - first))"
 }
 
 fm_task_inbox_clear_busy() {  # <state-dir> <task-id>
@@ -342,30 +363,23 @@ EOF
 }
 
 # The constant self-describing doorbell line for the inbox containing a record.
-# It names the inbox by the literal "$FM_TASK_INBOX", which bin/fm-spawn.sh
-# exports into every launch as the inbox's absolute path, so the worker can
-# resolve it from its own environment even after losing its brief context.
-# The short `<task>.inbox` name follows as the fallback for a worker launched
-# before that export, whose brief carries the full path (bin/fm-dod-lib.sh
-# role contract, bin/fm-brief.sh inbox section). No absolute path is printed,
-# so the line's length never grows with the home's depth: a long line wraps
-# past what a harness composer read can prove, and a Herdr submit then reports
-# it did not reach the pane on every re-ring. The leading `: ` is the POSIX
-# shell no-op, so the same line typed into a pane whose agent has exited (a
-# bare shell) runs nothing; see the dead-pane note in the header. A
-# non-printable inbox name fails without output so terminal controls never
-# reach the pane's line discipline.
+# It resolves the inbox through the literal "$FM_TASK_INBOX" that
+# bin/fm-spawn.sh exports into every launch. The short `<task>.inbox` name is
+# retained only as a fallback for a worker launched before that export, whose
+# brief carries the full path. Keeping the normal line independent of the home
+# depth prevents it wrapping past what a harness composer read can prove. The
+# leading `: ` is the POSIX shell no-op, so a doorbell typed into a bare shell
+# runs nothing. A non-printable fallback name fails without output so terminal
+# controls never reach the pane's line discipline.
 fm_task_inbox_doorbell_line() {  # <record-path>
-  local dir=${1%/*} abs name quoted LC_ALL=C
+  local dir=${1%/*} abs name LC_ALL=C
   abs=$(cd "$dir" 2>/dev/null && pwd) || abs=$dir
   abs=${abs%/handled}
   name=${abs##*/}
   case "$name" in
     ''|*[![:print:]]*) return 1 ;;
   esac
-  quoted=$(printf '%s' "$name" | sed "s/'/'\\\\''/g")
-  printf ": Firstmate instruction waiting: list \"\$FM_TASK_INBOX\"/*.msg in your '%s' steering inbox, read and act on each in numeric order, then mv each into its handled/." \
-    "$quoted"
+  printf '%s' ": Firstmate instruction waiting: read, act on and mv each \"\$FM_TASK_INBOX\"/*.msg to handled/."
 }
 
 # Ring the doorbell, best-effort: one endpoint-liveness pre-check, one advisory
@@ -418,6 +432,31 @@ fm_task_inbox_ring() {  # <backend> <target> <record-path> [expected-label]
   # (empty, pending, unknown, ...) is deliberately ignored, never proof.
   [ "$verdict" != send-failed ] || return 2
   return 0
+}
+
+fm_task_inbox_ring_verdict() {  # <ring-status>
+  case "$1" in
+    0|reached) printf '%s' reached ;;
+    1|skipped-pending) printf '%s' skipped-pending ;;
+    2|failed|send-failed) printf '%s' send-failed ;;
+    3|agent-exited) printf '%s' agent-exited ;;
+    *) printf '%s' failed ;;
+  esac
+}
+
+# Public command output uses the shorter B1 vocabulary. The ladder keeps the
+# transport-specific `send-failed` spelling in .ring-state for diagnostics.
+fm_task_inbox_public_ring_verdict() {  # <ring-status>
+  [ "$1" = send-failed ] && printf '%s' failed || printf '%s' "$1"
+}
+
+fm_task_inbox_wake_armed() {  # <state-dir> <task-id> <record-path>
+  local dir=${1%/}/$2.inbox base=${3##*/} owner pid
+  grep -Fqx "$base" "$dir/.woken" 2>/dev/null || return 1
+  owner="$dir/.wake-owner/pid"
+  pid=$(cat "$owner" 2>/dev/null || true)
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null
 }
 
 # Whether the composer's content, ignoring line wrapping, is exactly <line>.
@@ -513,7 +552,7 @@ fm_task_inbox_due_action() {  # <state-dir> <task-id>
   count=0
   last=0
   ladder=$(cat "$dir/.ring-state" 2>/dev/null || true)
-  IFS=$(printf '\t') read -r rec_base count last <<EOF
+  IFS=$(printf '\t') read -r rec_base count last _ring_verdict <<EOF
 $ladder
 EOF
   if [ -n "$rec_base" ] && [ "$rec_base" != "$base" ]; then
@@ -547,21 +586,41 @@ EOF
 # the caller must surface the unwritable ladder while the record remains
 # unhandled.
 fm_task_inbox_record_ring() {  # <state-dir> <task-id> <record-path>
-  local dir base ladder rec_base count last
+  local dir base ladder rec_base count last verdict=${4:-}
   dir=$(fm_task_inbox_dir "$1" "$2")
   base=${3##*/}
   count=0
   ladder=$(cat "$dir/.ring-state" 2>/dev/null || true)
-  IFS=$(printf '\t') read -r rec_base count last <<EOF
+  IFS=$(printf '\t') read -r rec_base count last _old_verdict <<EOF
 $ladder
 EOF
   [ "$rec_base" = "$base" ] || count=0
   case "$count" in ''|*[!0-9]*) count=0 ;; esac
   [ -d "$dir" ] || return 0
-  if ! { printf '%s\t%s\t%s\n' "$base" "$((count + 1))" "$(date +%s)" > "$dir/.ring-state"; } 2>/dev/null; then
+  if ! { printf '%s\t%s\t%s\t%s\n' "$base" "$((count + 1))" "$(date +%s)" "$verdict" > "$dir/.ring-state"; } 2>/dev/null; then
     [ -d "$dir" ] || return 0
     return 1
   fi
+}
+
+fm_task_inbox_clear_escalated() {  # <state-dir> <task-id> [<record-path>]
+  local dir base=${3##*/}
+  dir=$(fm_task_inbox_dir "$1" "$2")
+  if [ -n "${3:-}" ] && [ "$(cat "$dir/.escalated" 2>/dev/null || true)" != "$base" ]; then
+    return 0
+  fi
+  rm -f "$dir/.escalated" "$dir/.ring-state" "$dir/.busy-state" 2>/dev/null
+}
+
+fm_task_inbox_ring_state_verdict() {  # <state-dir> <task-id>
+  local dir line verdict
+  dir=$(fm_task_inbox_dir "$1" "$2")
+  line=$(cat "$dir/.ring-state" 2>/dev/null || true)
+  IFS=$(printf '\t') read -r _ _ _ verdict <<EOF
+$line
+EOF
+  [ -n "${verdict:-}" ] || verdict=unknown
+  printf '%s' "$verdict"
 }
 
 # Mark the current oldest as escalated after its stale wake is durably queued,

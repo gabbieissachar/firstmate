@@ -614,7 +614,7 @@ window_key() {  # <window>
 
 inbox_steer_escalate_unavailable() {  # <window> <task> <record>
   local w=$1 task=$2 rec=$3 reason
-  reason="stale: $w (unread firstmate instruction: $rec is unhandled and the worker's agent has exited or its endpoint is missing, so the doorbell was not typed; recover the worker)"
+  reason="stale: $w (unread firstmate instruction: $rec is unhandled and the worker's agent has exited or its endpoint is missing, so the doorbell was not typed; recover the worker; do not auto-restart; type exactly ': Firstmate instruction waiting' in tab $w or run '$FM_ROOT/bin/fm-send.sh $task --ring')"
   if [ ! -d "${rec%/*}" ] || [ ! -f "$rec" ]; then
     fm_task_inbox_due_action "$STATE" "$task" >/dev/null || true
     return 0
@@ -648,7 +648,7 @@ inbox_steer_busy() {  # <window> <backend> <task> <tail40>
 # Runs for secondmates too: their pane-staleness exemption is about quiet panes
 # being healthy, while an unacknowledged instruction can still be a stuck steer.
 inbox_steer_check() {  # <window> <task>
-  local w=$1 task=$2 action verb rec count tail40 reason='' ring_rc backend agent_state
+  local w=$1 task=$2 action verb rec count tail40 reason='' ring_rc backend agent_state ring_verdict busy_age
   action=$(fm_task_inbox_due_action "$STATE" "$task") || return 0
   verb=${action%% *}
   [ "$verb" != quiet ] || return 0
@@ -682,8 +682,10 @@ inbox_steer_check() {  # <window> <task>
     if ! count=$(fm_task_inbox_record_busy "$STATE" "$task" "$rec"); then
       [ -f "$rec" ] || return 0
       reason="stale: $w (steering-inbox busy bookkeeping unwritable: ${rec%/*}/.busy-state cannot be written while $rec stays unhandled; inspect the inbox directory)"
-    elif [ "$count" -ge "$(fm_task_inbox_busy_max)" ]; then
-      reason="stale: $w (unread firstmate instruction: stuck-busy after $count consecutive busy-deferred due doorbells; $rec stays unhandled and no doorbell was typed; inspect the worker)"
+    elif [ -n "${FM_TASK_INBOX_BUSY_MAX+x}" ] && [ "$count" -ge "$(fm_task_inbox_busy_max)" ]; then
+      reason="stale: $w (unread firstmate instruction: stuck-busy after $count consecutive busy-deferred due doorbells; $rec stays unhandled and no doorbell was typed; inspect the worker; do not auto-restart; type exactly ': Firstmate instruction waiting' in tab $w or run '$FM_ROOT/bin/fm-send.sh $task --ring')"
+    elif [ -z "${FM_TASK_INBOX_BUSY_MAX+x}" ] && busy_age=$(fm_task_inbox_busy_age "$STATE" "$task") && [ "$busy_age" -ge "$(fm_task_inbox_busy_secs)" ]; then
+      reason="stale: $w (unread firstmate instruction: stuck-busy for ${busy_age}s; $rec stays unhandled and no doorbell was typed; inspect the worker; do not auto-restart; type exactly ': Firstmate instruction waiting' in tab $w or run '$FM_ROOT/bin/fm-send.sh $task --ring')"
     else
       return 0
     fi
@@ -701,7 +703,8 @@ inbox_steer_check() {  # <window> <task>
         inbox_steer_escalate_unavailable "$w" "$task" "$rec"
         return 0
       fi
-      if ! fm_task_inbox_record_ring "$STATE" "$task" "$rec"; then
+      ring_verdict=$(fm_task_inbox_ring_verdict "$ring_rc")
+      if ! fm_task_inbox_record_ring "$STATE" "$task" "$rec" "$ring_verdict"; then
         if [ ! -f "$rec" ]; then
           fm_task_inbox_due_action "$STATE" "$task" >/dev/null || true
           return 0
@@ -726,7 +729,8 @@ inbox_steer_check() {  # <window> <task>
       triage_log "steer-inbox retry ring: $task ${rec##*/} result=$ring_rc"
       ;;
     escalate)
-      reason=${reason:-"stale: $w (unread firstmate instruction: $rec still unhandled after $count doorbell delivery attempts with an idle pane; inspect the worker)"}
+      ring_verdict=$(fm_task_inbox_ring_state_verdict "$STATE" "$task")
+      reason=${reason:-"stale: $w (unread firstmate instruction: $rec still unhandled after $count doorbell delivery attempts with an idle pane; last ring verdict=$ring_verdict; do not auto-restart; type exactly ': Firstmate instruction waiting' in tab $w or run '$FM_ROOT/bin/fm-send.sh $task --ring')"}
       if [ ! -d "${rec%/*}" ] || [ ! -f "$rec" ]; then
         fm_task_inbox_due_action "$STATE" "$task" >/dev/null || true
         return 0

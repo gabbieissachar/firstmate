@@ -244,11 +244,21 @@ sys.stdout.write("\n")
 
 emit_json() {
   local status=${1-} role=${2-} kind=${3-} resolved=${4-} task_id=${5-} leader=${6-} home=${7-} state=${8-} meta=${9-} readiness=${10-} session_id=${11-} agents=${12-} record_label=${13-} herdr_label=${14-}
-  python3 - "$status" "$role" "$kind" "$resolved" "$task_id" "$leader" "$home" "$state" "$meta" "$readiness" "$session_id" "$agents" "$record_label" "$herdr_label" <<'PY'
+  local payload_file rc
+  payload_file=$(mktemp "${TMPDIR:-/tmp}/fm-who-payload.XXXXXX") || return 1
+  if ! printf '%s\0%s' "$readiness" "$agents" > "$payload_file"; then
+    rm -f "$payload_file"
+    return 1
+  fi
+  if python3 - "$status" "$role" "$kind" "$resolved" "$task_id" "$leader" "$home" "$state" "$meta" "$session_id" "$record_label" "$herdr_label" "$payload_file" <<'PY'
 import json
 import sys
+from pathlib import Path
 
-status, role, kind, resolved, task_id, leader, home, state, meta, ready_raw, session_id, agents_raw, record_label, herdr_label = sys.argv[1:15]
+status, role, kind, resolved, task_id, leader, home, state, meta, session_id, record_label, herdr_label, payload_path = sys.argv[1:14]
+ready_raw, agents_raw = Path(payload_path).read_bytes().split(b"\0", 1)
+ready_raw = ready_raw.decode("utf-8", errors="replace")
+agents_raw = agents_raw.decode("utf-8", errors="replace")
 try:
     readiness = json.loads(ready_raw) if ready_raw else None
 except json.JSONDecodeError:
@@ -324,6 +334,13 @@ else:
 json.dump(result, sys.stdout, separators=(",", ":"))
 sys.stdout.write("\n")
 PY
+  then
+    rc=0
+  else
+    rc=$?
+  fi
+  rm -f "$payload_file"
+  return "$rc"
 }
 
 NO_SESSIONS=0
@@ -474,9 +491,9 @@ elif [ -n "$META" ]; then
 fi
 [ -z "$META" ] || HERDR_LABEL=$(herdr_live_label "$META" 2>/dev/null || true)
 emit_json ok "$ROLE" "$KIND" "$RESOLVED" "$TASK_ID" "$LEADER" "$HOME" "$STATE" "$META" "$READY" "$SESSION_ID" "$AGENTS_JSON" "$RECORD_LABEL" "$HERDR_LABEL"
-python3 - "$KIND" "$RESOLVED" "$HOME" "$TASK_ID" "$SESSION_ID" "$READY" "$RECORD_LABEL" "$HERDR_LABEL" <<'PY' >&2
-import json, sys
-kind, role, home, task_id, session_id, raw, record_label, herdr_label = sys.argv[1:9]
+printf '%s' "$READY" | python3 -c 'import json, sys
+kind, role, home, task_id, session_id, record_label, herdr_label = sys.argv[1:8]
+raw = sys.stdin.read()
 try:
     ready = json.loads(raw) if raw else {}
 except json.JSONDecodeError:
@@ -491,4 +508,4 @@ print("fm-who: %s %s home=%s pid=%s session=%s can_receive=%s identity=%s" %
        session_id or "unknown", ready.get("can_receive", "unknown"), identity))
 if identity.startswith("disagreement"):
     print("fm-who: running Claude session rename command: /rename %s" % record_label)
-PY
+' "$KIND" "$RESOLVED" "$HOME" "$TASK_ID" "$SESSION_ID" "$RECORD_LABEL" "$HERDR_LABEL" >&2

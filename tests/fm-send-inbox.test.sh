@@ -131,7 +131,7 @@ test_text_steer_rides_inbox() {
   body=$(record_body _ "$rec")
   [ "$body" = "please rebase onto main" ] || fail "the recorded body differs: $body"
   typed=$(cat "$dir/send.log")
-  assert_contains "$typed" "Firstmate instruction waiting: list \"\$FM_TASK_INBOX\"/*.msg in your 't1.inbox' steering inbox" \
+  assert_contains "$typed" 'Firstmate instruction waiting: read, act on and mv each "$FM_TASK_INBOX"/*.msg to handled/.' \
     "the doorbell should direct the worker to drain the inbox"
   case "$typed" in
   *"please rebase onto main"*) fail "the payload must never be typed:"$'\n'"$typed" ;;
@@ -165,11 +165,8 @@ test_deep_home_doorbell_stays_short() {
   case "$typed" in
   *"$deep"* | *"$TMP_ROOT"*) fail "the doorbell should not carry the home's absolute path: $typed" ;;
   esac
-  rest=${typed#*t1.inbox}
-  [ "$rest" != "$typed" ] || fail "the doorbell should name the inbox: $typed"
-  case "$rest" in
-  *t1.inbox*) fail "the doorbell should name the inbox once: $typed" ;;
-  esac
+  assert_contains "$typed" '"$FM_TASK_INBOX"/*.msg' \
+    "the doorbell should resolve the inbox from the worker environment"
   found=$(cd / && FM_TASK_INBOX="$home/state/t1.inbox" bash -c 'ls "$FM_TASK_INBOX"/*.msg') ||
     fail "a shell with FM_TASK_INBOX exported could not list the deep inbox"
   [ "$found" = "$home/state/t1.inbox/001.msg" ] ||
@@ -207,8 +204,8 @@ test_resend_enqueues_new_sequence() {
   doorbells=$(grep -cF 'Firstmate instruction waiting' "$dir/send.log" || true)
   [ "$doorbells" = 1 ] || fail "each send rings once (the log is truncated per send), got $doorbells"
   typed=$(cat "$dir/send.log")
-  assert_contains "$typed" "numeric order" \
-    "a newer record's doorbell should preserve inbox sequence ordering"
+  assert_contains "$typed" 'read, act on and mv each "$FM_TASK_INBOX"/*.msg to handled/.' \
+    "a newer record's doorbell should direct the worker to drain the inbox"
   case "$typed" in
   *"check the CI result"*) fail "a re-send typed the payload" ;;
   esac
@@ -224,8 +221,8 @@ test_pending_composer_skips_ring_advisorily() {
   expect_code 0 "$rc" "a skipped ring is still a sent steer"
   [ -f "$dir/home/state/t1.inbox/001.msg" ] || fail "the steer was not recorded"
   [ ! -s "$dir/send.log" ] || fail "a visibly pending composer should skip the ring:"$'\n'"$(cat "$dir/send.log")"
-  assert_contains "$(cat "$err")" "watcher will re-ring" \
-    "the skip notice should point at the re-ring"
+  assert_contains "$(cat "$err")" "recorded, NOT yet read" \
+    "the skip notice should state that reading is unconfirmed"
   pass "fm-send inbox: a visibly pending composer skips the ring, and the steer stays durably sent"
 }
 
@@ -237,8 +234,8 @@ test_failed_ring_is_still_sent() {
   rc=$?
   expect_code 0 "$rc" "a failed doorbell must not fail the send"
   [ -f "$dir/home/state/t1.inbox/001.msg" ] || fail "the steer was not recorded"
-  assert_contains "$(cat "$err")" "watcher will re-ring" \
-    "the failed-ring notice should point at the re-ring"
+  assert_contains "$(cat "$err")" "recorded, NOT yet read" \
+    "the failed-ring notice should state that reading is unconfirmed"
   pass "fm-send inbox: a failed doorbell is still a durably sent steer"
 }
 
@@ -287,8 +284,8 @@ test_fire_and_forget_retry_stays_off_without_the_flag() {
   expect_code 0 "$rc" "a skipped fire-and-forget ring is still a sent steer"
   [ ! -e "$dir/home/state/domain.inbox/.retry-ring" ] \
     || fail "an absent flag still owed a fire-and-forget retry"
-  assert_contains "$(cat "$err")" "the watcher will re-ring" \
-    "an absent flag should keep the ordinary re-ring notice"
+  assert_contains "$(cat "$err")" "recorded, NOT yet read" \
+    "an absent flag should state that reading is unconfirmed"
   pass "fm-send inbox: without config/wait-no-turns a fire-and-forget ring is not retried"
 }
 

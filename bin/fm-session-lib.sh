@@ -169,6 +169,28 @@ fm_session_current_name() {  # <registry> [session-id]
   printf '%s' "$name"
 }
 
+# Shared waiter primitives for Claude Stop hooks. A waiter is a short-lived
+# hook child, so it must poll only while its harness process remains alive and
+# must not keep a hook open through Claude's own timeout boundary.
+fm_session_waiter_harness_pid() {
+  if [ -n "${FM_SESSION_WAITER_HARNESS_PID:-}" ]; then
+    printf '%s' "$FM_SESSION_WAITER_HARNESS_PID"
+    return 0
+  fi
+  fm_session_harness_pid
+}
+
+fm_session_waiter_harness_alive() {
+  local pid
+  pid=$(fm_session_waiter_harness_pid 2>/dev/null || true)
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null
+}
+
+fm_session_waiter_tick() {
+  sleep "${FM_SESSION_WAITER_TICK_SECS:-1}"
+}
+
 # The name source recorded in a meta file: `label` or `explicit` (the default).
 fm_session_name_source() {  # <meta-path>
   if [ "$(fm_session_meta_get "$1" name_source)" = label ]; then

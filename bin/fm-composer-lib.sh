@@ -1947,15 +1947,24 @@ _fm_composer_locate_footer_zone() {  # <plain>
 # edges keeps the staleness rule intact everywhere else: a glyph stranded in
 # scrollback has transcript rows, not its own rules, around it.
 _fm_composer_bare_rule_sandwich() {  # <plain-screen> <row>
-  local plain=$1 row=$2 above below
+  local plain=$1 row=$2 above below last=$FM_COMPOSER_SCAN_PI_LAST_SEPARATOR r mid
   [ "$row" -ge 1 ] || return 1
-  [ "$FM_COMPOSER_SCAN_PI_LAST_SEPARATOR" -eq "$((row + 1))" ] || return 1
-  below=$(_fm_composer_screen_row "$((row + 1))" "$plain")
+  [ "$last" -gt "$row" ] || return 1
+  below=$(_fm_composer_screen_row "$last" "$plain")
   fm_composer_normalize_trim_var below
   _fm_composer_pi_separator_row "$below" || return 1
   above=$(_fm_composer_screen_row "$((row - 1))" "$plain")
   fm_composer_normalize_trim_var above
-  _fm_composer_titled_rule_row "$above" "${below//─/ }"
+  _fm_composer_titled_rule_row "$above" "${below//─/ }" || return 1
+  r=$((row + 1))
+  while [ "$r" -lt "$last" ]; do
+    mid=$(_fm_composer_screen_row "$r" "$plain")
+    fm_composer_normalize_trim_var mid
+    [ -n "$mid" ] || return 1
+    fm_composer_row_has_edge "$mid" && return 1
+    r=$((r + 1))
+  done
+  return 0
 }
 
 _fm_composer_select_cursorless() {

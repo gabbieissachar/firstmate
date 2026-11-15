@@ -275,7 +275,22 @@ consume_actor_rows_locked() { # <rows-file> <cutoff>
     return 0
   fi
   DRAIN_TMP=$(mktemp "$STATE/.wake-rows.consume.XXXXXX") || return 1
-  awk -v cutoff="$cutoff" '$1 ~ /^[0-9]+$/ && $1 > cutoff { print $1 }' "$rows" > "$DRAIN_TMP" || return 1
+  awk -F '\t' -v cutoff="$cutoff" -v handled_dir="$STATE/inbox/handled" '
+    FNR == NR {
+      if ($1 ~ /^[0-9]+$/) owned[$1] = 1
+      next
+    }
+    NF >= 5 && $2 ~ /^[0-9]+$/ && ($2 in owned) && $2 <= cutoff \
+      && $3 == "check" && $4 ~ /^inbox:/ {
+      path = handled_dir "/" substr($4, 7) ".note"
+      rc = (getline line < path)
+      if (rc >= 0) close(path)
+      else pending[$2] = 1
+    }
+    END {
+      for (seq in owned) if (seq > cutoff || seq in pending) print seq
+    }
+  ' "$rows" "$FM_WAKE_QUEUE" | LC_ALL=C sort -n > "$DRAIN_TMP" || return 1
   write_rows_file_locked "$rows" "$DRAIN_TMP" || return 1
   DRAIN_TMP=
 }
@@ -1088,8 +1103,14 @@ if [ -n "$ACK_THROUGH" ]; then
     # Delete a row only when its sequence is <= cutoff AND it is named in the
     # extension's eligible snapshot; every other row - including one whose
     # sequence is below cutoff but not in the snapshot - is kept untouched.
-    awk -F '\t' -v cutoff="$ACK_THROUGH" -v seqs="$ELIGIBLE_ROWS_FILE" '
+    awk -F '\t' -v cutoff="$ACK_THROUGH" -v seqs="$ELIGIBLE_ROWS_FILE" -v handled_dir="$STATE/inbox/handled" '
       BEGIN { while ((getline line < seqs) > 0) if (line ~ /^[0-9]+$/) keep[line] = 1 }
+      NF >= 5 && $2 ~ /^[0-9]+$/ && $2 <= cutoff && ($2 in keep) && $3 == "check" && $4 ~ /^inbox:/ {
+        path = handled_dir "/" substr($4, 7) ".note"
+        rc = (getline line < path)
+        if (rc < 0) { print; next }
+        close(path)
+      }
       NF < 5 || $2 !~ /^[0-9]+$/ || $2 > cutoff || !($2 in keep) { print }
     ' "$FM_WAKE_QUEUE" > "$DRAIN_TMP" || exit 1
     fm_wake_commit_secondmate_stall_receipts_through "$ACK_THROUGH" "$ELIGIBLE_ROWS_FILE" || {
@@ -1097,8 +1118,14 @@ if [ -n "$ACK_THROUGH" ]; then
       exit 1
     }
   else
-    awk -F '\t' -v cutoff="$ACK_THROUGH" -v seqs="$MAIN_ROWS_FILE" '
+    awk -F '\t' -v cutoff="$ACK_THROUGH" -v seqs="$MAIN_ROWS_FILE" -v handled_dir="$STATE/inbox/handled" '
       BEGIN { while ((getline line < seqs) > 0) owned[line]=1 }
+      NF >= 5 && $2 ~ /^[0-9]+$/ && $2 <= cutoff && ($2 in owned) && $3 == "check" && $4 ~ /^inbox:/ {
+        path = handled_dir "/" substr($4, 7) ".note"
+        rc = (getline line < path)
+        if (rc < 0) { print; next }
+        close(path)
+      }
       NF < 5 || $2 !~ /^[0-9]+$/ || $2 > cutoff || !($2 in owned) { print }
     ' "$FM_WAKE_QUEUE" > "$DRAIN_TMP" || exit 1
     fm_wake_commit_secondmate_stall_receipts_through "$ACK_THROUGH" "$MAIN_ROWS_FILE" || {

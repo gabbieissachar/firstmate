@@ -186,6 +186,8 @@ test_spawn_wires_gauge_for_crewmate_and_secondmate() {
   settings="$wt/.claude/settings.local.json"
   jq -e '.hooks.Stop[0].hooks[1].async == true' "$settings" >/dev/null \
     || fail "crewmate Stop lacks the background gauge step after the busy hook: $(cat "$settings")"
+  jq -e '.hooks.Stop[0].hooks[2].asyncRewake == true' "$settings" >/dev/null \
+    || fail "crewmate Stop lacks the async task-inbox rewake step: $(cat "$settings")"
   cmd=$(jq -r '.statusLine.command' "$settings")
   out=$(printf '%s' "$STATUS_FULL" | sh -c "$cmd")
   [ "$out" = 'Opus | ctx: 32% used' ] || fail "crewmate statusLine display wrong: '$out'"
@@ -209,8 +211,8 @@ test_spawn_wires_gauge_for_crewmate_and_secondmate() {
     || fail "secondmate spawn failed: $out"
   state="$primary/state"
   settings="$state/sm-gauge.claude-settings.json"
-  jq -e '(.hooks.Stop | length) == 1 and (.hooks.Stop[0].hooks | length) == 1 and .hooks.Stop[0].hooks[0].async == true' \
-    "$settings" >/dev/null || fail "secondmate settings must carry only the gauge Stop step: $(cat "$settings")"
+  jq -e '(.hooks.Stop | length) == 1 and (.hooks.Stop[0].hooks | length) == 2 and .hooks.Stop[0].hooks[0].async == true and .hooks.Stop[0].hooks[1].asyncRewake == true' \
+    "$settings" >/dev/null || fail "secondmate settings must carry the gauge and task-inbox rewake Stop steps: $(cat "$settings")"
   cmd=$(jq -r '.statusLine.command' "$settings")
   printf '%s' "$STATUS_FULL" | sh -c "$cmd" >/dev/null
   assert_present "$state/ctx/sess-a.json" "secondmate statusLine did not record into the parent home"

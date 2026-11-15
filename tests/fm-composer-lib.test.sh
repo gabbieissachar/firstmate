@@ -1100,7 +1100,7 @@ test_matrix_claude_titled_top_rule() {
   # read as a lower unmatched separator, and a visibly empty composer read
   # `unknown` on every cursorless backend, refusing steers, exit, and relaunch.
   local rule title top bottom footer screen ansi typed claude_idle
-  local scrollback short nonascii flush blank
+  local scrollback short nonascii flush blank wrapped2 wrapped3 out
   claude_idle=$(printf 'claude\tidle')
   rule='────────────────────────────────────────────────────────────'
   title=' Firstmate operational input 1790546042 '
@@ -1122,6 +1122,16 @@ test_matrix_claude_titled_top_rule() {
   assert_screen "titled claude typed on zellij" pending "$CAPS_STYLED_NOID" "$typed"
   assert_screen "titled claude typed on tmux" pending "$CAPS_TMUX" "$typed" 1 probe-absent
   assert_screen "titled claude typed on plain backends" unknown "$CAPS_PLAIN" "$typed"
+  wrapped2="$top"$'\n❯ first wrapped line\nsecond wrapped line\n'"$bottom"
+  assert_screen "wrapped titled claude draft on herdr" pending "$CAPS_STYLED" "$wrapped2"
+  out=$(fm_composer_extract_selected_content "$CAPS_STYLED" "$wrapped2")
+  [ "$out" = 'first wrapped line second wrapped line' ] \
+    || fail "a two-row titled draft should extract both wrapped rows, got '$out'"
+  wrapped3="$top"$'\n❯ first wrapped line\nsecond wrapped line\nthird wrapped line\n'"$bottom"
+  assert_screen "three-row wrapped titled claude draft on herdr" pending "$CAPS_STYLED" "$wrapped3"
+  out=$(fm_composer_extract_selected_content "$CAPS_STYLED" "$wrapped3")
+  [ "$out" = 'first wrapped line second wrapped line third wrapped line' ] \
+    || fail "a three-row titled draft should extract all wrapped rows, got '$out'"
   # The staleness rule still holds: a titled sandwich stranded in scrollback,
   # with transcript rows between it and a lower unmatched rule, stays unknown.
   scrollback="$top"$'\n❯'"$NBSP"$'\n'"$bottom"$'\nlater transcript output\n'"$bottom"$'\nmore output'
