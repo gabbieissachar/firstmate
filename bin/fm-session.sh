@@ -795,10 +795,10 @@ wake_registered_name() {  # <session-id>
 #     bound to another session id (/clear and a label-derived re-register both
 #     end up here), and it has no unanswered request;
 #   - a newer waiter took the claim (a resumed session in a new process);
-#   - it has waited FM_SESSION_WAKE_MAX_SECONDS (default 28500, a little under
-#     the 28800 s hook timeout the installer writes: Claude drops the rewake
-#     of a hook it timed out itself, docs/verification/supervision.md). The next
-#     turn of the session arms a new one.
+#   - it has waited FM_SESSION_WAKE_MAX_SECONDS (default 604700, a little under
+#     the 604800 s, seven-day hook timeout the installer writes: Claude drops the
+#     rewake of a hook it timed out itself, docs/verification/supervision.md). The
+#     next turn of the session arms a new one.
 # A request or answer already shown never wakes a session again, so a rewake
 # cannot loop; two sessions only keep each other awake by sending new requests.
 cmd_wake() {
@@ -828,8 +828,8 @@ cmd_wake() {
   fm_session_pid_alive "$hpid" || exit 0
   tick=${FM_SESSION_WAKE_POLL_SECONDS:-2}
   case "$tick" in ''|*[!0-9]*|0) tick=2 ;; esac
-  max=${FM_SESSION_WAKE_MAX_SECONDS:-28500}
-  case "$max" in ''|*[!0-9]*) max=28500 ;; esac
+  max=${FM_SESSION_WAKE_MAX_SECONDS:-604700}
+  case "$max" in ''|*[!0-9]*) max=604700 ;; esac
   ident=$(fm_session_process_identity "$$")
   entry="$$ $hpid $ident"
   claim_wake "$session_id" "$hpid" "$entry" || exit 0

@@ -256,13 +256,17 @@ sender_ledger_home() {
 json_status_from_meta() {
   local meta=$1 json_mode=$2 status_value=${3:-unread} reply_override_set=0 reply_override=
   local reply_file='' rc
+  local notice=''
   if [ "$#" -ge 4 ]; then
     reply_override_set=1
     reply_override=$4
     reply_file=$(mktemp "${TMPDIR:-/tmp}/fm-ask-reply.XXXXXX") || return 1
     printf '%s' "$reply_override" > "$reply_file" || { rm -f "$reply_file"; return 1; }
   fi
-  if python3 - "$meta" "$json_mode" "$status_value" "$reply_override_set" "$reply_file" <<'PY'
+  if [ "$#" -ge 5 ]; then
+    notice=$5
+  fi
+  if python3 - "$meta" "$json_mode" "$status_value" "$reply_override_set" "$reply_file" "$notice" <<'PY'
 import json, sys
 from pathlib import Path
 meta = {}
@@ -271,6 +275,7 @@ for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").spli
         key, value = line.split("=", 1)
         meta[key] = value
 reply = Path(sys.argv[5]).read_text(encoding="utf-8", errors="replace") if sys.argv[4] == "1" else meta.get("reply")
+notice = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else None
 result = {
     "schema": "fm-ask-status.v2",
     "request_id": meta.get("request_id"),
@@ -283,12 +288,15 @@ result = {
     "record": meta.get("target_record") or None,
     "note_id": meta.get("target_note_id") or None,
     "reply": reply or None,
+    "notice": notice,
 }
 if sys.argv[2] == "1":
     print(json.dumps(result, separators=(",", ":")))
 else:
     target = result["target"].get("role") or "unknown"
     print("%s %s target=%s" % (result["outcome"], result["request_id"], target))
+    if result["notice"]:
+        print("notice: " + result["notice"])
     if result["reply"]:
         print("reply: " + result["reply"])
 PY
@@ -299,6 +307,18 @@ PY
   fi
   [ -z "$reply_file" ] || rm -f "$reply_file"
   return "$rc"
+}
+
+session_wake_notice() {  # <registry> <name>
+  local registry=$1 name=$2 meta pid session_id
+  meta=$(fm_session_meta_path "$registry" "$name")
+  [ -f "$meta" ] || return 1
+  pid=$(fm_session_meta_get "$meta" pid)
+  fm_session_pid_alive "$pid" || return 1
+  session_id=$(fm_session_meta_get "$meta" session_id)
+  fm_session_wake_armed "$registry" "$session_id" && return 1
+  printf "session %s has no armed wake waiter; this request will not wake it. Type in the tab registered as '%s' to start its next turn." \
+    "$name" "$name"
 }
 
 find_reply_in_home() {
@@ -327,6 +347,7 @@ find_reply_in_home() {
 
 status_json() {
   local id=$1 json_mode=$2 sender_home path status_value=unread reply reply_override_set=0 reply_override=
+  local notice=''
   sender_home=$(sender_ledger_home)
   path=$(ledger_path "$sender_home" "$id")
   [ -f "$path" ] || die "no request ledger for $id at $path"
@@ -381,6 +402,9 @@ for row in (data.get("pending", []) + data.get("handled", [])):
       if [ "$status_value" != unread ]; then
         fm_session_awaiting_done "$state_dir" "$(fm_session_current_session_id)" "$id"
       fi
+      if [ "$status_value" = unread ]; then
+        notice=$(session_wake_notice "$state_dir" "$(meta_value "$path" target_role)" 2>/dev/null || true)
+      fi
       ;;
     child)
       local record state_dir task_id alternate_id
@@ -403,9 +427,9 @@ for row in (data.get("pending", []) + data.get("handled", [])):
       ;;
   esac
   if [ "$reply_override_set" -eq 1 ]; then
-    json_status_from_meta "$path" "$json_mode" "$status_value" "$reply_override"
+    json_status_from_meta "$path" "$json_mode" "$status_value" "$reply_override" "$notice"
   else
-    json_status_from_meta "$path" "$json_mode" "$status_value"
+    json_status_from_meta "$path" "$json_mode" "$status_value" '' "$notice"
   fi
 }
 
@@ -457,8 +481,9 @@ cmd_wait() {
 send_request() {
   local target_role=$1 request_id=$2 wait_seconds=$3 json_mode=$4 body=$5
   local target_json target_line target_kind resolved_role target_home target_state target_task target_leader target_meta target_can
+  local target_session_id='' wake_armed_before=0
   local sender_line sender_kind sender_ref sender_home sender_state sender_task sender_leader _sender_meta _sender_can
-  local ledger path existing outcome=delivered target_note_id='' target_record='' ring_rc=0 ring_status=not-applicable
+  local ledger path existing outcome=delivered target_note_id='' target_record='' ring_rc=0 ring_status=not-applicable wake_notice=''
   local target_copy_id target_copy_note_id='' sender_copy_id copy_rc=0 copy_json=''
   local -a note_args copy_args
 
@@ -511,6 +536,10 @@ send_request() {
     child|session)
       local request_body
       [ "$target_kind" != session ] || target_home=$target_state
+      if [ "$target_kind" = session ] && [ "$target_can" = true ]; then
+        target_session_id=$(fm_session_meta_get "$(fm_session_meta_path "$target_state" "$resolved_role")" session_id)
+        fm_session_wake_armed "$target_state" "$target_session_id" && wake_armed_before=1
+      fi
       request_body=$(printf 'fm-ask request-id=%s\nfrom-kind=%s\nfrom-ref=%s\nreply-home=%s\n--\n%s' \
         "$request_id" "$sender_kind" "$sender_ref" "${sender_home:--}" "$body")
       target_record=$(fm_task_inbox_write "$target_state" "$target_task" "$request_body") || die "could not write target task inbox"
@@ -576,11 +605,11 @@ send_request() {
       "$resolved_role" >&2
   elif [ "$target_kind" = session ]; then
     # A running Claude session with the wake hook has a waiter armed for it.
-    if fm_session_wake_armed "$target_state" "$(fm_session_meta_get "$(fm_session_meta_path "$target_state" "$resolved_role")" session_id)"; then
+    if [ "$wake_armed_before" -eq 1 ] || fm_session_wake_armed "$target_state" "$target_session_id"; then
       printf 'fm-ask: session %s is idle and listening; it wakes by itself to read this\n' "$resolved_role" >&2
     else
-      printf 'fm-ask: session %s is running but nothing will wake it; it sees the request at the start of its next turn\n' \
-        "$resolved_role" >&2
+      wake_notice=$(session_wake_notice "$target_state" "$resolved_role" 2>/dev/null || true)
+      [ -z "$wake_notice" ] || printf 'fm-ask: %s\n' "$wake_notice" >&2
     fi
   fi
 
@@ -593,7 +622,7 @@ send_request() {
     return $?
   fi
   if [ "$json_mode" -eq 1 ]; then
-    json_status_from_meta "$path" 1 "$outcome"
+    json_status_from_meta "$path" 1 "$outcome" '' "$wake_notice"
   else
     printf '%s %s target=%s\n' "$outcome" "$request_id" "$resolved_role"
   fi

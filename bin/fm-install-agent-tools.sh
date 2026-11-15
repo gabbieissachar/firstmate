@@ -85,8 +85,9 @@ link_owned "$LOCAL_BIN/fm-sendmessage-guard.sh" "$SOURCE_ROOT/bin/fm-sendmessage
 #   - fm-session hook --claude (UserPromptSubmit): shows a registered plain
 #     session its fm-ask requests and the answers to requests it sent;
 #   - fm-session hook --claude-wake (Stop, asyncRewake): starts a turn in an idle
-#     session when one of those lands. Its timeout is 28800 s, the value the
-#     primary auto-arm hook uses; the hook ends itself a little before it.
+#     session when one of those lands. Its timeout is 604800 s (seven days), and
+#     the hook ends itself a little before it. The primary auto-arm hook keeps
+#     its separate 28800 s timeout.
 guard_hook="$LOCAL_BIN/fm-sendmessage-guard.sh --claude"
 session_hook="$LOCAL_BIN/fm-session hook --claude"
 wake_hook="$LOCAL_BIN/fm-session hook --claude-wake"
@@ -101,7 +102,7 @@ JQ_HOOKS='
   | .hooks.Stop = (.hooks.Stop // [])
   | add_event("PreToolUse"; "SendMessage"; {type: "command", command: $guard})
   | add_event("UserPromptSubmit"; ""; {type: "command", command: $session})
-  | add_event("Stop"; ""; {type: "command", command: $wake, asyncRewake: true, timeout: 28800})
+  | add_event("Stop"; ""; {type: "command", command: $wake, asyncRewake: true, timeout: 604800})
 '
 for i in "${!settings_list[@]}"; do
   settings=${settings_list[$i]}

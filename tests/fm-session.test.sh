@@ -230,6 +230,37 @@ test_queued_when_not_running_and_replay_is_idempotent() {
   pass "a request to a stopped session is queued once and seen on its next turn"
 }
 
+test_missing_waiter_warns_in_send_and_status() {
+  setup_case
+  start_sleeper
+  as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register recv >/dev/null 2>&1
+  start_waiter sess-recv "$SLEEPER_PID" env FM_SESSION_WAKE_MAX_SECONDS=2
+  base=$WAKE_BASE
+  waiter_ended "$base" 6 || fail "the short waiter did not expire"
+  expect_code 0 "$(cat "$base.rc")" "an expired waiter ends quietly"
+  assert_contains "$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" list)" \
+    "recv harness=claude" "the registered session stays visible"
+  assert_contains "$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" list)" \
+    "wake=none" "the expired waiter is visible as unarmed"
+  set +e
+  out=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" recv --request-id req-no-wake -- 'please answer' 2>&1)
+  rc=$?
+  set -e
+  expect_code 0 "$rc" "a request with no waiter keeps its success exit code"
+  assert_contains "$out" "delivered req-no-wake" "the durable delivery result remains"
+  assert_contains "$out" "this request will not wake it" "delivery warns that no waiter is armed"
+  assert_contains "$out" "tab registered as 'recv'" "delivery names the tab to type in"
+  status=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" status req-no-wake 2>&1)
+  assert_contains "$status" "pending req-no-wake" "status remains pending until the request is read"
+  assert_contains "$status" "this request will not wake it" "status repeats the no-waiter warning"
+  assert_contains "$status" "tab registered as 'recv'" "status names the tab to type in"
+  status_json=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" status req-no-wake --json 2>/dev/null)
+  assert_contains "$status_json" '"notice":"session recv has no armed wake waiter' \
+    "JSON status carries the no-waiter notice"
+  stop_sleeper
+  pass "fm-ask names an unarmed registered session in delivery and status output"
+}
+
 test_registered_sender_uses_its_name_and_ack_closes_a_request() {
   setup_case
   start_sleeper
@@ -795,6 +826,7 @@ fm_test_run \
   test_dead_holder_can_be_replaced_and_unknown_stays_unknown \
   test_request_hook_reply_and_status \
   test_queued_when_not_running_and_replay_is_idempotent \
+  test_missing_waiter_warns_in_send_and_status \
   test_registered_sender_uses_its_name_and_ack_closes_a_request \
   test_hook_is_silent_and_harmless_elsewhere \
   test_fleet_requests_still_use_their_own_paths \

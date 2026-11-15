@@ -532,6 +532,15 @@ The timeout hook trapped `TERM`, backgrounded `sleep 300`, waited, and on `TERM`
 | Control, exit 2 before the timeout | started +2, exited 2 at +12 | `Stop hook feedback` followed by the requested reply |
 | Timeout, exit 2 from the `TERM` handler | started +2, `TERM` and exit 2 at +32 | no `Stop hook feedback` and no reply, still idle at +111 |
 
+### Plain-session wake timeout, 2026-11-16
+
+The official [Claude Code hooks reference](https://code.claude.com/docs/en/hooks) documents a configurable `timeout`, with a 30-second `UserPromptSubmit` default and a 600-second default for most other events, but it does not state an upper bound.
+No official maximum is documented, so the seven-day value is a long-lived chosen setting rather than a vendor-verified limit.
+The plain-session installer now sets the `fm-session hook --claude-wake` asynchronous `Stop` hook to `timeout: 604800` seconds, and `bin/fm-session.sh` ends its waiter at `604700` seconds.
+The tracked primary supervision hook remains at its separate `timeout: 28800` seconds setting.
+The required interactive Claude Code 2.1.325 overnight proof did not start because an isolated scratch configuration had no authentication token.
+The real `HOME` trust prompt was not accepted, no hooks were installed into a real Claude configuration, and no overnight result is claimed.
+
 ## Watcher continuity
 
 The cross-harness evidence combines the 2026-07-17 live pass with Claude's replacement Stop-owned path revalidated on 2026-09-21, all against isolated project and home state.

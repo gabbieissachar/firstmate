@@ -39,7 +39,7 @@ test_installer_converges_links_settings_and_profile() {
     ([.hooks.UserPromptSubmit[] | .hooks[] | select(.command == $command)] | length) == 1
   ' "$FAKE_HOME/.claude/settings.json" >/dev/null || fail "the session hook must be installed exactly once"
   jq -e --arg command "$FAKE_HOME/.local/bin/fm-session hook --claude-wake" '
-    ([.hooks.Stop[] | .hooks[] | select(.command == $command and .asyncRewake == true and .timeout == 28800)] | length) == 1
+    ([.hooks.Stop[] | .hooks[] | select(.command == $command and .asyncRewake == true and .timeout == 604800)] | length) == 1
   ' "$FAKE_HOME/.claude/settings.json" >/dev/null || fail "the wake hook must be installed exactly once as a background Stop hook"
   # shellcheck disable=SC2016
   assert_grep 'export PATH="$HOME/.local/bin:$PATH"' "$PROFILE" "profile must expose the installed commands"
