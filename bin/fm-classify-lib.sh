@@ -1808,21 +1808,21 @@ status_signature_decode() {  # <r1:hex>
 # shellcheck disable=SC2034 # Read by bin/fm-wake-lib.sh after each diff.
 STATUS_SIGNATURE_DIFF=
 status_signature_diff() {  # <old-signature> <new-signature>
-  local -a old new
+  local -a was_parts is_parts
   local names=(size ident path_state link_target access kind) i out=
   STATUS_SIGNATURE_DIFF=
   if ! status_signature_decode "$1"; then
     case "$1" in unverifiable) STATUS_SIGNATURE_DIFF='reported-unverifiable' ;; *) STATUS_SIGNATURE_DIFF='reported-unparseable' ;; esac
     return 0
   fi
-  old=("${STATUS_SIGNATURE_PARTS[@]}")
+  was_parts=("${STATUS_SIGNATURE_PARTS[@]}")
   if ! status_signature_decode "$2"; then
     STATUS_SIGNATURE_DIFF='current-unparseable'
     return 0
   fi
-  new=("${STATUS_SIGNATURE_PARTS[@]}")
+  is_parts=("${STATUS_SIGNATURE_PARTS[@]}")
   for i in "${!names[@]}"; do
-    [ "${old[$i]}" = "${new[$i]}" ] || out="${out:+$out,}${names[$i]}"
+    [ "${was_parts[$i]}" = "${is_parts[$i]}" ] || out="${out:+$out,}${names[$i]}"
   done
   # shellcheck disable=SC2034 # Read by bin/fm-wake-lib.sh after each diff.
   STATUS_SIGNATURE_DIFF=${out:-none}

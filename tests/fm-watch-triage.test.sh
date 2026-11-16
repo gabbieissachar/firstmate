@@ -549,6 +549,7 @@ test_signal_crew_provably_working_absorbs_a_captain_driven_idle_crew() {
   export FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh"
   export FM_FAKE_CREW_STATE_d='state: working · source: status-log · working: waiting on a reply'
   export FM_FAKE_CREW_STATE_p='state: working · source: status-log · working: waiting on a reply'
+  # shellcheck disable=SC2034 # Read by signal_crew_provably_working (bin/fm-classify-lib.sh).
   STATE="$state"
   signal_crew_provably_working "$state/d.turn-ended" \
     || fail "a marked idle crew's bare turn-end was not benign"
