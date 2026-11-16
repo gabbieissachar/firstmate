@@ -662,8 +662,6 @@ fm_lock_discard_owner() {
   rmdir "$ownerdir" 2>/dev/null || true
 }
 
-# Discard only this caller's unpublished staging directories. A foreign
-# acquirer uses a different scope; a published owner remains lock evidence.
 # Remove the staged lock-owner directories a killed process left behind. A lock
 # is a symlink to its owner directory (<lock>.owner.<random>), and a process killed
 # between staging the directory and linking it, or after the lock was reclaimed
@@ -691,6 +689,8 @@ fm_lock_sweep_leaked_owners() {  # <state-dir> <min-age-secs> <max-removals>
   printf '%s' "$removed"
 }
 
+# Discard only this caller's unpublished staging directories. A foreign
+# acquirer uses a different scope; a published owner remains lock evidence.
 fm_lock_discard_staged_owners() {
   local lockdir=$1 scope=$2 mypid=$3 owner pid
   for owner in "$lockdir.owner.$scope."*; do
