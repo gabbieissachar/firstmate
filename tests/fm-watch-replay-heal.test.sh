@@ -11,6 +11,9 @@
 # unreadable file and a symlink must still report. Every case here uses real
 # files and the real library, never a stub of the signature.
 set -u
+# The scripts handed to in_wake_lib are single-quoted on purpose: they expand in
+# the shell that sources the library, not in this one.
+# shellcheck disable=SC2016
 
 # shellcheck source=tests/watch-triage-helpers.sh
 . "$(dirname "${BASH_SOURCE[0]}")/watch-triage-helpers.sh"

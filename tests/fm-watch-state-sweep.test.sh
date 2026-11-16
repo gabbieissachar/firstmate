@@ -8,6 +8,8 @@
 # live lock owner or a live window's marker, so every case here pairs what goes
 # with what must stay.
 set -u
+# The sweep script handed to bash -c is single-quoted on purpose.
+# shellcheck disable=SC2016
 
 # shellcheck source=tests/watch-triage-helpers.sh
 . "$(dirname "${BASH_SOURCE[0]}")/watch-triage-helpers.sh"
@@ -93,7 +95,7 @@ test_the_sweep_removes_only_what_is_dead() {
   local dir state name
   dir=$(sweep_case sweep-dead); state="$dir/state"
   run_sweep "$dir"
-  for name in .meta-leak.lock.owner.AAAAAA; do assert_gone "$state/$name" "a leaked lock-owner directory must be swept"; done
+  assert_gone "$state/.meta-leak.lock.owner.AAAAAA" "a leaked lock-owner directory must be swept"
   assert_present "$state/.meta-live.lock.owner.BBBBBB" "an owner directory a live lock points at must stay"
   assert_present "$state/.meta-live.lock" "a live lock must stay"
   assert_present "$state/.meta-alive.lock.owner.CCCCCC" "an unlinked owner directory with a live pid must stay"

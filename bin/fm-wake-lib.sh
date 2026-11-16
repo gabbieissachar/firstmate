@@ -3065,6 +3065,7 @@ fm_wake_signal_reported_current() {  # <state> <file>
 # leaves one note in FM_WAKE_SIGNAL_REPLAY_NOTE for the watcher's triage log. A
 # real append, a replaced file (identity moved), an unreadable file, a symlink
 # and a non-regular file never heal, so they still report exactly as before.
+# shellcheck disable=SC2034 # Read by bin/fm-watch.sh after fm_wake_signal_seen_current.
 FM_WAKE_SIGNAL_REPLAY_NOTE=
 fm_wake_signal_replay_heal() {  # <state> <status-file>
   local state=$1 f=$2 marker raw size ident cur_sig why cursor
@@ -3085,7 +3086,7 @@ fm_wake_signal_replay_heal() {  # <state> <status-file>
   else
     cursor=$(status_presentation_cursor_offset "$f") || return 1
     [ "$cursor" = "$size" ] || return 1
-    if [ -e "$marker" ]; then why=marker-unparseable; else why=marker-absent; fi
+    if [ -e "$marker" ]; then why='marker-unparseable'; else why='marker-absent'; fi
   fi
   status_presentation_marker_commit "$marker" "$f" "$size" "$ident" || return 1
   FM_WAKE_SIGNAL_REPLAY_NOTE="replay healed with no new bytes: differing=$why"
