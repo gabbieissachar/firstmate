@@ -49,6 +49,7 @@ print(value)' "$@"
 }
 
 setup_fleet() {
+  unset FM_MAIN_HOME
   FLEET_SEQ=$((FLEET_SEQ + 1))
   FLEET_DIR="$TMP_ROOT/fleet-$FLEET_SEQ"
   ROOT_HOME=$(make_home root)
@@ -146,6 +147,47 @@ test_child_routing_and_both_leader_copies() {
   pass "child-to-child requests reach the child and both leaders"
 }
 
+test_failed_peer_ring_still_records_successfully() {
+  local fakebin out rc
+  setup_fleet
+  fakebin="$TMP_ROOT/ring-fail/bin"
+  mkdir -p "$fakebin"
+  cat > "$fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+set -u
+case "${1:-}" in
+  list-windows)
+    printf '%s\n' 'win'
+    ;;
+  display-message)
+    case "$*" in
+      *pane_current_command*) printf '%s\n' 'claude' ;;
+      *pane_tty*) ;;
+      *) ;;
+    esac
+    ;;
+  capture-pane)
+    ;;
+  send-keys)
+    exit 1
+    ;;
+esac
+SH
+  chmod +x "$fakebin/tmux"
+  printf 'kind=ship\nwindow=ring-session:win\nbackend=tmux\nhome=%s\n' "$B_HOME/task-worktree" > "$B_HOME/state/task-b.meta"
+  set +e
+  out=$(PATH="$fakebin:$PATH" FM_HOME="$A_HOME/task-worktree" FM_TASK_ID=task-a \
+    FM_TASK_INBOX="$A_HOME/state/task-a.inbox" "$ROOT_BIN/fm-ask.sh" fm-task-b \
+    --request-id ring-fail --json -- 'ring this peer' 2>&1)
+  rc=$?
+  set -e
+  expect_code 0 "$rc" "a failed peer ring still exits successfully after recording"
+  assert_contains "$out" '"outcome":"recorded"' "a failed peer ring reports recorded"
+  assert_contains "$out" '"ring_status":"failed"' "a failed peer ring is visible in status"
+  assert_present "$B_HOME/state/task-b.inbox/001.msg" "a failed peer ring leaves the durable child record"
+  pass "a failed peer ring records the request and keeps fm-ask successful"
+}
+
 test_leader_to_child_and_child_to_leader() {
   setup_fleet
   unset FM_TASK_ID FM_TASK_INBOX
@@ -236,6 +278,7 @@ fm_test_run \
   test_who_refuses_duplicate_labels \
   test_leader_request_reply_and_replay \
   test_child_routing_and_both_leader_copies \
+  test_failed_peer_ring_still_records_successfully \
   test_leader_to_child_and_child_to_leader \
   test_secondmate_sender_uses_leader_label \
   test_unavailable_child_can_be_handled_after_start \

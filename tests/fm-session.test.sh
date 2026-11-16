@@ -173,7 +173,7 @@ test_request_hook_reply_and_status() {
   start_sleeper
   as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register recv >/dev/null 2>&1
   out=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" recv --request-id req-1 -- 'what is two plus two' 2>/dev/null)
-  assert_contains "$out" "delivered req-1" "a running session receives the request"
+  assert_contains "$out" "recorded req-1" "a running session receives the request"
   record=$(find "$REG/recv.inbox" -maxdepth 1 -name '*.msg' -print -quit)
   assert_present "$record" "the request is a durable record in the session inbox"
   assert_grep 'from-kind=session' "$record" "the record names a session sender"
@@ -205,7 +205,7 @@ test_request_hook_reply_and_status() {
   pass "a request reaches the session hook, and the reply returns through fm-ask status"
 }
 
-test_queued_when_not_running_and_replay_is_idempotent() {
+test_recorded_when_not_running_and_replay_is_idempotent() {
   setup_case
   start_sleeper
   as_session sess-recv "$(dead_pid)" -- "$ROOT_BIN/fm-session.sh" register recv >/dev/null 2>&1
@@ -213,21 +213,21 @@ test_queued_when_not_running_and_replay_is_idempotent() {
   out=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" recv --request-id req-q -- 'when you are back' 2>&1)
   rc=$?
   set -e
-  expect_code 3 "$rc" "a stopped session queues the request"
-  assert_contains "$out" "queued req-q" "the outcome says queued"
+  expect_code 0 "$rc" "a stopped session records the request successfully"
+  assert_contains "$out" "recorded req-q" "the outcome says recorded"
   assert_contains "$out" "next turn" "the sender is told when the request will be seen"
   set +e
   as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" recv --request-id req-q -- 'when you are back' >/dev/null 2>&1
   rc=$?
   set -e
-  expect_code 3 "$rc" "a replayed queued request keeps its queued result"
+  expect_code 0 "$rc" "a replayed recorded request keeps its successful result"
   assert_equals 1 "$(find "$REG/recv.inbox" -maxdepth 1 -name '*.msg' | wc -l | tr -d ' ')" "replay writes one record"
   # The resumed session runs in a new process; its hook keeps the recorded pid current.
   assert_contains "$(hook_context sess-recv)" "when you are back" "the next turn shows the queued request"
   who=$(as_session sess-x "$SLEEPER_PID" -- "$ROOT_BIN/fm-who.sh" --json recv 2>/dev/null)
   assert_equals True "$(printf '%s' "$who" | json_get can_receive)" "the hook refreshed the recorded process"
   stop_sleeper
-  pass "a request to a stopped session is queued once and seen on its next turn"
+  pass "a request to a stopped session is recorded once and seen on its next turn"
 }
 
 test_missing_waiter_warns_in_send_and_status() {
@@ -247,7 +247,7 @@ test_missing_waiter_warns_in_send_and_status() {
   rc=$?
   set -e
   expect_code 0 "$rc" "a request with no waiter keeps its success exit code"
-  assert_contains "$out" "delivered req-no-wake" "the durable delivery result remains"
+  assert_contains "$out" "recorded req-no-wake" "the durable delivery result remains"
   assert_contains "$out" "this request will not wake it" "delivery warns that no waiter is armed"
   assert_contains "$out" "tab registered as 'recv'" "delivery names the tab to type in"
   status=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" status req-no-wake 2>&1)
@@ -309,7 +309,7 @@ test_fleet_requests_still_use_their_own_paths() {
   as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" leader-a --request-id req-l -- 'to a leader' >/dev/null 2>&1
   rc=$?
   set -e
-  expect_code 3 "$rc" "a stopped leader still queues the request"
+  expect_code 0 "$rc" "a stopped leader records the request successfully"
   note=$(find "$home_a/state/inbox" -maxdepth 1 -name '*.note' -print -quit)
   assert_grep 'from_kind=session' "$note" "a session sender is recorded as a session"
   assert_grep 'from_ref=sender' "$note" "a leader sees the registered session name"
@@ -825,7 +825,7 @@ fm_test_run \
   test_register_names_and_refusals \
   test_dead_holder_can_be_replaced_and_unknown_stays_unknown \
   test_request_hook_reply_and_status \
-  test_queued_when_not_running_and_replay_is_idempotent \
+  test_recorded_when_not_running_and_replay_is_idempotent \
   test_missing_waiter_warns_in_send_and_status \
   test_registered_sender_uses_its_name_and_ack_closes_a_request \
   test_hook_is_silent_and_harmless_elsewhere \
