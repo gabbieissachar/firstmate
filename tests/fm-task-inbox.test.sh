@@ -1371,6 +1371,68 @@ test_watcher_dead_pane_ignores_stale_busy_state() {
   pass "watcher: dead-pane recovery overrides stale busy state"
 }
 
+# The watcher's "agent has exited" stale rests on an agent state sampled before
+# the ring attempt, and a slow iteration puts seconds to minutes between that
+# sample and the wake. A worker relaunched or recovered in between made the wake
+# false. The probe drives inbox_steer_check through the production watcher
+# functions with only the backend's agent-state read faked, so each case decides
+# what the first (dead) and the re-read at emission see.
+recheck_probe() {  # <case-dir> <dead-samples> [<record-acked-at-the-recheck>]
+  PATH="$1/fakebin:$PATH" FM_STATE_OVERRIDE="$1/state" FM_SEND_LOG="$1/send.log" \
+    FM_FAKE_TMUX_CAPTURE="$(idle_capture "$1")" FM_TASK_INBOX_GRACE_SECS=1 \
+    FM_TEST_DEAD_SAMPLES="$2" FM_TEST_ACK_AT_RECHECK="${3:-}" FM_TEST_SAMPLES="$1/agent-samples" \
+    bash -c '. "$1"
+      : > "$FM_TEST_SAMPLES"
+      # The state read runs inside command substitutions, so the count lives in
+      # a file, not a shell variable.
+      fm_backend_agent_state() {
+        printf x >> "$FM_TEST_SAMPLES"
+        samples=$(wc -c < "$FM_TEST_SAMPLES" | tr -d "[:space:]")
+        if [ "$samples" -eq 2 ] && [ -n "$FM_TEST_ACK_AT_RECHECK" ]; then
+          mv "$FM_TEST_ACK_AT_RECHECK" "${FM_TEST_ACK_AT_RECHECK%/*}/handled/"
+        fi
+        if [ "$samples" -le "$FM_TEST_DEAD_SAMPLES" ]; then printf dead; else printf alive; fi
+      }
+      inbox_steer_check sess:fm-t1 t1' _ "$WATCH" >/dev/null 2>&1
+}
+
+test_watcher_drops_the_unavailable_wake_when_the_worker_is_back() {
+  local dir state rec
+  dir=$(setup_watch_case recheck-back); state="$dir/state"
+  rec=$(inbox_lib "$state" fm_task_inbox_write "$state" t1 "please continue")
+  age_path "$rec"
+  recheck_probe "$dir" 1
+  [ ! -s "$state/.wake-queue" ] \
+    || fail "a worker that was back at emission still got an unavailable-worker stale:"$'\n'"$(cat "$state/.wake-queue")"
+  [ ! -e "$state/t1.inbox/.escalated" ] || fail "the dropped wake still wrote the escalation marker"
+  [ -f "$rec" ] || fail "the durable record must survive a dropped wake"
+  grep -F "absorbed unavailable-worker stale" "$state/.watch-triage.log" >/dev/null \
+    || fail "the dropped unavailable-worker wake was not logged:"$'\n'"$(cat "$state/.watch-triage.log" 2>/dev/null)"
+  # The control: the agent still dead at emission wakes exactly as before.
+  dir=$(setup_watch_case recheck-still-dead); state="$dir/state"
+  rec=$(inbox_lib "$state" fm_task_inbox_write "$state" t1 "please continue")
+  age_path "$rec"
+  recheck_probe "$dir" 2
+  [ "$(grep -cF 'unread firstmate instruction' "$state/.wake-queue" 2>/dev/null || true)" = 1 ] \
+    || fail "a worker still dead at emission lost its stale wake:"$'\n'"$(cat "$state/.wake-queue" 2>/dev/null)"
+  [ "$(cat "$state/t1.inbox/.escalated")" = "${rec##*/}" ] || fail "the surfaced wake did not write its escalation marker"
+  pass "watcher: the unavailable-worker stale is re-checked at emission and dropped once the worker is back"
+}
+
+test_watcher_drops_the_unavailable_wake_when_the_record_was_handled() {
+  local dir state rec
+  dir=$(setup_watch_case recheck-handled); state="$dir/state"
+  rec=$(inbox_lib "$state" fm_task_inbox_write "$state" t1 "please continue")
+  age_path "$rec"
+  recheck_probe "$dir" 2 "$rec"
+  [ ! -s "$state/.wake-queue" ] \
+    || fail "a record handled before emission still produced a stale wake:"$'\n'"$(cat "$state/.wake-queue")"
+  [ ! -f "$rec" ] || fail "the fixture did not hand the record off"
+  grep -F "record was handled before the wake was emitted" "$state/.watch-triage.log" >/dev/null \
+    || fail "the dropped wake for a handled record was not logged:"$'\n'"$(cat "$state/.watch-triage.log" 2>/dev/null)"
+  pass "watcher: the unavailable-worker stale is dropped when the record was handled before emission"
+}
+
 test_write_is_durable_and_exact
 test_doorbell_is_a_shell_noop
 test_doorbell_rejects_terminal_controls
@@ -1422,3 +1484,5 @@ test_watcher_retry_keeps_a_newer_mark
 test_watcher_escalates_once_after_budget
 test_watcher_dead_pane_escalates_once_without_ringing
 test_watcher_dead_pane_ignores_stale_busy_state
+test_watcher_drops_the_unavailable_wake_when_the_worker_is_back
+test_watcher_drops_the_unavailable_wake_when_the_record_was_handled

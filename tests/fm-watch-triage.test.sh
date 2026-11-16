@@ -4468,6 +4468,14 @@ test_procevent_headlines_classify_queue_keys() {
   pass "process-event queue keys surface under their own headlines"
 }
 
+# reconcile writes the episode marker ("<episode> <nonce>") before it queues the
+# launch-failed row, and removes it when a later cycle finds the source owned.
+# The watcher only wakes for an episode whose marker still stands.
+open_launch_episode() {  # <state> <source-id> <episode> <nonce>
+  mkdir -p "$1/procevent"
+  printf '%s %s\n' "$3" "$4" > "$1/procevent/.$2.launch-failed"
+}
+
 # Delivery, not queue rows, is what proves a launch-failure episode reaches
 # firstmate. The watcher remembers every procevent key it has surfaced for
 # good, so reconcile keys each episode with a fresh suffix beyond the
@@ -4476,6 +4484,7 @@ test_procevent_headlines_classify_queue_keys() {
 test_procevent_launch_failed_episodes_are_each_delivered() {
   local dir state out status
   dir=$(make_case procevent-launch-failed-episodes); state="$dir/state"; out="$dir/watch.out"
+  open_launch_episode "$state" lf-src 1-2-100 7
   append_wake "$state" check "procevent:lf-src:launch-failed:1-2-100-7" \
     "check: process-event source lf-src is registered but its launch did not prove it took the claim"
   surface_once "$dir" "$out" || fail "a launch-failed key was not surfaced: $(cat "$out")"
@@ -4515,6 +4524,7 @@ test_procevent_launch_failed_episodes_are_each_delivered() {
 
   # A later episode of the same registration carries the same identity under a
   # fresh suffix, and that one must be delivered.
+  open_launch_episode "$state" lf-src 1-2-160 9
   append_wake "$state" check "procevent:lf-src:launch-failed:1-2-160-9" \
     "check: process-event source lf-src is registered but its launch did not prove it took the claim"
   : > "$out"
@@ -4523,6 +4533,43 @@ test_procevent_launch_failed_episodes_are_each_delivered() {
     || fail "a second launch-failure episode did not surface under its own headline: $(cat "$out")"
   ack_stopped_cycle "$state" >/dev/null || fail "second episode fixture could not be handled and acknowledged"
   pass "every launch-failure episode is delivered under the failed-to-start headline"
+}
+
+# A runner that was merely slow to claim is listening by the time the wake is
+# emitted: reconcile then removes the episode marker, and the watcher must not
+# wake firstmate for it. A neighbouring episode that still stands must wake, and
+# so must an older episode whose nonce no longer matches the marker (the same
+# registration failed again after the first episode ended).
+test_procevent_launch_failed_wake_dropped_when_the_episode_ended() {
+  local dir state out status
+  dir=$(make_case procevent-launch-failed-ended); state="$dir/state"; out="$dir/watch.out"
+  append_wake "$state" check "procevent:late-src:launch-failed:1-2-100-7" \
+    "check: process-event source late-src is registered but its launch did not prove it took the claim"
+  status=0
+  surface_once "$dir" "$out" 30 || status=$?
+  [ "$status" -eq 124 ] || fail "a launch-failed wake whose episode already ended woke firstmate (status $status): $(cat "$out")"
+  [ -e "$state/.seen-procevent-$(printf '%s' 'procevent:late-src:launch-failed:1-2-100-7' | LC_ALL=C od -An -tx1 | tr -d ' \n')" ] \
+    || fail "the settled launch-failed key was not remembered, so it would be decided every cycle"
+  grep -F "absorbed launch-failed wake procevent:late-src:launch-failed:1-2-100-7" "$state/.watch-triage.log" >/dev/null \
+    || fail "the dropped launch-failed wake was not logged: $(cat "$state/.watch-triage.log" 2>/dev/null)"
+
+  dir=$(make_case procevent-launch-failed-standing); state="$dir/state"; out="$dir/watch.out"
+  open_launch_episode "$state" stand-src 1-2-100 7
+  append_wake "$state" check "procevent:stand-src:launch-failed:1-2-100-7" \
+    "check: process-event source stand-src is registered but its launch did not prove it took the claim"
+  surface_once "$dir" "$out" || fail "a standing launch-failure episode was not surfaced: $(cat "$out")"
+  grep -F "process-event source failed to start: procevent:stand-src:launch-failed:1-2-100-7" "$out" >/dev/null \
+    || fail "a standing launch-failure episode surfaced under the wrong headline: $(cat "$out")"
+  ack_stopped_cycle "$state" >/dev/null || fail "standing episode fixture could not be handled and acknowledged"
+
+  dir=$(make_case procevent-launch-failed-superseded); state="$dir/state"; out="$dir/watch.out"
+  open_launch_episode "$state" sup-src 1-2-160 9
+  append_wake "$state" check "procevent:sup-src:launch-failed:1-2-100-7" \
+    "check: process-event source sup-src is registered but its launch did not prove it took the claim"
+  status=0
+  surface_once "$dir" "$out" 30 || status=$?
+  [ "$status" -eq 124 ] || fail "an older episode whose nonce no longer matches the marker woke firstmate (status $status): $(cat "$out")"
+  pass "a launch-failed wake is dropped once its episode ended and kept while the episode stands"
 }
 
 install_marker_mv_fault() {  # <dir>
@@ -5577,6 +5624,7 @@ fm_test_run \
   test_procevent_marker_keys_are_injective \
   test_procevent_headlines_classify_queue_keys \
   test_procevent_launch_failed_episodes_are_each_delivered \
+  test_procevent_launch_failed_wake_dropped_when_the_episode_ended \
   test_procevent_surface_serializes_with_drain \
   test_procevent_surface_crash_boundaries \
   test_procevent_marker_failure_exits_and_replays \

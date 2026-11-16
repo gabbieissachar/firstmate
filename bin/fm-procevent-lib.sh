@@ -216,8 +216,12 @@ fm_procevent_launch_floor_seconds() {
 # settles on the first poll and only a launch not yet proved spends the
 # window. The default stays well below FM_POLL because bin/fm-watch.sh runs
 # reconcile once per supervision cycle, and every launch of a cycle shares ONE
-# window rather than taking a window each.
-FM_PROCEVENT_LAUNCH_CONFIRM_DEFAULT_SECONDS=3
+# window rather than taking a window each. Three seconds was shorter than a slow
+# claim on a loaded host (a runner that took its claim a few seconds late was
+# reported as failed to start, and the watcher woke firstmate for a source that
+# was already listening), so the default is 8: still below FM_POLL, and only a
+# launch that is not yet proved ever spends it.
+FM_PROCEVENT_LAUNCH_CONFIRM_DEFAULT_SECONDS=8
 FM_PROCEVENT_LAUNCH_CONFIRM_MIN_SECONDS=1
 FM_PROCEVENT_LAUNCH_CONFIRM_MAX_SECONDS=600
 

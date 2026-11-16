@@ -612,9 +612,29 @@ window_key() {  # <window>
 }
 
 inbox_steer_escalate_unavailable() {  # <window> <task> <record>
-  local w=$1 task=$2 rec=$3 reason
+  local w=$1 task=$2 rec=$3 reason agent_state
   reason="stale: $w (unread firstmate instruction: $rec is unhandled and the worker's agent has exited or its endpoint is missing, so the doorbell was not typed; recover the worker; do not auto-restart; type exactly ': Firstmate instruction waiting' in tab $w or run '$FM_ROOT/bin/fm-send.sh $task --ring')"
   if [ ! -d "${rec%/*}" ] || [ ! -f "$rec" ]; then
+    fm_task_inbox_due_action "$STATE" "$task" >/dev/null || true
+    return 0
+  fi
+  # The decision to escalate rests on an agent state sampled before the ring
+  # attempt, and a slow iteration puts seconds to minutes between that sample and
+  # this emission. A worker that was relaunched or recovered in between made the
+  # wake false (a stale for "agent has exited" arriving after the worker was
+  # already back). Read the state again right here, and the record again after
+  # it; either one changed means the condition is gone, and the ladder simply
+  # decides again on its next poll.
+  agent_state=$(fm_backend_agent_state "$(window_backend "$w")" "$w" 2>/dev/null || true)
+  case "$agent_state" in
+    dead|missing) ;;
+    *)
+      triage_log "absorbed unavailable-worker stale: $task's agent is no longer dead or missing (now: ${agent_state:-unknown}) at emission"
+      return 0
+      ;;
+  esac
+  if [ ! -d "${rec%/*}" ] || [ ! -f "$rec" ]; then
+    triage_log "absorbed unavailable-worker stale: $task's record was handled before the wake was emitted"
     fm_task_inbox_due_action "$STATE" "$task" >/dev/null || true
     return 0
   fi
@@ -3492,14 +3512,50 @@ procevent_surface_after_output() {
   return "$status"
 }
 
+# A launch-failed announcement is about one episode, and reconcile ends the
+# episode (removes its marker) as soon as a later cycle finds the source owned.
+# The row stays queued either way, so surfacing it from the queue alone woke
+# firstmate for runners that were merely slow to claim and were listening by the
+# time the wake was emitted. The marker holds "<episode> <nonce>", the same two
+# fields the key ends with, so only the announcement of the episode that still
+# stands is worth a wake. A key of any other shape stays open.
+procevent_launch_episode_open() {  # <queue-key>
+  local key=$1 rest id tail nonce episode registry marker content
+  rest=${key#procevent:}
+  case "$rest" in *:launch-failed:*) ;; *) return 0 ;; esac
+  id=${rest%%:launch-failed:*}
+  tail=${rest#*:launch-failed:}
+  case "$tail" in *-*) ;; *) return 0 ;; esac
+  nonce=${tail##*-}
+  episode=${tail%-*}
+  registry=$(fm_procevent_registry_dir "$STATE")
+  for marker in "$registry/.$id.launch-failed" "$registry/.$id.cleanup-failed"; do
+    content=$(cat -- "$marker" 2>/dev/null) || continue
+    [ "${content%% *}" = "$episode" ] && [ "${content##* }" = "$nonce" ] && return 0
+  done
+  return 1
+}
+
 procevent_surface_queued() {
-  local key reason captured="" stranded="" unstarted=""
+  local key reason captured="" stranded="" unstarted="" settled
   PROCEVENT_SURFACED=
   [ -s "$FM_WAKE_QUEUE" ] || return 0
   fm_lock_acquire_wait "$FM_WAKE_QUEUE_LOCK"
   while IFS= read -r key; do
     case "$key" in procevent:*) ;; *) continue ;; esac
     [ -e "$(procevent_surfaced_marker "$key")" ] && continue
+    case "$key" in
+      procevent:*:launch-failed:*)
+        if ! procevent_launch_episode_open "$key"; then
+          # Settled before it was emitted: remember it as surfaced so it is not
+          # re-decided every cycle, and wake nobody.
+          settled=$(procevent_surfaced_marker "$key")
+          : > "$settled" 2>/dev/null || true
+          triage_log "absorbed launch-failed wake $key: its source took its claim, so the episode ended before the wake was emitted"
+          continue
+        fi
+        ;;
+    esac
     PROCEVENT_SURFACED="$PROCEVENT_SURFACED $key"
     # A stranded source or one whose launch never proved itself is the opposite
     # of a captured result: nothing is collecting for it. Headlining either as
