@@ -1339,6 +1339,32 @@ not ok - claude (2.1.325 (Claude Code)): hook-woken record 1 not acknowledged on
 #    Do you want to proceed?
 ```
 
+## Idle pane text drift
+
+The watcher's staleness hash (`hash_pane` in `bin/fm-watch.sh`) treats two consecutive identical captures with no busy signature as a stopped pane, so any text that changes with no worker activity makes a stopped pane look new and re-wakes it.
+This section records which text of an idle Claude Code pane does that; `tests/fm-watch-pane-hash.test.sh` pins the normalization built on it.
+
+Run on 2026-11-16 on macOS arm64 with Claude Code 2.1.325 and Herdr 0.9.5, in a named session from `bin/fm-herdr-lab.sh` and a scratch lab home.
+An interactive worker was launched with the shape `bin/fm-spawn.sh` uses (`claude --permission-mode auto --name fm-<id> --setting-sources project`, a settings file with no hooks), given two one-word turns, and left idle.
+The watcher's own primitive was captured every 30 seconds for 25 minutes: the pane's visible text through `bin/fm-herdr-lab.sh run <session> pane read <pane> --source visible`, last 40 lines, md5.
+
+| Perturbation | Observed |
+| --- | --- |
+| 25 minutes of pure idle | 55 captures from 0 to 1505 s idle hash to one value: no clock tick, token counter, banner, compaction or redraw. |
+| Split, resize and close in a headless lab server | The text did not change at any step. |
+| A real client attached, then a split or resize (`bin/fm-herdr-lab.sh viewer start`) | The hash changed within 3 seconds, once, then stayed stable: the `─` rule rows, the wrapped notice text, the header's working-directory ellipsis and, when the row count dropped, the top rows scrolling off. Closing the split restored the earlier hash exactly. |
+| The idle-return hint `new task? /clear to save <N>k tokens` | Appended to the footer row, or alone on a row in a narrow pane; the hash changed once (absent to present) and then stayed byte-identical for 800 s. The installed binary shows it only after 75 minutes idle with at least 100k tokens of context; with `CLAUDE_CODE_IDLE_THRESHOLD_MINUTES=2` and `CLAUDE_CODE_IDLE_TOKEN_THRESHOLD=1` it appeared at 122 s (`54.6k` for a two-turn chat). |
+
+Not reproduced: idle auto-compaction (the binary runs it only with `CLAUDE_CODE_SLEEP_COMPACT` set and at least 60k tokens of context), an away recap after 7 minutes unfocused, and a ticking clock (the only time text is `done 10:41 AM`, fixed at turn end).
+So an idle pane never drifts on its own, the hint and any pane width change can, and compaction and clocks are not supported causes.
+Which of these caused the 2026-11-11 stale-wake burst in the audited home is unproven.
+
+`hash_pane` therefore rewrites only the hint, the `─` rows (any run collapses to one) and the header's working-directory text before hashing.
+A width re-wrap of ordinary text and the scroll-off of the top rows when the pane gets shorter are not neutralized, so a width change can still cost one extra wake.
+The unproven parts are the real 75-minute hint (shortened with the two vendor knobs above), whether the real Herdr client forwards focus and resize events the same way as the lab viewer, and whether any fleet worker sets `CLAUDE_CODE_SLEEP_COMPACT`.
+
+Refresh this section after a Claude or Herdr upgrade by repeating the 30-second capture and comparing the md5 column.
+
 ## Waiting-worker command ceilings
 
 The `# Waiting` section of the ship and scout briefs (`bin/fm-brief.sh`) has a worker hold every external wait inside one blocking shell command, bounded by what its harness lets one command run.
