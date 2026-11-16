@@ -6591,6 +6591,18 @@ BUSY_GEN=
     inbox_wake_cmd="bash $(shell_quote "$FM_ROOT/bin/fm-task-inbox-wake.sh")"
     j_inbox_wake=$(json_escape "$inbox_wake_cmd")
     inbox_wake_hook="{\"type\":\"command\",\"command\":\"$j_inbox_wake\",\"asyncRewake\":true,\"timeout\":28800}"
+    # The one command that acknowledges an inbox record (a bare mv into
+    # handled/, bin/fm-task-inbox-lib.sh owns the shape) is allow-listed for
+    # exactly this task's inbox, so Claude's auto mode never has to classify
+    # the move a hook-woken turn must make. The lib is sourced in a subshell so
+    # its own libraries cannot touch this script's state; an inbox path that
+    # needs shell quoting gets no rule and keeps the ordinary permission decision.
+    # shellcheck source=bin/fm-task-inbox-lib.sh
+    inbox_ack_rule=$(. "$SCRIPT_DIR/fm-task-inbox-lib.sh" && fm_task_inbox_ack_allow_rule "$STATE_REAL/$ID.inbox") || inbox_ack_rule=
+    permissions_json=
+    if [ -n "$inbox_ack_rule" ]; then
+      permissions_json="\"permissions\":{\"allow\":[\"$(json_escape "$inbox_ack_rule")\"]},"
+    fi
     statusline_json="\"statusLine\":{\"type\":\"command\",\"command\":\"$j_gauge_status\"},"
     busy_cmd_prefix="$(shell_quote "$FM_ROOT/bin/fm-busy-event.sh") apply $(shell_quote "$STATE_REAL") $(shell_quote "$ID")"
     busy_suffix="--gen $(shell_quote "$BUSY_GEN") --source claude-hook"
@@ -6632,10 +6644,10 @@ BUSY_GEN=
       if [ "$KEEP_AI_TRAILERS" != 1 ]; then
         session_keys='"feedbackDrafts":"off","attribution":{"commit":"","pr":"","sessionUrl":false},'
       fi
-      printf '{%s%s%s%s}\n' "$session_keys" "$CLAUDE_SM_SETTINGS" "$statusline_json" "$hooks_json" >"$STATE_REAL/$ID.claude-settings.json"
+      printf '{%s%s%s%s%s}\n' "$session_keys" "$CLAUDE_SM_SETTINGS" "$permissions_json" "$statusline_json" "$hooks_json" >"$STATE_REAL/$ID.claude-settings.json"
     else
       mkdir -p "$WT/.claude"
-      printf '{%s%s}\n' "$statusline_json" "$hooks_json" >"$WT/.claude/settings.local.json"
+      printf '{%s%s%s}\n' "$permissions_json" "$statusline_json" "$hooks_json" >"$WT/.claude/settings.local.json"
       exclude_path '.claude/settings.local.json'
     fi
     ;;

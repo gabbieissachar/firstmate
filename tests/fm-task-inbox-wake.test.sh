@@ -28,8 +28,11 @@ test_waiter_wakes_once_and_ignores_handled() {
     FM_TASK_INBOX_WAKE_MAX_SECS=2 FM_SESSION_WAITER_TICK_SECS=1 \
     bash "$WAKE" >"$out" || rc=$?
   [ "$rc" -eq 2 ] || fail "the waiter should exit 2 after waking a new record, got $rc"
-  [ "$(cat "$out")" = ": Firstmate instruction waiting: read, act on and mv each \"\$FM_TASK_INBOX\"/*.msg to handled/." ] \
-    || fail "the waiter emitted the wrong short doorbell"
+  [ "$(sed -n 1p "$out")" = ": Firstmate instruction waiting: read, act on and mv each \"\$FM_TASK_INBOX\"/*.msg to handled/." ] \
+    || fail "the waiter's first line must stay the constant doorbell"
+  [ "$(grep -c '^mv ' "$out")" -eq 1 ] || fail "the waiter should print one acknowledging command for the one record"
+  [ "$(grep '^mv ' "$out")" = "mv $inbox/001.msg $inbox/handled/" ] \
+    || fail "the waiter printed the wrong acknowledging command: $(grep '^mv ' "$out")"
   [ "$(cat "$inbox/.woken")" = 001.msg ] || fail "the waiter did not record its one wake"
 
   mv "$inbox/001.msg" "$inbox/handled/"
@@ -137,7 +140,111 @@ test_waiter_stops_for_headless_and_dead_harness() {
   pass "task-inbox waiter skips headless sessions and exits when the harness dies"
 }
 
+# A hook-woken turn has no typed doorbell, so the notice must carry the exact
+# command that acknowledges each pending record: running it as printed has to
+# move the record into handled/, with no mkdir, and the next waiter must stay
+# silent for it. Records that arrived together are listed with the claimed one
+# first, each with its own command.
+test_notice_commands_acknowledge_every_pending_record() {
+  local state="$TMP_ROOT/notice/state" inbox out rc line
+  mkdir -p "$state"
+  inbox="$state/t1.inbox"
+  write_record "$state" t1 'first steer'
+  write_record "$state" t1 'second steer'
+  out="$TMP_ROOT/notice/out"
+  rc=0
+  FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
+    FM_TASK_INBOX_WAKE_MAX_SECS=2 FM_SESSION_WAITER_TICK_SECS=1 \
+    bash "$WAKE" >"$out" || rc=$?
+  [ "$rc" -eq 2 ] || fail "the waiter should exit 2, got $rc"
+  [ "$(grep -c '^mv ' "$out")" -eq 2 ] || fail "expected one acknowledging command per pending record: $(cat "$out")"
+  ! grep '^mv ' "$out" | grep -Eq 'mkdir|&&|;' \
+    || fail "an acknowledging command must be the bare mv; handled/ already exists"
+  [ "$(grep '^mv ' "$out" | sed -n 1p)" = "mv $inbox/001.msg $inbox/handled/" ] \
+    || fail "the claimed record's command must come first"
+  while IFS= read -r line; do
+    FM_TASK_INBOX="$inbox" bash -c "$line" || fail "the printed command failed: $line"
+  done < <(grep '^mv ' "$out")
+  [ ! -e "$inbox/001.msg" ] && [ ! -e "$inbox/002.msg" ] || fail "the printed commands left a record unhandled"
+  [ -f "$inbox/handled/001.msg" ] && [ -f "$inbox/handled/002.msg" ] || fail "the printed commands did not file both records in handled/"
+  : > "$out"
+  FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
+    FM_TASK_INBOX_WAKE_MAX_SECS=1 FM_SESSION_WAITER_TICK_SECS=1 \
+    bash "$WAKE" >"$out" || fail "an acknowledged inbox should not wake"
+  [ ! -s "$out" ] || fail "an acknowledged inbox emitted a notice"
+  pass "task-inbox waiter prints one runnable acknowledging command per pending record"
+}
+
+# The allow rule bin/fm-spawn.sh writes for Claude must cover the printed
+# acknowledgement for its own inbox and nothing outside this command shape.
+# Claude matches a rule's text against the command text; bash pattern matching
+# on the rule's body stands in for that here.
+test_allow_rule_matches_the_printed_command_shape() {
+  local state="$TMP_ROOT/rule/state" inbox out rule pattern other
+  mkdir -p "$state"
+  inbox="$state/t1.inbox"
+  write_record "$state" t1 'rule check'
+  out="$TMP_ROOT/rule/out"
+  FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
+    FM_TASK_INBOX_WAKE_MAX_SECS=2 FM_SESSION_WAITER_TICK_SECS=1 \
+    bash "$WAKE" >"$out" || [ $? -eq 2 ] || fail "the waiter should wake"
+  rule=$(bash -c '. "$1"; fm_task_inbox_ack_allow_rule "$2"' _ "$INBOX_LIB" "$inbox") \
+    || fail "a plain inbox path must get an allow rule"
+  case "$rule" in
+    'Bash('*')') pattern=${rule#Bash(}; pattern=${pattern%)} ;;
+    *) fail "the allow rule must be a Bash rule: $rule" ;;
+  esac
+  # shellcheck disable=SC2254 # the rule body is deliberately a glob pattern
+  case "$(grep '^mv ' "$out")" in
+    $pattern) : ;;
+    *) fail "the allow rule does not cover the printed command: $rule" ;;
+  esac
+  for other in \
+    "mv $inbox/001.msg /tmp/" \
+    "mv $inbox/001.msg $inbox/handled/x" \
+    "mv $inbox/001.txt $inbox/handled/" \
+    "mv $state/t2.inbox/001.msg $state/t2.inbox/handled/" \
+    "mv $inbox/001.msg $inbox/handled/ ; touch /tmp/escape" \
+    "rm $inbox/001.msg"; do
+    # shellcheck disable=SC2254
+    case "$other" in
+      $pattern) fail "the allow rule must not cover: $other" ;;
+    esac
+  done
+  pass "the allow rule covers the printed acknowledgement and no other command shape"
+}
+
+# A path that needs shell quoting gets a quoted, still runnable command and no
+# allow rule, so it falls back to the ordinary permission decision.
+test_unquotable_path_gets_a_quoted_command_and_no_rule() {
+  local state="$TMP_ROOT/spaced dir/state" inbox out rc line
+  mkdir -p "$state"
+  inbox="$state/t1.inbox"
+  write_record "$state" t1 'quoted path'
+  out="$TMP_ROOT/spaced.out"
+  rc=0
+  FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
+    FM_TASK_INBOX_WAKE_MAX_SECS=2 FM_SESSION_WAITER_TICK_SECS=1 \
+    bash "$WAKE" >"$out" || rc=$?
+  [ "$rc" -eq 2 ] || fail "the waiter should exit 2 for a spaced path, got $rc"
+  line=$(grep '^mv ' "$out") || fail "no acknowledging command for a spaced path: $(cat "$out")"
+  case "$line" in
+    "mv '$inbox/001.msg' '$inbox/handled/'") : ;;
+    *) fail "a spaced path must be single-quoted: $line" ;;
+  esac
+  FM_TASK_INBOX="$inbox" bash -c "$line" || fail "the quoted command failed: $line"
+  [ -f "$inbox/handled/001.msg" ] || fail "the quoted command did not acknowledge the record"
+  if bash -c '. "$1"; fm_task_inbox_ack_allow_rule "$2"' _ "$INBOX_LIB" "$inbox" >"$TMP_ROOT/spaced.rule" 2>/dev/null; then
+    fail "a path that needs quoting must not get an allow rule"
+  fi
+  [ ! -s "$TMP_ROOT/spaced.rule" ] || fail "a refused allow rule must print nothing"
+  pass "an inbox path needing quotes gets a quoted runnable command and no allow rule"
+}
+
 test_waiter_wakes_once_and_ignores_handled
+test_notice_commands_acknowledge_every_pending_record
+test_allow_rule_matches_the_printed_command_shape
+test_unquotable_path_gets_a_quoted_command_and_no_rule
 test_waiter_claims_one_owner
 test_waiter_wakes_for_every_later_record
 test_waiter_takes_over_from_a_killed_owner

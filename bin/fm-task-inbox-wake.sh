@@ -2,6 +2,9 @@
 # Wait for one unhandled steering-inbox record and ask Claude to start a turn.
 # This runs as an asynchronous Claude Stop hook. It never types into the pane:
 # Claude's asyncRewake mechanism starts the turn after this hook exits 2.
+# What it prints is fm_task_inbox_hook_notice (bin/fm-task-inbox-lib.sh): the
+# constant doorbell line plus the exact command that acknowledges each pending
+# record, which bin/fm-spawn.sh allow-lists in the worker's per-task settings.
 set -euo pipefail
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P) || exit 0
@@ -55,6 +58,10 @@ claim_record() {  # <record-path>
   return 0
 }
 
+pending_records() {
+  find "$INBOX" -maxdepth 1 -type f -name '*.msg' -print 2>/dev/null | sort -n | head -n 8
+}
+
 next_record() {
   local record base
   while IFS= read -r record; do
@@ -81,7 +88,13 @@ start=$(date +%s)
 while :; do
   fm_session_waiter_harness_alive || exit 0
   if record=$(next_record) && claim_record "$record"; then
-    fm_task_inbox_doorbell_line "$record"
+    # The claimed record always leads the notice's command list, even when it
+    # fell outside the capped listing or was acknowledged in the meantime.
+    pending=("$record")
+    while IFS= read -r pending_record; do
+      [ "$pending_record" = "$record" ] || pending+=("$pending_record")
+    done < <(pending_records)
+    fm_task_inbox_hook_notice "${pending[@]}"
     exit 2
   fi
   now=$(date +%s)

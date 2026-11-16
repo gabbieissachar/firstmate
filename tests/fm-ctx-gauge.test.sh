@@ -174,6 +174,38 @@ test_report_empty_home_is_an_empty_answer() {
   pass "report with no sessions to map exits 0 with an empty answer"
 }
 
+# The spawner writes exactly one allow rule, for its own task's inbox
+# acknowledgement, and that rule covers the command the real Stop-hook waiter
+# prints for a record in that inbox, so Claude's auto mode never classifies the
+# move a hook-woken turn must make.
+assert_ack_rule_covers_waiter() {  # <settings> <task> <state-dir>
+  local settings=$1 task=$2 state=$3 rule pattern inbox out rc=0
+  [ "$(jq '.permissions.allow | length' "$settings")" = 1 ] \
+    || fail "settings must carry exactly one allow rule: $(jq -c .permissions "$settings")"
+  rule=$(jq -r '.permissions.allow[0]' "$settings")
+  case "$rule" in
+    'Bash(mv '*'/*.msg '*'/handled/)') : ;;
+    *) fail "the allow rule is not the inbox acknowledgement shape: $rule" ;;
+  esac
+  pattern=${rule#Bash(}
+  pattern=${pattern%)}
+  inbox=${pattern#mv }
+  inbox=${inbox%%/\*.msg *}
+  [ "$inbox" = "$(cd "$state" && pwd -P)/$task.inbox" ] || fail "the allow rule names '$inbox', not this task's inbox"
+  FM_STATE_OVERRIDE="$state" bash -c '. "$1"; fm_task_inbox_write "$2" "$3" "$4"' \
+    _ "$ROOT/bin/fm-task-inbox-lib.sh" "$state" "$task" 'ack rule check' >/dev/null \
+    || fail "could not write the ack-rule probe record"
+  out=$(FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
+    FM_TASK_INBOX_WAKE_MAX_SECS=2 FM_SESSION_WAITER_TICK_SECS=1 \
+    bash "$ROOT/bin/fm-task-inbox-wake.sh") || rc=$?
+  [ "$rc" -eq 2 ] || fail "the task-inbox waiter should wake for the probe record, got $rc"
+  # shellcheck disable=SC2254 # the rule body is deliberately a glob pattern
+  case "$(printf '%s\n' "$out" | grep '^mv ')" in
+    $pattern) : ;;
+    *) fail "the allow rule does not cover the waiter's acknowledgement: $rule / $out" ;;
+  esac
+}
+
 test_spawn_wires_gauge_for_crewmate_and_secondmate() {
   local case_dir="$TMP_ROOT/spawn-ship" home proj wt fakebin settings cmd out primary sm state
   home="$case_dir/home"; proj="$case_dir/project"; wt="$case_dir/wt"
@@ -188,6 +220,7 @@ test_spawn_wires_gauge_for_crewmate_and_secondmate() {
     || fail "crewmate Stop lacks the background gauge step after the busy hook: $(cat "$settings")"
   jq -e '.hooks.Stop[0].hooks[2].asyncRewake == true' "$settings" >/dev/null \
     || fail "crewmate Stop lacks the async task-inbox rewake step: $(cat "$settings")"
+  assert_ack_rule_covers_waiter "$settings" gauge-1 "$home/state"
   cmd=$(jq -r '.statusLine.command' "$settings")
   out=$(printf '%s' "$STATUS_FULL" | sh -c "$cmd")
   [ "$out" = 'Opus | ctx: 32% used' ] || fail "crewmate statusLine display wrong: '$out'"
@@ -213,6 +246,7 @@ test_spawn_wires_gauge_for_crewmate_and_secondmate() {
   settings="$state/sm-gauge.claude-settings.json"
   jq -e '(.hooks.Stop | length) == 1 and (.hooks.Stop[0].hooks | length) == 2 and .hooks.Stop[0].hooks[0].async == true and .hooks.Stop[0].hooks[1].asyncRewake == true' \
     "$settings" >/dev/null || fail "secondmate settings must carry the gauge and task-inbox rewake Stop steps: $(cat "$settings")"
+  assert_ack_rule_covers_waiter "$settings" sm-gauge "$state"
   cmd=$(jq -r '.statusLine.command' "$settings")
   printf '%s' "$STATUS_FULL" | sh -c "$cmd" >/dev/null
   assert_present "$state/ctx/sess-a.json" "secondmate statusLine did not record into the parent home"

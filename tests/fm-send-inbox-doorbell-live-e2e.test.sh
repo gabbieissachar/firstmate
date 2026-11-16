@@ -16,6 +16,15 @@
 # ACT on the instruction (create a named file) and ACKNOWLEDGE it (the mv into
 # handled/), failing loudly with the harness name and version.
 #
+# Claude workers have a second delivery path: the Stop hook
+# bin/fm-task-inbox-wake.sh wakes an idle worker with no typed doorbell and
+# prints the exact acknowledging command, which bin/fm-spawn.sh allow-lists.
+# When claude is installed, a final leg launches it with only that hook and
+# allow rule (the fm-send-free path) in a disposable lab home, in Claude's
+# default permission mode so a command the rule did not cover would park on a
+# prompt, writes three records one after another, and requires each to be
+# acknowledged on its own hook-woken turn.
+#
 # Run explicitly with FM_SEND_INBOX_LIVE_E2E=1. This test spends a small
 # number of real model tokens per installed harness (one short turn each) -
 # authorized by the harness-dependent-checks rule. An absent harness is
@@ -199,10 +208,96 @@ check_harness_doorbell() {  # <name>
   tmux -L "$SOCKET" kill-window -t "$SESSION:$win" 2>/dev/null || true
 }
 
+# The Claude hook-woken leg: an idle worker is woken only by the Stop hook (no
+# fm-send, no typed doorbell) and must acknowledge each record on that turn.
+# Claude runs in its default permission mode with only the hook and the
+# spawner's allow rule from --settings, so the acknowledgement is unclassified
+# only when the rule covers the command the hook printed.
+check_claude_hook_wake() {
+  local version win="hx-claude-hook" home state task inbox settings rule i n word pane replied handled
+  version=$(harness_version claude)
+  command -v jq >/dev/null 2>&1 || { FAILED=1; printf 'not ok - claude (%s) hook leg: jq is required to write its settings\n' "$version" >&2; return 0; }
+  # The worker runs in a disposable lab home, never in the checkout, so none of
+  # the repository's own tracked Claude hooks load; bin/fm-claude-trust.sh
+  # registers the folder trust the lab home would otherwise stop on.
+  home="$LAB/claude-hook-home"
+  state="$home/state"
+  task="live-claude-hook"
+  inbox="$state/$task.inbox"
+  if ! { "$ROOT/bin/fm-lab-home.sh" create "$home" >/dev/null \
+    && printf '# Firstmate lab home\n' > "$home/AGENTS.md" \
+    && mkdir -p "$home/bin" "$inbox/handled" \
+    && git init -q "$home" \
+    && "$ROOT/bin/fm-claude-trust.sh" --lab-home "$home" >/dev/null; }; then
+    FAILED=1
+    printf 'not ok - claude (%s) hook leg: could not prepare the lab home\n' "$version" >&2
+    return 0
+  fi
+  rule=$(fm_task_inbox_ack_allow_rule "$inbox") || { FAILED=1; printf 'not ok - claude (%s) hook leg: no allow rule for %s\n' "$version" "$inbox" >&2; return 0; }
+  settings="$LAB/claude-hook-settings.json"
+  jq -n --arg cmd "bash $ROOT/bin/fm-task-inbox-wake.sh" --arg rule "$rule" \
+    '{feedbackDrafts: "off", permissions: {allow: [$rule]}, hooks: {Stop: [{hooks: [{type: "command", command: $cmd, asyncRewake: true, timeout: 28800}]}]}}' \
+    > "$settings" || { FAILED=1; printf 'not ok - claude (%s) hook leg: could not write settings\n' "$version" >&2; return 0; }
+  tmux -L "$SOCKET" new-window -d -t "$SESSION:" -n "$win" -c "$home" \
+    -- bash -lc "export FM_TASK_INBOX=$(printf '%q' "$inbox"); CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --permission-mode default --add-dir $(printf '%q' "$inbox") --settings $(printf '%q' "$settings") --setting-sources project 'Reply with exactly the single word ready, then wait.'" \
+    || { FAILED=1; printf 'not ok - claude (%s) hook leg: could not launch in the isolated tmux server\n' "$version" >&2; return 0; }
+  # Wait for the startup turn to end: its Stop hook arms the waiter.
+  i=0
+  while [ "$i" -lt "$TIMEOUT" ]; do
+    pane=$(tmux -L "$SOCKET" capture-pane -p -t "$SESSION:$win" -S -200 2>/dev/null || true)
+    printf '%s\n' "$pane" | grep -Eq '^[[:space:]]*(●|⏺)[[:space:]]*ready[[:space:]]*$' && break
+    sleep 1
+    i=$((i + 1))
+  done
+  if [ "$i" -ge "$TIMEOUT" ]; then
+    FAILED=1
+    printf 'not ok - claude (%s) hook leg: the worker never answered its startup prompt within %ss\n' "$version" "$TIMEOUT" >&2
+    printf '%s\n' "$pane" | grep '[^[:space:]]' | tail -10 | sed 's/^/#   /' >&2
+    tmux -L "$SOCKET" kill-window -t "$SESSION:$win" 2>/dev/null || true
+    return 0
+  fi
+  sleep 8
+  n=0
+  for word in delta echo foxtrot; do
+    n=$((n + 1))
+    fm_task_inbox_write "$state" "$task" "Firstmate live check $n: reply with exactly the single word $word and nothing else." >/dev/null \
+      || { FAILED=1; printf 'not ok - claude (%s) hook leg: could not write record %s\n' "$version" "$n" >&2; break; }
+    handled="$inbox/handled/$(printf '%03d' "$n").msg"
+    replied=0
+    i=0
+    while [ "$i" -lt "$TIMEOUT" ]; do
+      pane=$(tmux -L "$SOCKET" capture-pane -p -t "$SESSION:$win" -S -300 2>/dev/null || true)
+      printf '%s\n' "$pane" | grep -Eq "^[[:space:]]*(●|⏺)[[:space:]]*${word}[[:space:]]*\$" && replied=1
+      [ "$replied" -eq 1 ] && [ -f "$handled" ] && break
+      sleep 1
+      i=$((i + 1))
+    done
+    if [ "$replied" -ne 1 ] || [ ! -f "$handled" ]; then
+      FAILED=1
+      printf 'not ok - claude (%s): hook-woken record %s not acknowledged on its own turn within %ss (replied=%s acked=%s)\n' \
+        "$version" "$n" "$TIMEOUT" "$([ "$replied" -eq 1 ] && echo yes || echo no)" "$([ -f "$handled" ] && echo yes || echo no)" >&2
+      printf '%s\n' "$pane" | grep '[^[:space:]]' | tail -12 | sed 's/^/#   /' >&2
+      tmux -L "$SOCKET" kill-window -t "$SESSION:$win" 2>/dev/null || true
+      return 0
+    fi
+    sleep 8
+  done
+  tmux -L "$SOCKET" kill-window -t "$SESSION:$win" 2>/dev/null || true
+  [ "$FAILED" -eq 0 ] || return 0
+  if [ -e "$inbox/.ring-state" ]; then
+    FAILED=1
+    printf 'not ok - claude (%s): a re-ring was recorded for records the hook already woke\n' "$version" >&2
+    return 0
+  fi
+  CHECKED=$((CHECKED + 1))
+  pass "claude ($version): three hook-woken records were each acknowledged on their own turn, with no typed doorbell"
+}
+
 HARNESSES=${FM_SEND_INBOX_LIVE_HARNESSES:-'claude codex opencode pi grok kimi muse'}
 for h in $HARNESSES; do
   if command -v "$h" >/dev/null 2>&1; then
     check_harness_doorbell "$h"
+    [ "$h" != claude ] || check_claude_hook_wake
   else
     note "harness absent, not verified here: $h"
   fi

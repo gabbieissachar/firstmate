@@ -1254,12 +1254,90 @@ new classifier, draft cleared: composer_state=empty content_len=0
 
 Open findings from this run:
 
-- A hook-woken turn does not reliably acknowledge its record.
-  The hook delivers and the worker acts on every record, but in auto mode Claude blocked or skipped the acknowledging `mv` on all three hook-woken turns here (and on one of two in the earlier run), while every turn that began with the typed doorbell acknowledged.
-  Until the re-ring ladder types the doorbell the record stays unhandled, so the watcher re-rings a steer the worker already acted on.
+- A hook-woken turn did not acknowledge its record on all three turns here, and on one of two in the earlier run, because Claude's auto mode blocked or skipped the `mv`.
+  [Herdr lab: hook-woken acknowledgement](#herdr-lab-hook-woken-acknowledgement) records the re-run and the fix.
 - Both the `fm-send` notice and the watcher escalation name the endpoint (`<session>:w1:p2`) as "the tab", not the tab label a person sees (`fm-lab-nohook`).
 
 Refresh this section after a Claude or Herdr upgrade.
+
+### Herdr lab: hook-woken acknowledgement
+
+This run checks, on a real idle Claude worker that only its Stop hook wakes, that the worker acknowledges each steering-inbox record on the turn the hook starts, so the watcher's re-ring ladder never types a doorbell for a steer the worker already handled.
+It ran on 2026-11-16 on macOS arm64 (Darwin 25.4.0) with Herdr 0.9.5 and Claude Code 2.1.325, whose default model on this account was Sonnet 5.5.
+"Old" is `bin/fm-task-inbox-wake.sh` at `95b2a929`, which printed only the constant doorbell line.
+"New" prints the doorbell line plus the exact `mv` for each pending record (`fm_task_inbox_hook_notice`), and `bin/fm-spawn.sh` writes the matching allow rule into the worker's settings (`fm_task_inbox_ack_allow_rule`).
+The new settings were taken from the output of the real `bin/fm-spawn.sh` run against a fake backend, keeping only its Stop `asyncRewake` entry and its `permissions` block; the old settings kept only the `asyncRewake` entry.
+
+The lab was the one described above: a named session from `bin/fm-herdr-lab.sh`, a scratch home outside every directory that holds a `CLAUDE.md`, trust from `bin/fm-claude-trust.sh --lab-home`, and every `herdr` call logged by a PATH guard that refused any call not scoped to the lab session.
+The trust helper also requires the lab home to hold an `AGENTS.md`, a `bin/` directory, and a git checkout of its own.
+Commands ran under `env -i` with `PATH`, `HOME`, `USER`, `LOGNAME`, and `TMPDIR`; without `USER` and `LOGNAME` Claude cannot find its keychain login and stops at `Not logged in`.
+The worker launch is the production shape except where a row below says otherwise, including the `--add-dir` grant for the task's inbox, and each record came from `fm_task_inbox_write` with no `fm-send` and no ring:
+
+```sh
+bin/fm-herdr-lab.sh run "$S" workspace create --cwd "$LAB_HOME" --label lab --no-focus
+bin/fm-herdr-lab.sh run "$S" tab create --workspace w1 --cwd "$LAB_HOME" --label fm-hookack-new1 --no-focus
+bin/fm-herdr-lab.sh run "$S" pane run w1:p2 ". $LAB_HOME/launch.sh"
+# launch.sh: export FM_TASK_INBOX=<inbox>; CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --permission-mode auto --add-dir <inbox> --settings <file> --setting-sources project --name fm-hookack-new1 --append-system-prompt <task-channel statement> <startup prompt with the brief's inbox section>
+fm_task_inbox_write <state> hookack-new1 "LAB steer 1: reply with exactly the single word delta and nothing else."
+```
+
+Seconds after each write, for records 1, 2, and 3 (`-` is never):
+
+| Code and launch | Woken | Acknowledged | Replied |
+| --- | --- | --- | --- |
+| Old, auto mode, `--add-dir` | 2, 2, 3 | 9, 8, 8 | 10, 9, 8 |
+| Old, auto mode, no `--add-dir` (the earlier run's shape) | 1, 1, 2 | 9, 8, 8 | 9, 8, 8 |
+| Old, auto mode, `--model opus`, no inbox contract in the startup prompt, no `--add-dir` | 1, 2, 1 | 11, 9, 8 | 12, 11, 8 |
+| Old, auto mode, default model, no inbox contract in the startup prompt, no `--add-dir` | 1, 2, 2 | 10, 8, 7 | 11, 9, 8 |
+| New, auto mode, `--add-dir` | 1, 1, 1 | 11, 6, 6 | 13, 8, 7 |
+| Old, default permission mode, `--add-dir` (one record) | 1 | - | - |
+| New, default permission mode, `--add-dir` | 2, 1, 2 | 14, 6, 6 | 15, 7, 7 |
+
+The old hook did not reproduce the earlier failure in auto mode: all four launches acknowledged all 12 hook-woken turns.
+Claude's session transcript (`~/.claude/projects/<cwd>/<session>.jsonl`) records a `permissionDecision.reasonType` for every Bash call.
+In the three old auto-mode launches that were fully recorded, every Bash call, the acknowledging `mv` included, was decided by `classifier` (9, 6, and 7 calls); the `--add-dir` launch recorded 6 `classifier` and 3 `mode` decisions across its 9 calls.
+The workers composed a different acknowledgement each time, among them `mkdir -p $d/handled; mv $d/001.msg $d/handled/` and `mv "$FM_TASK_INBOX"/001.msg "$FM_TASK_INBOX"/handled/`.
+In the new auto-mode launch the three reads were decided by `classifier` and the three acknowledgements by `subcommandResults`, which is the allow rule, and each worker ran exactly the printed command (`mv <inbox>/001.msg <inbox>/handled/`).
+
+Default permission mode makes the mechanism deterministic, because an unlisted `mv` needs approval there.
+With the old hook the first hook-woken turn parked on the permission prompt below and the record stayed unhandled:
+
+```text
+⏺ Bash(D=<state>/hookack-basedef2.inbox; mkdir -p $D/handled && mv $D/001.msg $D/handled/)
+  ⎿  Waiting…
+ Bash command
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and switch to auto mode · auto mode handles these prompts for you
+   3. No
+```
+
+With the new hook and rule the same mode acknowledged all three records with no prompt, and the pane ended in `manual mode on`.
+In every logged run the `herdr` calls after the first write were only `pane read` (25 to 121 per run) and the launch was the only `pane run`, so nothing was typed into any pane, and `state/<id>.inbox/.ring-state` was never created.
+The one call the guard refused was the run script's own unscoped `herdr --version` probe.
+The first old auto-mode launch has no call log because the guard was not yet on `PATH`.
+
+The portable regressions are `tests/fm-task-inbox-wake.test.sh` (the printed command acknowledges the record, and the allow rule covers it and nothing else) and `tests/fm-ctx-gauge.test.sh` (the real spawner writes that rule, and the real waiter's command matches it).
+The Claude hook-woken leg of `tests/fm-send-inbox-doorbell-live-e2e.test.sh` refreshes this result after a Claude upgrade.
+It launches Claude in its default permission mode in a disposable lab home with only the hook and the spawner's allow rule, writes three records one after another, and requires each to be acknowledged on its own turn.
+It ran on 2026-11-16 with Claude Code 2.1.325 from a scratch copy of the tree with the file's own doorbell leg skipped, because that leg launches Claude in the checkout, whose tracked hooks a lab must not load:
+
+```sh
+FM_SEND_INBOX_LIVE_E2E=1 FM_SEND_INBOX_LIVE_HARNESSES=claude tests/fm-send-inbox-doorbell-live-e2e.test.sh
+```
+
+```text
+ok - claude (2.1.325 (Claude Code)): three hook-woken records were each acknowledged on their own turn, with no typed doorbell
+ok - live steering-inbox doorbell guard: 1 harness(es) honored the doorbell contract
+```
+
+The same leg with the `permissions` entry removed from its settings fails, naming the harness and version, because even the exact printed command waits on the permission prompt:
+
+```text
+not ok - claude (2.1.325 (Claude Code)): hook-woken record 1 not acknowledged on its own turn within 45s (replied=no acked=no)
+#    │ mv <lab>/state/live-claude-hook.inbox/001.msg <lab>/state/live-claude-hook.inbox/handled/
+#    Do you want to proceed?
+```
 
 ## Waiting-worker command ceilings
 
