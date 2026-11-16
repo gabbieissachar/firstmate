@@ -2323,6 +2323,104 @@ test_hook_claude_mode_waits_for_late_claim() {
   pass "fm-turnend-guard --claude: bounded claim wait avoids a token-consuming forced continuation"
 }
 
+# The auto-arm needs seconds, not milliseconds, to claim the home on a loaded
+# host (a fresh bash that sources the wake library and takes locks). The guard
+# used to wait 800 ms and then print "TURN WOULD END BLIND" a few seconds before
+# the successor existed. The pre-fix wait is pinned through the override, the
+# new default through no override at all.
+test_hook_claude_mode_default_wait_covers_a_slow_claim() {
+  local dir helper out status holder log latency
+  dir=$(make_primary_dir "$TMP_ROOT/hook-claude-slow-claim")
+  : > "$dir/state/task1.meta"
+  (
+    sleep 2.5
+    sleep 60 &
+    record_autoarm_owner "$dir" $!
+    printf '%s\n' $! > "$dir/holder.pid"
+    wait
+  ) &
+  helper=$!
+  out=$(run_hook_claude "$dir" false); status=$?
+  holder=$(cat "$dir/holder.pid" 2>/dev/null || true)
+  kill "$holder" 2>/dev/null || true
+  kill "$helper" 2>/dev/null || true
+  wait "$helper" 2>/dev/null || true
+  expect_code 0 "$status" "--claude must wait seconds, not 800 ms, for a slow auto-arm claim"
+  [ -z "$out" ] || fail "--claude slow-claim wait produced output: $out"
+  log="$dir/state/.turnend-guard.log"
+  assert_contains "$(cat "$log" 2>/dev/null || true)" "autoarm claim observed after " \
+    "the guard must log the observed claim latency"
+  latency=$(sed -n 's/^.*claim observed after \([0-9][0-9]*\)ms.*$/\1/p' "$log" | tail -1)
+  case "$latency" in
+    ''|*[!0-9]*) fail "claim latency was not recorded as whole milliseconds: $(cat "$log")" ;;
+  esac
+  [ "$latency" -ge 2000 ] || fail "logged latency ${latency}ms is shorter than the 2.5 s claim delay"
+  pass "fm-turnend-guard --claude: the default wait covers a slow auto-arm claim and logs its latency"
+}
+
+test_hook_claude_mode_pre_fix_wait_blocks_a_slow_claim() {
+  local dir helper out status holder
+  dir=$(make_primary_dir "$TMP_ROOT/hook-claude-slow-claim-old")
+  : > "$dir/state/task1.meta"
+  (
+    sleep 2.5
+    sleep 60 &
+    record_autoarm_owner "$dir" $!
+    printf '%s\n' $! > "$dir/holder.pid"
+    wait
+  ) &
+  helper=$!
+  out=$(FM_CLAUDE_AUTOARM_SYNC_WAIT_MS=800 run_hook_claude "$dir" false); status=$?
+  holder=$(cat "$dir/holder.pid" 2>/dev/null || true)
+  kill "$holder" 2>/dev/null || true
+  kill "$helper" 2>/dev/null || true
+  wait "$helper" 2>/dev/null || true
+  expect_code 2 "$status" "the pre-fix 800 ms wait must still block when the claim arrives later (the divergence the new default closes)"
+  assert_contains "$out" "TURN WOULD END BLIND" "the pre-fix wait shows the false blind-turn banner"
+  pass "fm-turnend-guard --claude: an 800 ms wait still reproduces the false blind-turn alarm"
+}
+
+test_hook_claude_mode_invalid_wait_falls_back_to_the_default() {
+  local dir helper out status holder
+  dir=$(make_primary_dir "$TMP_ROOT/hook-claude-bad-wait")
+  : > "$dir/state/task1.meta"
+  (
+    sleep 1.5
+    sleep 60 &
+    record_autoarm_owner "$dir" $!
+    printf '%s\n' $! > "$dir/holder.pid"
+    wait
+  ) &
+  helper=$!
+  out=$(FM_CLAUDE_AUTOARM_SYNC_WAIT_MS=soon run_hook_claude "$dir" false); status=$?
+  holder=$(cat "$dir/holder.pid" 2>/dev/null || true)
+  kill "$holder" 2>/dev/null || true
+  kill "$helper" 2>/dev/null || true
+  wait "$helper" 2>/dev/null || true
+  expect_code 0 "$status" "an unusable wait value must fall back to the bounded default, not to no wait"
+  pass "fm-turnend-guard --claude: an unusable wait value falls back to the default bound"
+}
+
+# Nothing ever claims the home: the guard must give up inside the bound (8 s by
+# default, never past 10 s even for a larger override), re-block with the repair
+# banner, and say so in the log.
+test_hook_claude_mode_absent_claim_blocks_inside_the_bound() {
+  local dir out status log waited
+  dir=$(make_primary_dir "$TMP_ROOT/hook-claude-absent-claim")
+  : > "$dir/state/task1.meta"
+  out=$(FM_CLAUDE_AUTOARM_SYNC_WAIT_MS=999999 run_hook_claude "$dir" false); status=$?
+  expect_code 2 "$status" "no claim at all must still re-block after the wait"
+  assert_contains "$out" "TURN WOULD END BLIND" "an absent claim must carry the repair banner"
+  log="$dir/state/.turnend-guard.log"
+  assert_contains "$(cat "$log" 2>/dev/null || true)" "autoarm claim absent after " \
+    "an absent claim must be logged with the time waited"
+  waited=$(sed -n 's/^.*claim absent after \([0-9][0-9]*\)ms.*$/\1/p' "$log" | tail -1)
+  case "$waited" in ''|*[!0-9]*) fail "the waited time was not logged in whole milliseconds: $(cat "$log")" ;; esac
+  [ "$waited" -ge 9000 ] || fail "an oversized wait override was not honored up to the bound (waited ${waited}ms)"
+  [ "$waited" -le 14000 ] || fail "the wait ran past the 10 s bound (waited ${waited}ms)"
+  pass "fm-turnend-guard --claude: an absent claim re-blocks after at most the 10 s bound and is logged"
+}
+
 test_hook_claude_mode_secondmate_reblocks_like_primary() {
   local dir pid out status
   dir=$(make_secondmate_dir "$TMP_ROOT/hook-claude-sm-reblock")
@@ -2662,6 +2760,10 @@ test_hook_claude_mode_fail_open_requires_notice_and_failure_epoch
 test_hook_claude_mode_away_mode_never_uses_stop_autoarm_fail_open
 test_hook_claude_mode_allow_resets_budget
 test_hook_claude_mode_waits_for_late_claim
+test_hook_claude_mode_default_wait_covers_a_slow_claim
+test_hook_claude_mode_pre_fix_wait_blocks_a_slow_claim
+test_hook_claude_mode_invalid_wait_falls_back_to_the_default
+test_hook_claude_mode_absent_claim_blocks_inside_the_bound
 test_hook_claude_mode_secondmate_reblocks_like_primary
 test_hook_away_daemon_allows_between_watcher_cycles
 test_hook_away_daemon_allows_over_dead_watcher_lock

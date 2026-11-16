@@ -321,7 +321,10 @@ Under the default one-shot behavior, that re-opened the 2026-07-21 blind window.
 
 Before the Claude cooperative budget can re-block a Stop, the guard checks for a live foreign session-lock owner and takes the same safe diagnostic exit described under "Guard predicates" ([foreign session-lock owner](#foreign-session-lock-owner)).
 
-The Claude mode waits up to `FM_CLAUDE_AUTOARM_SYNC_WAIT_MS` (default 800 milliseconds).
+The Claude mode waits up to `FM_CLAUDE_AUTOARM_SYNC_WAIT_MS` (default 8000 milliseconds, never more than 10000), measured on the wall clock and polled every 100 milliseconds.
+A loaded host needs seconds, not milliseconds, to start the auto-arm, so the old 800 millisecond wait printed the blind-turn banner a few seconds before the successor existed.
+The healthy path returns at the first success; only a stop that would have shown that false alarm now waits.
+Every stop that did not find a healthy watcher at once appends one line to `state/.turnend-guard.log` with the observed claim latency, or with the time waited when no claim came, so the bound can be tuned from evidence.
 It allows the stop when any of these holds:
 
 - The watcher is healthy.

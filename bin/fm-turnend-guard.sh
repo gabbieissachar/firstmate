@@ -70,8 +70,10 @@
 #      own under the shared ancestry-or-trusted-id verdict exits with a read-only
 #      diagnostic instead of blocking a session that cannot repair supervision
 #      without stealing ownership;
-#   3. otherwise wait briefly (FM_CLAUDE_AUTOARM_SYNC_WAIT_MS, default 800ms)
-#      for the auto-arm to claim this home (a live OPEN generation claim in the
+#   3. otherwise wait a bounded few seconds (FM_CLAUDE_AUTOARM_SYNC_WAIT_MS,
+#      default 8000ms, at most 10000ms, polled every 100ms; a loaded host needs
+#      seconds, not milliseconds, to start the auto-arm) for the auto-arm to
+#      claim this home (a live OPEN generation claim in the
 #      state/.claude-autoarm-epoch ledger - fm_autoarm_claim_open - or a legacy
 #      build's lock-holding claim under the legacy abandonment proof) or to
 #      record a fresh actionable exit-2 outcome
@@ -101,10 +103,12 @@ WATCH="$SCRIPT_DIR/fm-watch.sh"
 CLAUDE_MODE=0
 CURSOR_MODE=0
 AGY_MODE=0
-SYNC_WAIT_MS=${FM_CLAUDE_AUTOARM_SYNC_WAIT_MS:-800}
+SYNC_WAIT_MS=${FM_CLAUDE_AUTOARM_SYNC_WAIT_MS:-8000}
+SYNC_WAIT_MAX_MS=10000
 EPOCH_FRESH=${FM_CLAUDE_AUTOARM_EPOCH_FRESH:-15}
 BLOCK_BUDGET=${FM_CLAUDE_TURNEND_BLOCK_BUDGET:-3}
-case "$SYNC_WAIT_MS" in ''|*[!0-9]*) SYNC_WAIT_MS=800 ;; esac
+case "$SYNC_WAIT_MS" in ''|*[!0-9]*) SYNC_WAIT_MS=8000 ;; esac
+[ "$SYNC_WAIT_MS" -le "$SYNC_WAIT_MAX_MS" ] || SYNC_WAIT_MS=$SYNC_WAIT_MAX_MS
 case "$EPOCH_FRESH" in ''|*[!0-9]*|0) EPOCH_FRESH=15 ;; esac
 case "$BLOCK_BUDGET" in ''|*[!0-9]*|0) BLOCK_BUDGET=3 ;; esac
 
@@ -543,11 +547,51 @@ failure_episode_verified() {
   esac
 }
 
+# The wait is bounded and polled, and the healthy path returns at the first
+# success, so only a stop that would have shown a false "no claim yet" alarm
+# changes: it waits for the claim instead of blocking. Every stop that did not
+# find a healthy watcher at once records how long the claim took (or that none
+# came), so the bound can be tuned from evidence.
+TURNEND_LOG="$STATE/.turnend-guard.log"
+TURNEND_LOG_MAX_BYTES=65536
+turnend_log() {  # <text>
+  local size
+  printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$1" >> "$TURNEND_LOG" 2>/dev/null || return 0
+  size=$(wc -c < "$TURNEND_LOG" 2>/dev/null | tr -d '[:space:]')
+  case "$size" in ''|*[!0-9]*) return 0 ;; esac
+  if [ "$size" -ge "$TURNEND_LOG_MAX_BYTES" ]; then
+    tail -n 200 "$TURNEND_LOG" > "$TURNEND_LOG.tmp.$$" 2>/dev/null \
+      && mv -f "$TURNEND_LOG.tmp.$$" "$TURNEND_LOG" 2>/dev/null
+  fi
+}
+
+# The millisecond clock is the timing library's. A checkout staged without it
+# (a hook fixture, a partial copy) still gets whole-second granularity, because
+# losing the latency number must never change the stop decision.
+if [ -f "$SCRIPT_DIR/fm-timing-lib.sh" ]; then
+  # shellcheck source=bin/fm-timing-lib.sh
+  . "$SCRIPT_DIR/fm-timing-lib.sh"
+else
+  fm_timing_now_ms() { printf '%s000\n' "$(date +%s 2>/dev/null || printf 0)"; }
+fi
+WAIT_STARTED_MS=$(fm_timing_now_ms)
+autoarm_claim_latency_log() {  # <via>
+  local waited=$(( $(fm_timing_now_ms) - WAIT_STARTED_MS ))
+  [ "$waited" -ge 0 ] || waited=0
+  turnend_log "autoarm claim observed after ${waited}ms via=$1 (polls=$i bound=${SYNC_WAIT_MS}ms)"
+}
+
+# The bound is wall-clock, not a poll count: on a loaded host one poll costs far
+# more than the 100 ms it sleeps, and counting polls would stretch 8 s into
+# half a minute.
 i=0
-while [ "$i" -lt $((SYNC_WAIT_MS / 100)) ]; do
+while [ "$(( $(fm_timing_now_ms) - WAIT_STARTED_MS ))" -lt "$SYNC_WAIT_MS" ]; do
   if autoarm_owns_recovery; then
     if fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME"; then
+      [ "$i" -eq 0 ] || autoarm_claim_latency_log watcher-healthy
       fm_failure_episode_reset "$STATE" || exit 2
+    else
+      autoarm_claim_latency_log claim
     fi
     exit 0
   fi
@@ -556,10 +600,14 @@ while [ "$i" -lt $((SYNC_WAIT_MS / 100)) ]; do
 done
 if autoarm_owns_recovery; then
   if fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME"; then
+    autoarm_claim_latency_log watcher-healthy
     fm_failure_episode_reset "$STATE" || exit 2
+  else
+    autoarm_claim_latency_log claim
   fi
   exit 0
 fi
+turnend_log "autoarm claim absent after $(( $(fm_timing_now_ms) - WAIT_STARTED_MS ))ms (polls=$i bound=${SYNC_WAIT_MS}ms)"
 
 # The auto-arm genuinely failed to establish: consume the bounded re-block
 # budget before considering the verified one-time attended fail-open.
