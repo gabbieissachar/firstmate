@@ -71,6 +71,9 @@ if [ "${1:-}" = "list-windows" ]; then
   exit 0
 fi
 if [ "${1:-}" = "capture-pane" ]; then
+  # A slow pane read, for the cases that need a watcher iteration longer than
+  # its beacon grace without a loaded host.
+  [ -z "${FM_FAKE_TMUX_CAPTURE_SLEEP:-}" ] || sleep "$FM_FAKE_TMUX_CAPTURE_SLEEP"
   if [ -n "${FM_FAKE_TMUX_CAPTURE_COUNT_FILE:-}" ]; then
     _capture_count=$(cat "$FM_FAKE_TMUX_CAPTURE_COUNT_FILE" 2>/dev/null || echo 0)
     printf '%s\n' "$((_capture_count + 1))" > "$FM_FAKE_TMUX_CAPTURE_COUNT_FILE"

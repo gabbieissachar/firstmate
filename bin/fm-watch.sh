@@ -342,10 +342,9 @@ fi
 # turn-ended signature, annotation staleness checks, and guarded bookkeeping writes.
 
 POLL=${FM_POLL:-15}                   # seconds between cycles
-# The liveness beacon is touched once per cycle, immediately before the
-# terminal wait below (event_wait_or_sleep) as well as at the top of the next
-# one, so a healthy cycle's beacon can legitimately age up to POLL seconds
-# between touches. fm_poll_derived_grace (bin/fm-wake-lib.sh, already sourced
+# The liveness beacon is touched at the top of each cycle and pulsed from the
+# bounded phases of a long one (beacon_pulse below), so a healthy cycle's beacon
+# can legitimately age up to POLL seconds between touches in the terminal wait. fm_poll_derived_grace (bin/fm-wake-lib.sh, already sourced
 # transitively above) is the single owner of the max(300, poll+60)
 # derivation - see docs/turnend-guard.md "Guard grace and the poll cadence".
 # This recomputes the library default above now that the real configured
@@ -3527,6 +3526,7 @@ run_check_process() {
   if [ "${FM_CHECK_FORCE_FALLBACK:-0}" != 1 ] && command -v timeout >/dev/null 2>&1; then
     exec timeout "$CHECK_TIMEOUT" bash "$c" "$@"
   elif [ "${FM_CHECK_FORCE_FALLBACK:-0}" != 1 ] && command -v gtimeout >/dev/null 2>&1; then
+    beacon_pulse
     exec gtimeout "$CHECK_TIMEOUT" bash "$c" "$@"
   else
     # shellcheck disable=SC2016  # single quotes are deliberate: Perl expands its own variables.
@@ -3841,6 +3841,7 @@ event_wait_or_sleep() {
   if [ "${#windows[@]}" -eq 0 ]; then
     sleep "$POLL"
     return
+    beacon_pulse
   fi
 
   # Memoized capability probe (fm_backend_events_capable runs a heavy schema
@@ -3906,6 +3907,7 @@ fi
 # the whole home would sit disarmed while presenting as supervised. A watcher
 # that refuses to arm is loud through an existing, independent, proven path:
 # the liveness guard's WATCHER DOWN banner in firstmate's own session. The
+    beacon_pulse
 # message shape is reconcile's own, so the operator reads one refusal in both
 # places. The refusal goes to stdout because bin/fm-watch-arm.sh relays the
 # child's stdout and recognises `watcher: FAILED` as the typed failure line.
@@ -4288,7 +4290,8 @@ while :; do
 
   # Liveness beacon for fm-guard.sh: a fresh mtime here means a watcher is
   # alive. Supervision scripts warn when this goes stale with tasks in flight.
-  touch "$STATE/.last-watcher-beat"
+  # The phases below pulse it too (beacon_pulse above).
+  beacon_touch
 
   # Opt-in fleet activity ledger (docs/fleet-ledger.md): pick up newly appended
   # status lines before this cycle can exit on a wake. Off costs one file test.
@@ -4389,6 +4392,67 @@ while :; do
   # never run until the fleet went quiet. Checks are due only every
   # CHECK_INTERVAL, so most cycles skip this block and fall straight through.
   if [ "$(age_of "$STATE/.last-check")" -ge "$CHECK_INTERVAL" ]; then
+# 0 when some status log still carries an open decision of its own. The drain
+# lists them as OPEN DECISIONS even when no wake row was queued, so a downtime
+# episode that hides one is worth a wake.
+home_has_open_decisions() {
+  local f
+  for f in "$STATE"/*.status; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    [ -z "$(status_open_decisions "$f")" ] || return 0
+  done
+  return 1
+}
+
+resurface_wake_warranted() {
+  [ ! -s "$FM_WAKE_QUEUE" ] || return 0
+  home_has_open_decisions
+}
+
+# Liveness beacon pulses. The beacon (state/.last-watcher-beat) is what every
+# arm, guard and fm-inbox verdict reads to decide whether this watcher is alive.
+# It used to be touched once per loop iteration, and an iteration can take
+# minutes on a loaded host (a signal scan plus SIGNAL_GRACE, one capture and one
+# inbox check per window, pane and PR polls), so a healthy watcher aged past the
+# stall grace: arms refused to replace it, fm-inbox reported its consumer down,
+# and the turn-end guard reported supervision off. beacon_pulse refreshes it from
+# inside the BOUNDED phases only, at most once per FM_WATCH_BEACON_PULSE_SECS,
+# and only while this process still owns the singleton lock, so a watcher that
+# was taken over never refreshes its successor's beacon. A pulse is an in-process
+# touch rather than a background timer on purpose: a killed or wedged watcher
+# stops pulsing at once, and every existing wedge detector keeps its meaning.
+BEACON_PULSE_SECS=${FM_WATCH_BEACON_PULSE_SECS:-10}
+case "$BEACON_PULSE_SECS" in ''|*[!0-9]*|0) BEACON_PULSE_SECS=10 ;; esac
+BEACON_PULSED_AT=0
+
+beacon_touch() {
+  touch "$STATE/.last-watcher-beat" 2>/dev/null || true
+  fm_epoch_seconds_to BEACON_PULSED_AT
+}
+
+beacon_pulse() {
+  local now owner=
+  fm_epoch_seconds_to now
+  [ "$now" -lt "$BEACON_PULSED_AT" ] || [ $((now - BEACON_PULSED_AT)) -ge "$BEACON_PULSE_SECS" ] || return 0
+  { IFS= read -r owner < "$WATCH_LOCK/pid"; } 2>/dev/null || owner=
+  [ "$owner" = "$WATCHER_PID" ] || return 0
+  beacon_touch
+}
+
+# A wait that pulses: SIGNAL_GRACE is 30 s by default, and the beacon must not
+# age through all of it.
+sleep_pulsing() {  # <seconds>
+  local remaining=$1 step
+  case "$remaining" in ''|*[!0-9]*) sleep "$remaining"; beacon_pulse; return 0 ;; esac
+  while [ "$remaining" -gt 0 ]; do
+    step=$BEACON_PULSE_SECS
+    [ "$step" -le "$remaining" ] || step=$remaining
+    sleep "$step"
+    remaining=$((remaining - step))
+    beacon_pulse
+  done
+}
+
     rejected_checks=
     contribution_check_output=
     for c in "$STATE"/*.check.sh; do
@@ -4468,6 +4532,7 @@ EOF
             triage_log "retired a merge poll armed on secondmate $id without reporting an outcome"
             continue
           fi
+  beacon_pulse
           if ! fm_merge_authority_read "$STATE" "$id" \
               "$provider" "$host" "$path" "$number"; then
             triage_log "no matching persisted merge authority for $id; recording an external merge outcome"
@@ -4484,6 +4549,7 @@ EOF
           if [ -n "$merge_authority_record_identity" ] \
             && ! fm_merge_authority_remove_if_matches "$STATE" "$id" \
               "$provider" "$host" "$path" "$number" "$merge_authority" \
+  beacon_pulse
               "$merge_authority_record_identity"; then
             triage_log "published merge outcome for $id but could not retire its authority record"
             exit 1
@@ -4492,6 +4558,7 @@ EOF
           pr_poll_control_release || exit 1
           touch "$STATE/.last-check"
           if [ "$FM_MERGE_OUTCOME_ALREADY_RECORDED" = true ]; then
+  beacon_pulse
             triage_log "absorbed duplicate merged PR poll result for $id"
             continue
           fi
@@ -4502,6 +4569,7 @@ EOF
         touch "$STATE/.last-check"
         wake "$reason"
       fi
+    beacon_pulse
       pr_poll_control_release || exit 1
     done
     if [ -n "$rejected_checks" ]; then
@@ -4523,7 +4591,8 @@ EOF
   # signature for an already-pending file (last write wins below).
   pending=$(scan_signals)
   if [ -n "$pending" ]; then
-    sleep "$SIGNAL_GRACE"
+  beacon_pulse
+    sleep_pulsing "$SIGNAL_GRACE"
     pending=$(printf '%s\n%s' "$pending" "$(scan_signals)")
     # The final coalesced signal set is the watcher-carried status-change
     # trigger for this home's published summary. Start it before either
@@ -4536,6 +4605,7 @@ EOF
       [ -n "$sf" ] || continue
       case " $files " in *" $f "*) ;; *) files="$files $f" ;; esac
     done <<EOF
+      beacon_pulse
 $pending
 EOF
     reason="signal:$files"
@@ -4805,6 +4875,7 @@ EOF
             # it keeps the window silent, so the marker it left standing is the
             # record that this hash is still the ladder's. Re-entering through it
             # is what keeps the dead-record probe consulted for the rest of the
+    beacon_pulse
             # horizon, on this route as on the three that reach the ladder
             # unconditionally. The gate asks whether that marker is there, not
             # how old it is: the horizon belongs to the ladder, which reads the
@@ -4831,6 +4902,7 @@ EOF
           #     Surface immediately so firstmate inspects the inconclusive state
           #     (it may be done via an interactive menu that wrote no done: status,
           #     waiting on a decision, or wedged) instead of leaving the finish to
+    beacon_pulse
           #     wait out the timer.
           if [ "$(cat "$sf" 2>/dev/null || true)" != "$h" ]; then
             task=$(window_to_task "$w" "$STATE")
@@ -4973,3 +5045,4 @@ EOF
   # else the blind poll sleep. See event_wait_or_sleep.
   event_wait_or_sleep
 done
+  beacon_pulse
