@@ -2855,6 +2855,45 @@ handle_paused_stale() {  # <window> <task> <hash>
   triage_log "absorbed stale ($detail, age ${age}s): $win"
 }
 
+# Bare-stale repeat bound. A worker whose last record is captain-relevant (done,
+# needs-decision, an old paused) and whose pane is idle surfaces one `stale:` the
+# first time its pane stops moving, and used to surface another one every time the
+# pane hash changed again with the status log exactly where it was - most of the
+# 248 actionable-stale cycle exits in 4.5 days, each a 60-225 s turn. The first
+# sight already told firstmate; a repeat with the same status state and nothing
+# unread adds nothing. The marker records the status signature the stale was
+# surfaced under, so the repeat is absorbed (and logged) only while the log has
+# not moved, and only for PAUSE_RESURFACE_SECS: past that cadence the pane
+# surfaces again, so a forgotten finished worker still resurfaces. A busy pane
+# means work resumed and drops the marker.
+stale_status_repeat_record() {  # <window-key> <task>
+  local sig
+  sig=$(fm_wake_signal_sig "$STATE/$2.status") || return 0
+  printf '%s' "$sig" > "$STATE/.stale-status-$1" 2>/dev/null || true
+}
+
+task_has_unread_surface() {  # <task>
+  local lines line
+  lines=$(status_new_lines_since_cursor "$STATE/$1.status") || return 0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    status_line_is_unread_surface "$line" && return 0
+  done <<EOF
+$lines
+EOF
+  return 1
+}
+
+stale_status_repeat_absorbable() {  # <window-key> <task>
+  local key=$1 task=$2 f="$STATE/.stale-status-$1" recorded current
+  [ -s "$f" ] || return 1
+  [ "$(age_of "$f")" -lt "$PAUSE_RESURFACE_SECS" ] || return 1
+  recorded=$(cat "$f" 2>/dev/null) || return 1
+  current=$(fm_wake_signal_sig "$STATE/$task.status") || return 1
+  [ "$recorded" = "$current" ] || return 1
+  ! task_has_unread_surface "$task"
+}
+
 # Declared-pause verdict cache. A window whose worker declared a wait is re-read
 # on every poll only to be absorbed again: each poll pays the agent-liveness
 # probe, the status signature, the throttle bookkeeping and a triage line, which
@@ -4971,6 +5010,8 @@ EOF
     # content cannot suppress stale detection. Read once per window per poll and
     # reused below so a busy verdict is consistent within one cycle.
     if window_is_busy "$w" "$tail40"; then busy_now=0; else busy_now=1; fi
+    # Work resumed: the next idle pane is a new first sight, whatever the log says.
+    [ "$busy_now" -ne 0 ] || [ ! -e "$STATE/.stale-status-$key" ] || : > "$STATE/.stale-status-$key"
     if [ "$h" = "$prev" ]; then
       n=$(( $(cat "$cf" 2>/dev/null || echo 0) + 1 ))
       echo "$n" > "$cf"
@@ -5019,6 +5060,11 @@ EOF
               date +%s > "$ssf"
               clear_write_tracking "$key"
               triage_log "absorbed stale (provably working, overriding a stale captain-relevant status): $w"
+            elif stale_status_repeat_absorbable "$key" "$task"; then
+              printf '%s' "$h" > "$sf"
+              wedge_episode_end "$key" 0 1
+              clear_write_tracking "$key"
+              triage_log "absorbed bare stale (status log unchanged since this pane was surfaced, nothing unread, pane hash is new): $w"
             else
               # The line is captain-relevant and stays so, but when the backlog
               # says the captain already holds this work, further NEW pane hashes
@@ -5055,6 +5101,7 @@ EOF
                 stale_reason=$(parked_reason_with_note "$(stale_reason_naming_dialog "stale: $w" "$dialog")")
                 fm_wake_append stale "$w" "$stale_reason" || exit 1
                 stale_wait_record "$key"
+                stale_status_repeat_record "$key" "$task"
                 [ "$hold_parked" -eq 0 ] || parked_record_surfaced "$key" "$task" "$w"
                 printf '%s' "$h" > "$sf"
                 # Pre-cap shape kept the count here (keep-count contract).
