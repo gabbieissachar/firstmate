@@ -3426,7 +3426,10 @@ age_of() {  # seconds since file mtime; "due immediately" if missing
 # when the only bytes it grew past the classified offset are this home's own
 # bookkeeping appends; fm_wake_signal_seen_current (bin/fm-wake-lib.sh) owns that
 # rule and every other signature change still reads as unreported.
-# Pure read: prints one "<seen-file>\t<sig>\t<file>" line per changed file.
+# Pure read except for one self-heal: a status file whose signature moved with no
+# appended byte is repaired in place and not printed (fm_wake_signal_replay_heal),
+# with one triage-log line naming the differing component.
+# Prints one "<seen-file>\t<sig>\t<file>" line per changed file.
 # The caller records reported state only after surfacing or intentional absorption,
 # and commits a status classification position only after a successful span read.
 scan_signals() {
@@ -3437,6 +3440,7 @@ scan_signals() {
   exclude=$(status_scan_parent_channel_exclude "$STATE")
   for f in "$STATE"/*.status "$STATE"/*.turn-ended; do
     [ "$f" = "$exclude" ] && continue
+    beacon_pulse
     if [ ! -e "$f" ]; then
       case "$f" in *.status) [ -L "$f" ] || continue ;; *) continue ;; esac
     fi
@@ -3444,7 +3448,13 @@ scan_signals() {
     [ -n "$sig" ] || continue
     sf=$(fm_wake_signal_seen_path "$STATE" "$f")
     case "$f" in
-      *.status) fm_wake_signal_seen_current "$STATE" "$f" && continue ;;
+      *.status)
+        FM_WAKE_SIGNAL_REPLAY_NOTE=
+        if fm_wake_signal_seen_current "$STATE" "$f"; then
+          [ -z "$FM_WAKE_SIGNAL_REPLAY_NOTE" ] || triage_log "$(basename "$f"): $FM_WAKE_SIGNAL_REPLAY_NOTE"
+          continue
+        fi
+        ;;
       *) [ "$sig" = "$(cat "$sf" 2>/dev/null)" ] && continue ;;
     esac
     printf '%s\t%s\t%s\n' "$sf" "$sig" "$f"
@@ -3526,7 +3536,6 @@ run_check_process() {
   if [ "${FM_CHECK_FORCE_FALLBACK:-0}" != 1 ] && command -v timeout >/dev/null 2>&1; then
     exec timeout "$CHECK_TIMEOUT" bash "$c" "$@"
   elif [ "${FM_CHECK_FORCE_FALLBACK:-0}" != 1 ] && command -v gtimeout >/dev/null 2>&1; then
-    beacon_pulse
     exec gtimeout "$CHECK_TIMEOUT" bash "$c" "$@"
   else
     # shellcheck disable=SC2016  # single quotes are deliberate: Perl expands its own variables.
@@ -3710,6 +3719,7 @@ signal_files_actionable() {  # <status-file> ...
   for f in "$@"; do
     case "$f" in *.status) ;; *) continue ;; esac
     [ -e "$f" ] || [ -L "$f" ] || continue
+    beacon_pulse
     task=$(basename "$f"); task="${task%.status}"
     record=''; needs_decision=0
     status_span_first_actionable_record "$f" \
@@ -3775,6 +3785,7 @@ heartbeat_scan_finds_actionable() {
   for f in "$STATE"/*.status; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     [ "$f" = "$exclude" ] && continue
+    beacon_pulse
     task=$(basename "$f"); task="${task%.status}"
     record=$(status_span_first_actionable_record "$f" "$(hb_surfaced_offset "$task")")
     rc=$?
@@ -3841,7 +3852,6 @@ event_wait_or_sleep() {
   if [ "${#windows[@]}" -eq 0 ]; then
     sleep "$POLL"
     return
-    beacon_pulse
   fi
 
   # Memoized capability probe (fm_backend_events_capable runs a heavy schema
@@ -3907,7 +3917,6 @@ fi
 # the whole home would sit disarmed while presenting as supervised. A watcher
 # that refuses to arm is loud through an existing, independent, proven path:
 # the liveness guard's WATCHER DOWN banner in firstmate's own session. The
-    beacon_pulse
 # message shape is reconcile's own, so the operator reads one refusal in both
 # places. The refusal goes to stdout because bin/fm-watch-arm.sh relays the
 # child's stdout and recognises `watcher: FAILED` as the typed failure line.
@@ -4114,8 +4123,13 @@ startup_lock_failed() {
   exit 1
 }
 WATCHER_RECOVERY_PENDING=0
+# A reclaimed dead-pid lock means a predecessor crashed: its recovery is always
+# announced. Later lock acquisitions reset FM_LOCK_RECOVERED_PID, so the fact is
+# kept here for resurface_absorbable.
+WATCHER_RECOVERED_CRASH=0
 if [ -n "${FM_LOCK_RECOVERED_PID:-}" ]; then
   WATCHER_RECOVERY_PENDING=1
+  WATCHER_RECOVERED_CRASH=1
 fi
 if [ "${FM_WATCH_HANDLING_SUCCESSOR:-0}" != 1 ] \
   && [ "${FM_WATCH_FOREGROUND_CHECKPOINT:-0}" != 1 ]; then
@@ -4245,7 +4259,125 @@ resurface_after_downtime() {
     fi
     [ "$FM_RECOVERY_MARKER_ACTION" = recover ] || return 0
   fi
+  # The announcement exists so the home drains what a watcher gap may have left
+  # behind. When the drain would find nothing - no queued row, no open decision,
+  # no unread note, no branch outcome - the announcement is a 70-90 s drain turn
+  # that finds nothing, and every gap used to cost one (145 gaps in four days in
+  # one home). The episode is then retired here, the way the drain would retire
+  # it, so the away return brief does not read it as a gap and the next arm does
+  # not decide it again. Anything the drain could present, a crashed predecessor,
+  # or an episode that moved under us still wakes.
+  if resurface_absorbable; then
+    WATCHER_RECOVERY_PENDING=0
+    triage_log "absorbed rearm-resurface: a downtime episode with nothing queued, no open decision, no unread note and no branch outcome, retired generation $RESURFACE_RETIRED_GENERATION"
+    return 0
+  fi
+  resurface_wake_log
   wake "check: rearm-resurface"
+}
+
+# 0 when some status log still carries an open decision. The drain lists them as
+# OPEN DECISIONS even when no wake row was queued.
+home_has_open_decisions() {
+  local f
+  for f in "$STATE"/*.status; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    [ -z "$(status_open_decisions "$f")" ] || return 0
+  done
+  return 1
+}
+
+# 0 when the drain could present something this episode might be hiding. Any
+# reading that fails counts as something to present: uncertainty wakes.
+resurface_carries_something() {
+  local unread
+  home_has_open_decisions && return 0
+  unread=$(scan_unread_surface_lines "$STATE") || return 0
+  [ -z "$unread" ] || return 0
+  if [ -s "$STATE/branch-outcomes.jsonl" ]; then
+    unread=$("$SCRIPT_DIR/fm-branch-outcome.sh" unread 2>/dev/null) || return 0
+    [ -z "$unread" ] || return 0
+    unread=$("$SCRIPT_DIR/fm-branch-outcome.sh" unprocessed 2>/dev/null) || return 0
+    [ -z "$unread" ] || return 0
+  fi
+  return 1
+}
+
+# 0 and the generation in RESURFACE_RETIRED_GENERATION when this episode carries
+# nothing and was retired. The episode is the announced downtime generation the
+# arm check just minted; the retiring acknowledgement is generation-bound, so a
+# row appended since publishes a fresh generation and the acknowledgement
+# refuses, which leaves the wake to fire.
+RESURFACE_RETIRED_GENERATION=
+resurface_absorbable() {
+  local generation
+  RESURFACE_RETIRED_GENERATION=
+  [ "$WATCHER_RECOVERED_CRASH" -ne 1 ] || return 1
+  [ ! -s "$FM_WAKE_QUEUE" ] || return 1
+  resurface_carries_something && return 1
+  fm_recovery_marker_snapshot "$WATCHER_DOWNTIME_MARKER" || return 1
+  case "$FM_RECOVERY_MARKER_TOKEN" in announced:downtime:*) ;; *) return 1 ;; esac
+  generation=${FM_RECOVERY_MARKER_TOKEN##*:}
+  fm_recovery_marker_ack "$WATCHER_DOWNTIME_MARKER" "$generation" || return 1
+  RESURFACE_RETIRED_GENERATION=$generation
+}
+
+# One diagnostic line per rearm-resurface that does wake, so the next burst can
+# say what carried it: the marker token and the oldest queued row.
+resurface_wake_log() {
+  local rows oldest
+  rows=0
+  oldest=
+  if [ -f "$FM_WAKE_QUEUE" ]; then
+    rows=$(wc -l < "$FM_WAKE_QUEUE" | tr -d '[:space:]')
+    oldest=$(head -n 1 "$FM_WAKE_QUEUE" | cut -f3,4)
+  fi
+  fm_recovery_marker_snapshot "$WATCHER_DOWNTIME_MARKER" || true
+  triage_log "rearm-resurface wakes: marker=${FM_RECOVERY_MARKER_TOKEN:-none} queued_rows=${rows:-0} oldest=${oldest:-none}"
+}
+
+# Liveness beacon pulses. The beacon (state/.last-watcher-beat) is what every
+# arm, guard and fm-inbox verdict reads to decide whether this watcher is alive.
+# It used to be touched once per loop iteration, and an iteration can take
+# minutes on a loaded host (a signal scan plus SIGNAL_GRACE, one capture and one
+# inbox check per window, pane and PR polls), so a healthy watcher aged past the
+# stall grace: arms refused to replace it, fm-inbox reported its consumer down,
+# and the turn-end guard reported supervision off. beacon_pulse refreshes it from
+# inside the BOUNDED phases only, at most once per FM_WATCH_BEACON_PULSE_SECS,
+# and only while this process still owns the singleton lock, so a watcher that
+# was taken over never refreshes its successor's beacon. A pulse is an in-process
+# touch rather than a background timer on purpose: a killed or wedged watcher
+# stops pulsing at once, and every existing wedge detector keeps its meaning.
+BEACON_PULSE_SECS=${FM_WATCH_BEACON_PULSE_SECS:-10}
+case "$BEACON_PULSE_SECS" in ''|*[!0-9]*|0) BEACON_PULSE_SECS=10 ;; esac
+BEACON_PULSED_AT=0
+
+beacon_touch() {
+  touch "$STATE/.last-watcher-beat" 2>/dev/null || true
+  fm_epoch_seconds_to BEACON_PULSED_AT
+}
+
+beacon_pulse() {
+  local now owner=
+  fm_epoch_seconds_to now
+  [ "$now" -lt "$BEACON_PULSED_AT" ] || [ $((now - BEACON_PULSED_AT)) -ge "$BEACON_PULSE_SECS" ] || return 0
+  { IFS= read -r owner < "$WATCH_LOCK/pid"; } 2>/dev/null || owner=
+  [ "$owner" = "$WATCHER_PID" ] || return 0
+  beacon_touch
+}
+
+# A wait that pulses: SIGNAL_GRACE is 30 s by default, and the beacon must not
+# age through all of it.
+sleep_pulsing() {  # <seconds>
+  local remaining=$1 step
+  case "$remaining" in ''|*[!0-9]*) sleep "$remaining"; beacon_pulse; return 0 ;; esac
+  while [ "$remaining" -gt 0 ]; do
+    step=$BEACON_PULSE_SECS
+    [ "$step" -le "$remaining" ] || step=$remaining
+    sleep "$step"
+    remaining=$((remaining - step))
+    beacon_pulse
+  done
 }
 
 while :; do
@@ -4328,6 +4460,7 @@ while :; do
   # repost after grace, and escalate once if the recovery turn is also missed.
   # No conversation scraping; unresolved records are never silently expired.
   fm_pending_reply_tick "$STATE" || true
+  beacon_pulse
 
   open_decision_reminder_tick || {
     echo 'watcher: open-decision reminder check failed' >&2
@@ -4344,6 +4477,7 @@ while :; do
     echo "watcher: secondmate liveness check failed" >&2
     exit 1
   }
+  beacon_pulse
 
   # A live secondmate endpoint does not prove that its own wake loop is alive.
   # Observe the foreign queue before the rest of this cycle so an aged row wakes
@@ -4352,6 +4486,7 @@ while :; do
     echo "watcher: secondmate wake-loop observation failed" >&2
     exit 1
   }
+  beacon_pulse
 
   # Context rollover: a detached, cadence-gated pass that never wakes by itself.
   rollover_tick
@@ -4362,6 +4497,7 @@ while :; do
   # whose owner is gone. It is a no-op with nothing registered.
   if [ -d "$STATE/procevent" ]; then
     FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-procevent.sh" reconcile >/dev/null 2>&1 || true
+    beacon_pulse
   fi
   # Then deliver any queued-but-unsurfaced result, including one a runner
   # published while this watcher was between cycles.
@@ -4383,6 +4519,7 @@ while :; do
   else
     triage_log "inactive-outcome reconciliation unavailable"
   fi
+  beacon_pulse
 
   # Slow per-task checks (firstmate writes these, e.g. a merged-PR poll).
   # Time-based via .last-check mtime so the cadence survives watcher restarts.
@@ -4392,71 +4529,11 @@ while :; do
   # never run until the fleet went quiet. Checks are due only every
   # CHECK_INTERVAL, so most cycles skip this block and fall straight through.
   if [ "$(age_of "$STATE/.last-check")" -ge "$CHECK_INTERVAL" ]; then
-# 0 when some status log still carries an open decision of its own. The drain
-# lists them as OPEN DECISIONS even when no wake row was queued, so a downtime
-# episode that hides one is worth a wake.
-home_has_open_decisions() {
-  local f
-  for f in "$STATE"/*.status; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    [ -z "$(status_open_decisions "$f")" ] || return 0
-  done
-  return 1
-}
-
-resurface_wake_warranted() {
-  [ ! -s "$FM_WAKE_QUEUE" ] || return 0
-  home_has_open_decisions
-}
-
-# Liveness beacon pulses. The beacon (state/.last-watcher-beat) is what every
-# arm, guard and fm-inbox verdict reads to decide whether this watcher is alive.
-# It used to be touched once per loop iteration, and an iteration can take
-# minutes on a loaded host (a signal scan plus SIGNAL_GRACE, one capture and one
-# inbox check per window, pane and PR polls), so a healthy watcher aged past the
-# stall grace: arms refused to replace it, fm-inbox reported its consumer down,
-# and the turn-end guard reported supervision off. beacon_pulse refreshes it from
-# inside the BOUNDED phases only, at most once per FM_WATCH_BEACON_PULSE_SECS,
-# and only while this process still owns the singleton lock, so a watcher that
-# was taken over never refreshes its successor's beacon. A pulse is an in-process
-# touch rather than a background timer on purpose: a killed or wedged watcher
-# stops pulsing at once, and every existing wedge detector keeps its meaning.
-BEACON_PULSE_SECS=${FM_WATCH_BEACON_PULSE_SECS:-10}
-case "$BEACON_PULSE_SECS" in ''|*[!0-9]*|0) BEACON_PULSE_SECS=10 ;; esac
-BEACON_PULSED_AT=0
-
-beacon_touch() {
-  touch "$STATE/.last-watcher-beat" 2>/dev/null || true
-  fm_epoch_seconds_to BEACON_PULSED_AT
-}
-
-beacon_pulse() {
-  local now owner=
-  fm_epoch_seconds_to now
-  [ "$now" -lt "$BEACON_PULSED_AT" ] || [ $((now - BEACON_PULSED_AT)) -ge "$BEACON_PULSE_SECS" ] || return 0
-  { IFS= read -r owner < "$WATCH_LOCK/pid"; } 2>/dev/null || owner=
-  [ "$owner" = "$WATCHER_PID" ] || return 0
-  beacon_touch
-}
-
-# A wait that pulses: SIGNAL_GRACE is 30 s by default, and the beacon must not
-# age through all of it.
-sleep_pulsing() {  # <seconds>
-  local remaining=$1 step
-  case "$remaining" in ''|*[!0-9]*) sleep "$remaining"; beacon_pulse; return 0 ;; esac
-  while [ "$remaining" -gt 0 ]; do
-    step=$BEACON_PULSE_SECS
-    [ "$step" -le "$remaining" ] || step=$remaining
-    sleep "$step"
-    remaining=$((remaining - step))
-    beacon_pulse
-  done
-}
-
     rejected_checks=
     contribution_check_output=
     for c in "$STATE"/*.check.sh; do
       [ -e "$c" ] || continue
+      beacon_pulse
       is_pr_poll=0
       if [ "$(basename "$c")" = x-watch.check.sh ]; then
         if fmx_poll_shim_valid "$c" "$FM_HOME" "$FM_ROOT" \
@@ -4532,7 +4609,6 @@ EOF
             triage_log "retired a merge poll armed on secondmate $id without reporting an outcome"
             continue
           fi
-  beacon_pulse
           if ! fm_merge_authority_read "$STATE" "$id" \
               "$provider" "$host" "$path" "$number"; then
             triage_log "no matching persisted merge authority for $id; recording an external merge outcome"
@@ -4549,7 +4625,6 @@ EOF
           if [ -n "$merge_authority_record_identity" ] \
             && ! fm_merge_authority_remove_if_matches "$STATE" "$id" \
               "$provider" "$host" "$path" "$number" "$merge_authority" \
-  beacon_pulse
               "$merge_authority_record_identity"; then
             triage_log "published merge outcome for $id but could not retire its authority record"
             exit 1
@@ -4558,7 +4633,6 @@ EOF
           pr_poll_control_release || exit 1
           touch "$STATE/.last-check"
           if [ "$FM_MERGE_OUTCOME_ALREADY_RECORDED" = true ]; then
-  beacon_pulse
             triage_log "absorbed duplicate merged PR poll result for $id"
             continue
           fi
@@ -4569,7 +4643,6 @@ EOF
         touch "$STATE/.last-check"
         wake "$reason"
       fi
-    beacon_pulse
       pr_poll_control_release || exit 1
     done
     if [ -n "$rejected_checks" ]; then
@@ -4591,7 +4664,6 @@ EOF
   # signature for an already-pending file (last write wins below).
   pending=$(scan_signals)
   if [ -n "$pending" ]; then
-  beacon_pulse
     sleep_pulsing "$SIGNAL_GRACE"
     pending=$(printf '%s\n%s' "$pending" "$(scan_signals)")
     # The final coalesced signal set is the watcher-carried status-change
@@ -4603,9 +4675,22 @@ EOF
     files=""
     while IFS=$(printf '\t') read -r sf sig f; do
       [ -n "$sf" ] || continue
-      case " $files " in *" $f "*) ;; *) files="$files $f" ;; esac
+      case " $files " in
+        *" $f "*) ;;
+        *)
+          files="$files $f"
+          # A status file queued with no new byte is a replay the self-heal could
+          # not repair (an unreadable or replaced file, say). Name what differed,
+          # which is the only way to settle what invalidates the markers.
+          case "$f" in
+            *.status)
+              replay_note=$(fm_wake_signal_replay_describe "$STATE" "$f") \
+                && triage_log "$(basename "$f"): queued as a signal with no new bytes: $replay_note"
+              ;;
+          esac
+          ;;
+      esac
     done <<EOF
-      beacon_pulse
 $pending
 EOF
     reason="signal:$files"
@@ -4670,7 +4755,7 @@ EOF
             fm_wake_status_reported_commit "$STATE" "$f" "$sig" || true
             mark_surface_reported "$f" "$sig" || true
             ;;
-          *) printf '%s' "$sig" > "$sf" ;;
+          *) status_marker_write_atomic "$sf" "$sig" ;;
         esac
       done <<EOF
 $pending
@@ -4686,7 +4771,7 @@ EOF
     else
       while IFS=$(printf '\t') read -r sf sig f; do
         [ -n "$sf" ] || continue
-        case "$f" in *.status) ;; *) printf '%s' "$sig" > "$sf" ;; esac
+        case "$f" in *.status) ;; *) status_marker_write_atomic "$sf" "$sig" ;; esac
       done <<EOF
 $pending
 EOF
@@ -4718,6 +4803,7 @@ EOF
   # crossed turn bound already handed to the away-mode daemon).
   PARKED_DEFERRED_REASON=
   while IFS= read -r w; do
+    beacon_pulse
     kind=$(window_kind "$w")
     task=$(window_to_task "$w" "$STATE")
     # Steering-inbox loss detection runs before the secondmate stale
@@ -4744,6 +4830,7 @@ EOF
     fi
     watcher_capture "$(window_backend "$w")" "$w" 40 "$(window_label "$w")" || continue
     tail40=$WATCHER_CAPTURE
+    beacon_pulse
     # The matcher is already defined in this shell. It reads the capture this
     # poll already takes, and a miss drops a name the away daemon saved.
     dialog=$(fm_composer_blocking_dialog "$tail40") || dialog=
@@ -4875,7 +4962,6 @@ EOF
             # it keeps the window silent, so the marker it left standing is the
             # record that this hash is still the ladder's. Re-entering through it
             # is what keeps the dead-record probe consulted for the rest of the
-    beacon_pulse
             # horizon, on this route as on the three that reach the ladder
             # unconditionally. The gate asks whether that marker is there, not
             # how old it is: the horizon belongs to the ladder, which reads the
@@ -4902,7 +4988,6 @@ EOF
           #     Surface immediately so firstmate inspects the inconclusive state
           #     (it may be done via an interactive menu that wrote no done: status,
           #     waiting on a decision, or wedged) instead of leaving the finish to
-    beacon_pulse
           #     wait out the timer.
           if [ "$(cat "$sf" 2>/dev/null || true)" != "$h" ]; then
             task=$(window_to_task "$w" "$STATE")
@@ -5002,6 +5087,7 @@ EOF
     wake "$PARKED_DEFERRED_REASON"
   fi
 
+  beacon_pulse
   # Heartbeat: the watcher runs a cheap fleet-scan at a regular cadence no matter
   # what. Time-based via .last-heartbeat mtime; interval doubles per consecutive
   # no-change heartbeat (idle fleet) up to HEARTBEAT_MAX, and resets on any
@@ -5045,4 +5131,3 @@ EOF
   # else the blind poll sleep. See event_wait_or_sleep.
   event_wait_or_sleep
 done
-  beacon_pulse

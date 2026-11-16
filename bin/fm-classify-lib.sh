@@ -1772,6 +1772,60 @@ status_observed_signature() {
   printf 'r1:%s' "$encoded"
 }
 
+# Decode a status reported signature (r1:<hex>, from status_observed_signature)
+# into STATUS_SIGNATURE_PARTS, in the encoded order: size, ident, path_state,
+# link_target, access, kind. Fails on anything that is not a well-formed
+# six-part signature, so a caller never names a component from garbage.
+STATUS_SIGNATURE_PARTS=()
+status_signature_decode() {  # <r1:hex>
+  local hex field='' pair i len part
+  STATUS_SIGNATURE_PARTS=()
+  case "$1" in r1:*) hex=${1#r1:} ;; *) return 1 ;; esac
+  case "$hex" in ''|*[!0-9a-f]*) return 1 ;; esac
+  len=${#hex}
+  [ $((len % 2)) -eq 0 ] || return 1
+  i=0
+  while [ "$i" -lt "$len" ]; do
+    pair=${hex:i:2}
+    if [ "$pair" = 00 ]; then
+      printf -v part '%b' "$field"
+      STATUS_SIGNATURE_PARTS+=("$part")
+      field=''
+    else
+      field="$field\\x$pair"
+    fi
+    i=$((i + 2))
+  done
+  printf -v part '%b' "$field"
+  STATUS_SIGNATURE_PARTS+=("$part")
+  [ "${#STATUS_SIGNATURE_PARTS[@]}" -eq 6 ]
+}
+
+# The comma-separated names of the signature components that differ between two
+# reported signatures, in STATUS_SIGNATURE_DIFF. A signature that does not decode
+# reads as one unparseable component, so the triage log never goes silent about
+# why a status file looked changed.
+STATUS_SIGNATURE_DIFF=
+status_signature_diff() {  # <old-signature> <new-signature>
+  local -a old new
+  local names=(size ident path_state link_target access kind) i out=
+  STATUS_SIGNATURE_DIFF=
+  if ! status_signature_decode "$1"; then
+    case "$1" in unverifiable) STATUS_SIGNATURE_DIFF=reported-unverifiable ;; *) STATUS_SIGNATURE_DIFF=reported-unparseable ;; esac
+    return 0
+  fi
+  old=("${STATUS_SIGNATURE_PARTS[@]}")
+  if ! status_signature_decode "$2"; then
+    STATUS_SIGNATURE_DIFF=current-unparseable
+    return 0
+  fi
+  new=("${STATUS_SIGNATURE_PARTS[@]}")
+  for i in "${!names[@]}"; do
+    [ "${old[$i]}" = "${new[$i]}" ] || out="${out:+$out,}${names[$i]}"
+  done
+  STATUS_SIGNATURE_DIFF=${out:-none}
+}
+
 status_presentation_marker_reported_matches() {
   local raw
   raw=$(cat "$1" 2>/dev/null) || return 1
@@ -1791,13 +1845,25 @@ status_presentation_marker_offset() {
   printf '%s' "$offset"
 }
 
+# Publish a marker whole or not at all. A plain truncating redirect leaves an
+# empty marker when its writer is killed between the truncate and the write, and
+# an empty marker reads as "never reported", so every wake the marker gates would
+# replay. The temporary file sits in the marker's own directory so the rename
+# never crosses a filesystem.
+status_marker_write_atomic() {  # <marker> <content>
+  local marker=$1 tmp
+  tmp="$marker.tmp.$$.${RANDOM:-0}"
+  printf '%s' "$2" > "$tmp" 2>/dev/null || return 1
+  mv -f -- "$tmp" "$marker" 2>/dev/null
+}
+
 status_presentation_marker_report() {
   local marker=$1 reported=$2 raw classified=-
   _status_presentation_signature_valid "$reported" || return 1
   if raw=$(cat "$marker" 2>/dev/null) && status_presentation_marker_parse "$raw"; then
     classified=$STATUS_PRESENTATION_CLASSIFIED
   fi
-  printf 'v2\t%s\t%s' "$reported" "$classified" > "$marker"
+  status_marker_write_atomic "$marker" "v2"$'\t'"$reported"$'\t'"$classified"
 }
 
 status_presentation_marker_commit() {
@@ -1807,7 +1873,7 @@ status_presentation_marker_commit() {
   [ -n "$ident" ] && [ "$ident" = "$current" ] || return 1
   reported=$(status_observed_signature "$file" "$endpoint" "$ident") || return 1
   classified="${endpoint}@${ident}"
-  printf 'v2\t%s\t%s' "$reported" "$classified" > "$marker"
+  status_marker_write_atomic "$marker" "v2"$'\t'"$reported"$'\t'"$classified"
 }
 
 # An optional archive filename is supplied only by teardown. The caller owns

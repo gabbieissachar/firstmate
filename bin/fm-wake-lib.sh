@@ -3021,11 +3021,81 @@ fm_wake_signal_reported_current() {  # <state> <file>
   esac
 }
 
+# Replay self-heal. A status file whose reported signature differs from the
+# marker's although no byte was appended is a replay, not a signal: every such
+# file used to be queued once per distinct signature, so a restart or a mass
+# change woke the home for dozens of files whose last lines were old (the
+# leader-esim bursts of about 40 signal wakes with an empty UNREAD STATUS).
+# Two independent proofs that nothing new exists license the heal, and both
+# require a readable regular non-symlink file:
+#   - the marker parses and its classified position is exactly the file's
+#     current size and identity, so every byte was already classified and only
+#     a component of the reported signature (access, kind, a transient
+#     size-error or identity-error capture) moved; or
+#   - the marker is torn or gone, and the drain's own presentation cursor says
+#     the whole current file was presented to the home.
+# The heal rewrites the marker whole (status_presentation_marker_commit) and
+# leaves one note in FM_WAKE_SIGNAL_REPLAY_NOTE for the watcher's triage log. A
+# real append, a replaced file (identity moved), an unreadable file, a symlink
+# and a non-regular file never heal, so they still report exactly as before.
+FM_WAKE_SIGNAL_REPLAY_NOTE=
+fm_wake_signal_replay_heal() {  # <state> <status-file>
+  local state=$1 f=$2 marker raw size ident cur_sig why cursor
+  FM_WAKE_SIGNAL_REPLAY_NOTE=
+  _fm_wake_require_classify || return 1
+  [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || return 1
+  _fm_status_read_ident_size "$f" || return 1
+  ident=$_FM_STAT_IDENTITY
+  size=${_FM_STAT_SIZE//[[:space:]]/}
+  case "$size" in ''|*[!0-9]*) return 1 ;; esac
+  [ -n "$ident" ] || return 1
+  marker=$(fm_wake_signal_seen_path "$state" "$f")
+  cur_sig=$(status_observed_signature "$f" "$size" "$ident") || return 1
+  if raw=$(cat "$marker" 2>/dev/null) && status_presentation_marker_parse "$raw"; then
+    [ "$STATUS_PRESENTATION_CLASSIFIED" = "${size}@${ident}" ] || return 1
+    status_signature_diff "$STATUS_PRESENTATION_REPORTED" "$cur_sig"
+    why=$STATUS_SIGNATURE_DIFF
+  else
+    cursor=$(status_presentation_cursor_offset "$f") || return 1
+    [ "$cursor" = "$size" ] || return 1
+    if [ -e "$marker" ]; then why=marker-unparseable; else why=marker-absent; fi
+  fi
+  status_presentation_marker_commit "$marker" "$f" "$size" "$ident" || return 1
+  FM_WAKE_SIGNAL_REPLAY_NOTE="replay healed with no new bytes: differing=$why"
+}
+
+# Prints "differing=<components>" and returns 0 when <status-file>'s signature
+# moved without appended bytes - the files the watcher is about to queue as a
+# replay - and returns 1 for a real append (the size moved with the identity
+# unchanged). This is what lets the triage log name the component that
+# differed, which is the only way to settle what invalidates the markers.
+fm_wake_signal_replay_describe() {  # <state> <status-file>
+  local state=$1 f=$2 marker raw cur_sig
+  _fm_wake_require_classify || return 1
+  [ -e "$f" ] || [ -L "$f" ] || return 1
+  marker=$(fm_wake_signal_seen_path "$state" "$f")
+  cur_sig=$(status_observed_signature "$f") || return 1
+  if ! raw=$(cat "$marker" 2>/dev/null); then
+    printf 'differing=marker-absent'
+    return 0
+  fi
+  if ! status_presentation_marker_parse "$raw"; then
+    printf 'differing=marker-unparseable'
+    return 0
+  fi
+  status_signature_diff "$STATUS_PRESENTATION_REPORTED" "$cur_sig"
+  case ",$STATUS_SIGNATURE_DIFF," in
+    *,size,*) case ",$STATUS_SIGNATURE_DIFF," in *,ident,*) ;; *) return 1 ;; esac ;;
+  esac
+  printf 'differing=%s' "$STATUS_SIGNATURE_DIFF"
+}
+
 # 0 when the state was already reported, or when the file is a readable regular
 # file that grew past the watcher's classified offset and every grown byte is in
 # this home's owned-append ledger. Owned-only growth past the classified offset
 # is this home's own bookkeeping and is not a new signal, so separate
-# --resolve-key answers do not each force a wake. Any other signature change
+# --resolve-key answers do not each force a wake. A signature change with no new
+# byte is healed (fm_wake_signal_replay_heal). Any other signature change
 # without owned growth is not a match, so uncertainty still reads as unreported.
 # This is the wake-scan predicate and answers only "should this wake the home?".
 # Presentation asks the different question and uses
@@ -3035,6 +3105,7 @@ fm_wake_signal_seen_current() {  # <state> <file>
   fm_wake_signal_reported_current "$1" "$2" && return 0
   case "$2" in *.status) ;; *) return 1 ;; esac
   _fm_wake_require_classify || return 1
+  fm_wake_signal_replay_heal "$1" "$2" && return 0
   classified=$(fm_wake_signal_seen_size "$1" "$2")
   size=$(_fm_status_file_size "$2") || return 1
   size=${size//[[:space:]]/}
