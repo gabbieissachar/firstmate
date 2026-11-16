@@ -234,11 +234,13 @@ If a durable row arrived after the announcement, the arm opens a fresh pending d
 A Codex foreground checkpoint skips the announced-episode reopen transition, so an already-announced generation stays announced while the checkpoint continues its bounded supervision.
 Its ordinary arm check still announces a never-announced generation, including one made pending by a durable queue append during the checkpoint.
 
-A watcher that finds a downtime episode to announce first asks whether the drain would present anything.
-It wakes with `check: rearm-resurface` when the queue holds a row, a status log holds an open decision or an unread note, or the branch-outcome store holds an unread or unprocessed outcome, and when it cannot read any of them.
+A home that creates `config/rearm-absorb` lets a watcher that finds a downtime episode to announce first ask whether the drain would present anything; without that file the episode is announced once, as above.
+With the file, the watcher wakes with `check: rearm-resurface` when the queue holds a row, a status log holds an open decision or an unread note, or the branch-outcome store holds an unread or unprocessed outcome, and when it cannot read any of them.
 Otherwise it retires the episode itself with the same generation-bound acknowledgement the drain would send, so the away return brief does not read the episode as a gap, and it leaves one `absorbed rearm-resurface` line in `state/.watch-triage.log`.
 Recovering a crashed predecessor's lock is never absorbed.
 Every wake that does go out logs the marker token, the queued-row count, and the oldest queued row to the same log, which is how a later burst names its cause.
+Most announcements that do go out carry a real row: a successor watcher the supervision host left running for main closes on its own `stale:` or `signal:` wake while main's turn is still running, that close goes to a capture nobody reads, and the next watcher announces the still-queued row as `check: rearm-resurface`.
+That is the continuity contract working, not a loop to absorb, so the lever against such a burst is fewer stale and signal wakes at their source.
 
 ### Generation reuse
 

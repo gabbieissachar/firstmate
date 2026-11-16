@@ -7,9 +7,9 @@
 # bound. The sweep must remove exactly what is provably dead and never touch a
 # live lock owner or a live window's marker, so every case here pairs what goes
 # with what must stay.
+
+# shellcheck disable=SC2016  # the sweep script handed to bash -c is single-quoted on purpose
 set -u
-# The sweep script handed to bash -c is single-quoted on purpose.
-# shellcheck disable=SC2016
 
 # shellcheck source=tests/watch-triage-helpers.sh
 . "$(dirname "${BASH_SOURCE[0]}")/watch-triage-helpers.sh"

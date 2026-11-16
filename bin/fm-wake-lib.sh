@@ -3089,6 +3089,7 @@ fm_wake_signal_replay_heal() {  # <state> <status-file>
     if [ -e "$marker" ]; then why='marker-unparseable'; else why='marker-absent'; fi
   fi
   status_presentation_marker_commit "$marker" "$f" "$size" "$ident" || return 1
+  # shellcheck disable=SC2034 # Read by bin/fm-watch.sh after fm_wake_signal_seen_current.
   FM_WAKE_SIGNAL_REPLAY_NOTE="replay healed with no new bytes: differing=$why"
 }
 

@@ -1824,6 +1824,7 @@ status_signature_diff() {  # <old-signature> <new-signature>
   for i in "${!names[@]}"; do
     [ "${old[$i]}" = "${new[$i]}" ] || out="${out:+$out,}${names[$i]}"
   done
+  # shellcheck disable=SC2034 # Read by bin/fm-wake-lib.sh after each diff.
   STATUS_SIGNATURE_DIFF=${out:-none}
 }
 

@@ -3584,6 +3584,7 @@ FM_WATCH_EXTENSION_LOG_KEEP_LINES=0   # opt-in Pi extension diagnostic log (stat
 FM_WATCHER_STALE_GRACE=300   # defaults to FM_GUARD_GRACE if set, else the poll-derived grace (docs/turnend-guard.md "Guard grace and the poll cadence"); seconds before a fresh arm refuses a live holder's stale beacon (attached arms: FM_WATCHER_STALL_BOUND)
 FM_WATCHER_STALL_BOUND=       # live-holder stall bound; default and arm/re-arm behavior: docs/turnend-guard.md "Guard grace and the poll cadence"
 FM_SIGNAL_GRACE=30      # seconds to coalesce nearby status and turn-end signals into one wake
+# config/rearm-absorb (an empty file): the watcher retires a downtime episode the drain would present nothing for, instead of announcing it as check: rearm-resurface (docs/watcher-continuity.md "Announcement"); off by default because it replaces the announce-an-empty-episode-once contract
 FM_WATCH_SWEEP_MIN_AGE=3600   # seconds an orphaned per-window marker, a dead marker temp file, or an unlinked lock-owner directory must be untouched before the watcher sweeps it; invalid or zero values use 3600
 FM_WATCH_SWEEP_INTERVAL=3600   # seconds between the watcher's state-directory sweeps (the first runs on a new watcher's first iteration); invalid or zero values use 3600
 FM_WATCH_SWEEP_MAX=300   # most files plus lock-owner directories one sweep removes, so a large backlog drains over several sweeps; invalid or zero values use 300

@@ -10,10 +10,9 @@
 # marker in place and wakes nothing; a real append, a replaced file, an
 # unreadable file and a symlink must still report. Every case here uses real
 # files and the real library, never a stub of the signature.
+
+# shellcheck disable=SC2016  # the scripts handed to in_wake_lib are single-quoted on purpose and expand in the shell that sources the library
 set -u
-# The scripts handed to in_wake_lib are single-quoted on purpose: they expand in
-# the shell that sources the library, not in this one.
-# shellcheck disable=SC2016
 
 # shellcheck source=tests/watch-triage-helpers.sh
 . "$(dirname "${BASH_SOURCE[0]}")/watch-triage-helpers.sh"
@@ -239,9 +238,28 @@ pending_downtime() {  # <state>
   chmod 600 "$1/.watcher-down"
 }
 
+# The absorb is opt-in per home: config/rearm-absorb next to the state directory.
+enable_rearm_absorb() {  # <case-dir>
+  mkdir -p "$1/config"
+  : > "$1/config/rearm-absorb"
+  FM_CONFIG_OVERRIDE="$1/config"
+  export FM_CONFIG_OVERRIDE
+}
+
+test_an_empty_episode_is_still_announced_without_the_opt_in() {
+  local dir state out pid
+  dir=$(make_case rearm-default); state="$dir/state"; out="$dir/watch.out"
+  pending_downtime "$state"
+  watch_bg "$state" "$dir/fakebin" "$out"; pid=$!
+  wait_for_exit "$pid" 300 || { reap "$pid"; fail "an empty downtime episode was not announced without config/rearm-absorb"; }
+  grep -Fx "check: rearm-resurface" "$out" >/dev/null || fail "the wake was not the rearm-resurface: $(cat "$out")"
+  pass "without config/rearm-absorb an empty downtime episode is announced once, as documented"
+}
+
 test_rearm_resurface_is_absorbed_when_nothing_is_queued() {
   local dir state out pid marker
   dir=$(make_case rearm-empty); state="$dir/state"; out="$dir/watch.out"
+  enable_rearm_absorb "$dir"
   pending_downtime "$state"
   watch_bg "$state" "$dir/fakebin" "$out"; pid=$!
   if ! wait_poll_cycle "$state" "$pid"; then
@@ -267,6 +285,7 @@ test_rearm_resurface_is_absorbed_when_nothing_is_queued() {
 test_rearm_resurface_still_wakes_for_an_unread_note() {
   local dir state out pid
   dir=$(make_case rearm-note); state="$dir/state"; out="$dir/watch.out"
+  enable_rearm_absorb "$dir"
   printf 'working: step\nnote: an informational line nobody presented\n' > "$state/noted.status"
   SCRIPT_FILE="$state/noted.status" in_wake_lib "$state" 'fm_wake_status_mark_current "$state" "$SCRIPT_FILE"' >/dev/null \
     || fail "could not prime the unread note"
@@ -280,6 +299,7 @@ test_rearm_resurface_still_wakes_for_an_unread_note() {
 test_rearm_resurface_still_wakes_after_a_crashed_predecessor() {
   local dir state out pid
   dir=$(make_case rearm-crashed); state="$dir/state"; out="$dir/watch.out"
+  enable_rearm_absorb "$dir"
   # A watcher that died without releasing its lock leaves a stale singleton; the
   # next watcher reclaims it, and that recovery is never absorbed.
   mkdir -p "$state/.watch.lock"
@@ -297,6 +317,7 @@ test_rearm_resurface_still_wakes_after_a_crashed_predecessor() {
 test_rearm_resurface_still_wakes_for_a_queued_row() {
   local dir state out pid
   dir=$(make_case rearm-queued); state="$dir/state"; out="$dir/watch.out"
+  enable_rearm_absorb "$dir"
   pending_downtime "$state"
   printf '%s\t1\tcheck\tseed\tcheck: seed recovery\n' "$(date +%s)" > "$state/.wake-queue"
   watch_bg "$state" "$dir/fakebin" "$out"; pid=$!
@@ -308,6 +329,7 @@ test_rearm_resurface_still_wakes_for_a_queued_row() {
 test_rearm_resurface_still_wakes_for_an_open_decision() {
   local dir state out pid
   dir=$(make_case rearm-decision); state="$dir/state"; out="$dir/watch.out"
+  enable_rearm_absorb "$dir"
   printf 'needs-decision [key=pick]: choose one\n' > "$state/held.status"
   SCRIPT_FILE="$state/held.status" in_wake_lib "$state" 'fm_wake_status_mark_current "$state" "$SCRIPT_FILE"' >/dev/null \
     || fail "could not prime the open decision"
@@ -326,6 +348,7 @@ test_killed_marker_writer_leaves_the_old_marker_whole
 test_watcher_stays_quiet_on_a_replay_and_logs_the_component
 test_watcher_still_wakes_on_a_real_append
 test_watcher_logs_the_component_of_a_replay_it_must_queue
+test_an_empty_episode_is_still_announced_without_the_opt_in
 test_rearm_resurface_is_absorbed_when_nothing_is_queued
 test_rearm_resurface_still_wakes_for_a_queued_row
 test_rearm_resurface_still_wakes_for_an_open_decision

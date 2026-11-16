@@ -2944,11 +2944,13 @@ stale_status_repeat_absorbable() {  # <window-key> <task>
 # never records. The cache never wakes anything by itself: a skipped poll is
 # exactly a poll that handle_paused_stale would have absorbed.
 pause_verdict_cached() {  # <window-key> <hash> <task>
-  local key=$1 h=$2 task=$3 f="$STATE/.pause-verdict-$key" rh rmtime rprs resc rdue now mtime stale=
+  local key=$1 h=$2 task=$3 rh rmtime rprs resc rdue now mtime stale=
+  local f="$STATE/.pause-verdict-$key"
   [ -f "$f" ] && [ -e "$STATE/.paused-$key" ] || return 1
   IFS=$'\t' read -r rh rmtime rprs resc rdue < "$f" || return 1
   [ "$rh" = "$h" ] && [ "$rprs" = "$PAUSE_RESURFACE_SECS" ] && [ "$resc" = "$STALE_ESCALATE_SECS" ] || return 1
-  case "$rmtime:$rdue" in ''|*[!0-9:]*|:*|*:) return 1 ;; esac
+  case "$rmtime" in ''|*[!0-9]*) return 1 ;; esac
+  case "$rdue" in ''|*[!0-9]*) return 1 ;; esac
   fm_epoch_seconds_to now
   [ "$now" -lt "$rdue" ] || return 1
   # The suppressor is written without a trailing newline, so a short read is
@@ -2962,7 +2964,8 @@ pause_verdict_cached() {  # <window-key> <hash> <task>
 }
 
 pause_verdict_record() {  # <window-key> <hash> <task>
-  local key=$1 h=$2 task=$3 statusf="$STATE/$task.status" last mtime now due next throttle t_mtime until tick
+  local key=$1 h=$2 task=$3 last mtime now due next throttle t_mtime until tick
+  local statusf="$STATE/$task.status"
   # An emptied record never reads as a cached verdict, so whatever follows that
   # declines to cache leaves the window deciding on every poll.
   : > "$STATE/.pause-verdict-$key" 2>/dev/null || true
@@ -4558,6 +4561,9 @@ resurface_carries_something() {
   return 1
 }
 
+# Opt-in (config/rearm-absorb): the documented contract announces an empty
+# downtime episode once (docs/watcher-continuity.md "Announcement"), and several
+# suites pin it, so retiring such an episode here is a home's choice.
 # 0 and the generation in RESURFACE_RETIRED_GENERATION when this episode carries
 # nothing and was retired. The episode is the announced downtime generation the
 # arm check just minted; the retiring acknowledgement is generation-bound, so a
@@ -4567,6 +4573,7 @@ RESURFACE_RETIRED_GENERATION=
 resurface_absorbable() {
   local generation
   RESURFACE_RETIRED_GENERATION=
+  [ -e "$CONFIG/rearm-absorb" ] || return 1
   [ "$WATCHER_RECOVERED_CRASH" -ne 1 ] || return 1
   [ ! -s "$FM_WAKE_QUEUE" ] || return 1
   resurface_carries_something && return 1
