@@ -60,7 +60,15 @@ watch_bg() {  # <state> <fakebin> <out> [extra env assignments...]
 # beacon left by an earlier round, waits for THIS watcher to write a fresh one
 # (some poll's top), then waits for that one to advance (the next poll's top) -
 # and the whole cycle in between is what the caller's assertions describe.
+# That only holds while the beacon moves once per poll. A running watcher also
+# pulses it from inside a long cycle (FM_WATCH_BEACON_PULSE_SECS, default 10 s),
+# and on a loaded host a pulse inside the first cycle reads as the next poll's top,
+# so the caller's assertions run before the window was ever evaluated. Suites that
+# source this file therefore launch their watchers with pulses off; the pulses
+# themselves are pinned in fm-watch-beacon-pulse.test.sh, which sets the interval
+# explicitly on every launch it asserts on.
 # 0 if the watcher is still alive after a completed cycle, 1 if it exited.
+export FM_WATCH_BEACON_PULSE_SECS=${FM_WATCH_BEACON_PULSE_SECS:-3600}
 wait_poll_cycle() {  # <state> <pid> [limit-ticks]
   local state=$1 pid=$2 limit=${3:-300} beat first now i=0
   beat="$state/.last-watcher-beat"
