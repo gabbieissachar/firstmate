@@ -339,6 +339,8 @@ family_for_basename() {
     fm-wake-queue.test.sh|fm-watch-arm.test.sh|fm-watch-checkpoint.test.sh|fm-watch-recovery-loop.test.sh|\
     fm-watch-inbox-meta.test.sh|fm-watch-open-decisions.test.sh|\
     fm-watch-triage.test.sh|fm-watch-triage-pause.test.sh|\
+    fm-watch-beacon-pulse.test.sh|fm-watch-replay-heal.test.sh|fm-watch-pause-cache.test.sh|\
+    fm-watch-stale-repeat.test.sh|fm-watch-state-sweep.test.sh|fm-watch-pane-hash.test.sh|\
     fm-watch-triage-wedge-defer.test.sh|fm-task-inbox.test.sh|\
     fm-watcher-lock.test.sh|fm-inactive-reconcile.test.sh|fm-watch-wedge-cap.test.sh|\
     fm-watch-wedge-cap-unconfigured-parity.test.sh)
@@ -989,8 +991,14 @@ tests/fm-wake-queue.test.sh 165906
 tests/fm-warm-compact-herdr-live-e2e.test.sh 170
 tests/fm-warm-compact.test.sh 1500
 tests/fm-watch-arm.test.sh 113076
+tests/fm-watch-beacon-pulse.test.sh 70000
 tests/fm-watch-checkpoint.test.sh 11234
 tests/fm-watch-inbox-meta.test.sh 283
+tests/fm-watch-pane-hash.test.sh 5000
+tests/fm-watch-pause-cache.test.sh 60000
+tests/fm-watch-replay-heal.test.sh 90000
+tests/fm-watch-stale-repeat.test.sh 80000
+tests/fm-watch-state-sweep.test.sh 20000
 tests/fm-watch-recovery-loop.test.sh 59092
 tests/fm-watch-triage-pause.test.sh 466750
 tests/fm-watch-triage-wedge-defer.test.sh 526980

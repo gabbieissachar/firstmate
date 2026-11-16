@@ -527,8 +527,41 @@ captain_held_silenced() {  # <status-line>
   status_is_captain_held "$1" && away_record_present
 }
 
+# hash_pane: the pane staleness hash. Two consecutive identical hashes with no
+# busy signature mean the pane stopped, so any text that changes with no worker
+# activity makes a stopped pane look new and re-wakes it. A live capture of an
+# idle Claude Code pane (docs/verification/runtime-backends.md "Idle pane text
+# drift") showed exactly three such fragments, and nothing else moving in 25
+# minutes: the idle-return hint `new task? /clear to save <N>k tokens` (appended
+# to the footer row or alone on a row, absent to present once, with a token count
+# that differs per session), the `─` rule rows that change length with the pane
+# width, and the header's working-directory text, which ellipsizes with it. Only
+# those fragments are rewritten to stable placeholders before hashing; every other
+# byte, including a real new line of worker output, still changes the hash, and
+# text without them hashes exactly as before. A width re-wrap of ordinary text and
+# the scroll-off of the top rows when the pane gets shorter are not neutralized.
 hash_pane() {
-  if command -v md5 >/dev/null 2>&1; then md5 -q; else md5sum | cut -d' ' -f1; fi
+  local text hint_re='(
+)? *new task\? /clear to save [0-9][0-9.,]*[kKmM]? tokens' cwd_re=$'(^|\n)( ▝▝   ▝▝   )[^\n]*'
+  IFS= read -r -d '' text || true
+  case "$text" in
+    *'/clear to save'*)
+      while [[ $text =~ $hint_re ]]; do text=${text/"${BASH_REMATCH[0]}"/}; done
+      ;;
+  esac
+  case "$text" in
+    *────*)
+      while [[ $text == *──* ]]; do text=${text//──/─}; done
+      ;;
+  esac
+  case "$text" in
+    *' ▝▝   ▝▝   '*)
+      if [[ $text =~ $cwd_re ]]; then
+        text=${text/"${BASH_REMATCH[0]}"/"${BASH_REMATCH[1]}${BASH_REMATCH[2]}<CWD>"}
+      fi
+      ;;
+  esac
+  if command -v md5 >/dev/null 2>&1; then printf '%s' "$text" | md5 -q; else printf '%s' "$text" | md5sum | cut -d' ' -f1; fi
 }
 
 # window_is_busy: 0 when the semantic busy-state contract (bin/fm-busy-lib.sh)
