@@ -538,8 +538,10 @@ The official [Claude Code hooks reference](https://code.claude.com/docs/en/hooks
 No official maximum is documented, so the seven-day value is a long-lived chosen setting rather than a vendor-verified limit.
 The plain-session installer now sets the `fm-session hook --claude-wake` asynchronous `Stop` hook to `timeout: 604800` seconds, and `bin/fm-session.sh` ends its waiter at `604700` seconds.
 The tracked primary supervision hook remains at its separate `timeout: 28800` seconds setting.
-The required interactive Claude Code 2.1.325 overnight proof did not start because an isolated scratch configuration had no authentication token.
-The real `HOME` trust prompt was not accepted, no hooks were installed into a real Claude configuration, and no overnight result is claimed.
+On 2026-11-16, Claude Code 2.1.325 ran with `--model haiku --tools '' --setting-sources project --settings <scratch>/settings.json` in a fresh empty linked worktree with no `.claude/` directory, using the real default Claude configuration for authentication and a scratch `FM_SESSIONS_DIR`.
+The scratch settings contained only the asynchronous Claude wake `Stop` hook with `timeout: 604800`, and `bin/fm-claude-trust.sh <scratch>/worktree <scratch>/repo` registered the scratch workspace trust before launch.
+After the session stayed idle for 8.5 hours, `fm-ask.sh overnight-wake-proof --request-id overnight-wake-1 -- 'Reply with exactly WAKE-PROOF.'` produced `wake_seen=1`, and the Claude pane showed `Stop hook feedback` followed by the requested `WAKE-PROOF` text.
+Claude could not run `fm-session reply` because this tool-less surface had no shell, so this proof verifies idle wake delivery but not the reply-command acknowledgement path.
 
 ## Watcher continuity
 
