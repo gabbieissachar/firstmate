@@ -85,4 +85,54 @@ test_installer_covers_every_claude_config_dir_in_use() {
   pass "the installer covers ~/.claude, \$CLAUDE_CONFIG_DIR, ~/.claude-* with settings and --config-dir, each once"
 }
 
-fm_test_run test_installer_converges_links_settings_and_profile test_installer_covers_every_claude_config_dir_in_use
+test_installer_brings_an_existing_wake_hook_to_the_current_timeout() {
+  local stale_home="$TMP_ROOT/stale" settings bin before
+  settings="$stale_home/.claude/settings.json"
+  bin="$stale_home/.local/bin"
+  mkdir -p "$stale_home/.claude"
+  jq -n --arg bin "$bin" '{
+    permissions: {allow: ["Read"]},
+    hooks: {
+      PreToolUse: [
+        {matcher: "SendMessage", hooks: [{type: "command", command: ($bin + "/fm-sendmessage-guard.sh --claude")}]},
+        {matcher: "Bash", hooks: [{type: "command", command: "other-pre-tool", timeout: 5}]}
+      ],
+      UserPromptSubmit: [
+        {hooks: [{type: "command", command: ($bin + "/fm-session hook --claude"), timeout: 11}]}
+      ],
+      Stop: [
+        {hooks: [{type: "command", command: "other-stop", timeout: 28800}]},
+        {hooks: [{type: "command", command: ($bin + "/fm-session hook --claude-wake"), asyncRewake: true, timeout: 28800}]}
+      ]
+    }
+  }' > "$settings"
+
+  HOME="$stale_home" FM_INSTALL_PROFILE="$TMP_ROOT/stale-profile" "$ROOT/bin/fm-install-agent-tools.sh" >/dev/null ||
+    fail "installer failed on settings that already carry the old wake hook"
+
+  jq -e --arg command "$bin/fm-session hook --claude-wake" '
+    ([.hooks.Stop[].hooks[] | select(.command == $command)] | length) == 1 and
+    ([.hooks.Stop[].hooks[] | select(.command == $command and .asyncRewake == true and .timeout == 604800)] | length) == 1
+  ' "$settings" >/dev/null || fail "an existing wake hook must be updated in place to the 604800 s timeout"
+  jq -e --arg bin "$bin" '
+    .permissions == {allow: ["Read"]} and
+    .hooks.PreToolUse == [
+      {matcher: "SendMessage", hooks: [{type: "command", command: ($bin + "/fm-sendmessage-guard.sh --claude")}]},
+      {matcher: "Bash", hooks: [{type: "command", command: "other-pre-tool", timeout: 5}]}
+    ] and
+    .hooks.UserPromptSubmit == [
+      {hooks: [{type: "command", command: ($bin + "/fm-session hook --claude"), timeout: 11}]}
+    ] and
+    .hooks.Stop[0] == {hooks: [{type: "command", command: "other-stop", timeout: 28800}]} and
+    (.hooks.Stop | length) == 2
+  ' "$settings" >/dev/null || fail "every other hook and key must be left exactly as it was"
+
+  before=$(cat "$settings")
+  HOME="$stale_home" FM_INSTALL_PROFILE="$TMP_ROOT/stale-profile" "$ROOT/bin/fm-install-agent-tools.sh" >/dev/null ||
+    fail "second installer run failed"
+  assert_equals "$before" "$(cat "$settings")" "a second run must leave the settings unchanged"
+  pass "re-running the installer brings an existing wake hook to the current timeout and is then a no-op"
+}
+
+fm_test_run test_installer_converges_links_settings_and_profile test_installer_covers_every_claude_config_dir_in_use \
+  test_installer_brings_an_existing_wake_hook_to_the_current_timeout

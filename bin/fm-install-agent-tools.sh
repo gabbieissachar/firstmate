@@ -87,7 +87,9 @@ link_owned "$LOCAL_BIN/fm-sendmessage-guard.sh" "$SOURCE_ROOT/bin/fm-sendmessage
 #   - fm-session hook --claude-wake (Stop, asyncRewake): starts a turn in an idle
 #     session when one of those lands. Its timeout is 604800 s (seven days), and
 #     the hook ends itself a little before it. The primary auto-arm hook keeps
-#     its separate 28800 s timeout.
+#     its separate 28800 s timeout. Unlike the other two, a re-run also rewrites
+#     an existing wake hook (same command string) to this entry in place, so an
+#     install made with an older timeout converges; no other hook is touched.
 guard_hook="$LOCAL_BIN/fm-sendmessage-guard.sh --claude"
 session_hook="$LOCAL_BIN/fm-session hook --claude"
 wake_hook="$LOCAL_BIN/fm-session hook --claude-wake"
@@ -96,13 +98,17 @@ JQ_HOOKS='
   def add_event($event; $matcher; $entry):
     if any(.hooks[$event][]?; any(.hooks[]?; .type == "command" and .command == $entry.command))
     then . else .hooks[$event] += [($entry | if $matcher == "" then {hooks: [.]} else {matcher: $matcher, hooks: [.]} end)] end;
-  .hooks = (.hooks // {})
+  def refresh_event($event; $entry):
+    (.hooks[$event][]?.hooks[]? | select(.type == "command" and .command == $entry.command)) |= (. + $entry);
+  {type: "command", command: $wake, asyncRewake: true, timeout: 604800} as $wake_entry
+  | .hooks = (.hooks // {})
   | .hooks.PreToolUse = (.hooks.PreToolUse // [])
   | .hooks.UserPromptSubmit = (.hooks.UserPromptSubmit // [])
   | .hooks.Stop = (.hooks.Stop // [])
   | add_event("PreToolUse"; "SendMessage"; {type: "command", command: $guard})
   | add_event("UserPromptSubmit"; ""; {type: "command", command: $session})
-  | add_event("Stop"; ""; {type: "command", command: $wake, asyncRewake: true, timeout: 604800})
+  | add_event("Stop"; ""; $wake_entry)
+  | refresh_event("Stop"; $wake_entry)
 '
 for i in "${!settings_list[@]}"; do
   settings=${settings_list[$i]}
