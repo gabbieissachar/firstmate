@@ -2855,6 +2855,72 @@ handle_paused_stale() {  # <window> <task> <hash>
   triage_log "absorbed stale ($detail, age ${age}s): $win"
 }
 
+# Declared-pause verdict cache. A window whose worker declared a wait is re-read
+# on every poll only to be absorbed again: each poll pays the agent-liveness
+# probe, the status signature, the throttle bookkeeping and a triage line, which
+# is 2-8 s per paused worker per iteration and was most of a slow home's iteration
+# time. The cache records the verdict beside .stale-<key> and lets the next polls
+# skip the whole evaluation until something it depends on moves:
+#   - the pane hash or the status log's mtime (any append or touch);
+#   - the cadence parameters the verdict was computed under;
+#   - the earliest moment the evaluation could act on its own: the next
+#     re-surface (status age or last re-surface plus PAUSE_RESURFACE_SECS), a
+#     declared `until` time, the parked-wait backstop tick, and
+#     STALE_ESCALATE_SECS, the cadence pause_state_class re-reads crew state on.
+# Only a plainly declared wait caches. Away mode, a captain-driven crew and every
+# other special path keep deciding on each poll, and a wait that is not a pause
+# never records. The cache never wakes anything by itself: a skipped poll is
+# exactly a poll that handle_paused_stale would have absorbed.
+pause_verdict_cached() {  # <window-key> <hash> <task>
+  local key=$1 h=$2 task=$3 f="$STATE/.pause-verdict-$key" rh rmtime rprs resc rdue now mtime stale=
+  [ -f "$f" ] && [ -e "$STATE/.paused-$key" ] || return 1
+  IFS=$'\t' read -r rh rmtime rprs resc rdue < "$f" || return 1
+  [ "$rh" = "$h" ] && [ "$rprs" = "$PAUSE_RESURFACE_SECS" ] && [ "$resc" = "$STALE_ESCALATE_SECS" ] || return 1
+  case "$rmtime:$rdue" in ''|*[!0-9:]*|:*|*:) return 1 ;; esac
+  fm_epoch_seconds_to now
+  [ "$now" -lt "$rdue" ] || return 1
+  # The suppressor is written without a trailing newline, so a short read is
+  # the normal case and only an empty value is a miss.
+  { IFS= read -r stale < "$STATE/.stale-$key" || [ -n "$stale" ]; } 2>/dev/null || return 1
+  [ "$stale" = "$h" ] || return 1
+  afk_present && return 1
+  away_record_present && return 1
+  mtime=$(stat_mtime "$STATE/$task.status") || return 1
+  [ "$mtime" = "$rmtime" ]
+}
+
+pause_verdict_record() {  # <window-key> <hash> <task>
+  local key=$1 h=$2 task=$3 statusf="$STATE/$task.status" last mtime now due next throttle t_mtime until tick
+  # An emptied record never reads as a cached verdict, so whatever follows that
+  # declines to cache leaves the window deciding on every poll.
+  : > "$STATE/.pause-verdict-$key" 2>/dev/null || true
+  afk_present && return 0
+  away_record_present && return 0
+  crew_is_captain_driven "$task" && return 0
+  last=$(status_declared_wait_line "$statusf")
+  status_is_paused_or_captain_held "$last" || return 0
+  mtime=$(stat_mtime "$statusf") || return 0
+  case "$mtime" in ''|*[!0-9]*) return 0 ;; esac
+  fm_epoch_seconds_to now
+  due=$((now + STALE_ESCALATE_SECS))
+  next=$((mtime + PAUSE_RESURFACE_SECS))
+  throttle="$STATE/.paused-resurfaced-$key"
+  if [ -e "$throttle" ] && t_mtime=$(stat_mtime "$throttle"); then
+    case "$t_mtime" in ''|*[!0-9]*) ;; *) [ $((t_mtime + PAUSE_RESURFACE_SECS)) -le "$next" ] || next=$((t_mtime + PAUSE_RESURFACE_SECS)) ;; esac
+  fi
+  [ "$next" -ge "$due" ] || due=$next
+  if until=$(status_paused_until "$last"); then
+    [ "$until" -ge "$due" ] || due=$until
+  fi
+  if parked_gate_on && parked_wait_line "$last" && parked_record_read "$key"; then
+    tick=$(parked_backstop_tick "$PARKED_REC_EPOCH")
+    [ "$tick" -ge "$due" ] || due=$tick
+  fi
+  [ "$due" -gt "$now" ] || return 0
+  printf '%s\t%s\t%s\t%s\t%s\n' "$h" "$mtime" "$PAUSE_RESURFACE_SECS" "$STALE_ESCALATE_SECS" "$due" \
+    > "$STATE/.pause-verdict-$key" 2>/dev/null || true
+}
+
 # Apply the busy-pane completed-turn bound to a window whose bound has already
 # crossed, honoring the worker's OWN declared external wait. Prints/queues
 # nothing itself; it only chooses which absorber owns the crossed bound.
@@ -2943,7 +3009,7 @@ busy_turn_bound_check() {  # <window> <task> <hash> <since-file> <escalation-fil
 clear_pause_state() {  # <window-key>
   local key=$1
   rm -f "$STATE/.paused-$key" "$STATE/.paused-rechecked-$key" "$STATE/.paused-resurfaced-$key" \
-    "$STATE/.parked-surfaced-$key"
+    "$STATE/.parked-surfaced-$key" "$STATE/.pause-verdict-$key"
 }
 
 # The hash-scoped half of clear_pause_tracking: the stale suppressor, its wedge
@@ -5059,6 +5125,7 @@ EOF
                 ;;
               paused)
                 handle_paused_stale "$w" "$task" "$h"
+                pause_verdict_record "$key" "$h" "$task"
                 ;;
               *)
                 surface_nonterminal_stale "$w" "$h" "$dialog"
@@ -5067,14 +5134,16 @@ EOF
           else
             task=$(window_to_task "$w" "$STATE")
             if [ -e "$pf" ] || status_is_paused_or_captain_held "$(status_declared_wait_line "$STATE/$task.status")"; then
-              case "$(pause_state_class "$w" "$task")" in
-                paused)  handle_paused_stale "$w" "$task" "$h" ;;
-                working) clear_pause_state "$key"
-                         printf '%s' "$h" > "$sf"
-                         wedge_timer_check "$w" "$ssf" "non-terminal stale (provably working after a declared pause)" "$ewf" "$task" "$h" "$dialog"
-                         triage_log "absorbed non-terminal stale (provably working): $w" ;;
-                *)       handle_paused_stale "$w" "$task" "$h" ;;
-              esac
+              if ! pause_verdict_cached "$key" "$h" "$task"; then
+                case "$(pause_state_class "$w" "$task")" in
+                  paused)  handle_paused_stale "$w" "$task" "$h"; pause_verdict_record "$key" "$h" "$task" ;;
+                  working) clear_pause_state "$key"
+                           printf '%s' "$h" > "$sf"
+                           wedge_timer_check "$w" "$ssf" "non-terminal stale (provably working after a declared pause)" "$ewf" "$task" "$h" "$dialog"
+                           triage_log "absorbed non-terminal stale (provably working): $w" ;;
+                  *)       handle_paused_stale "$w" "$task" "$h"; pause_verdict_record "$key" "$h" "$task" ;;
+                esac
+              fi
             else
               wedge_timer_check "$w" "$ssf" "non-terminal stale" "$ewf" "$task" "$h" "$dialog"
             fi
