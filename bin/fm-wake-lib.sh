@@ -664,6 +664,33 @@ fm_lock_discard_owner() {
 
 # Discard only this caller's unpublished staging directories. A foreign
 # acquirer uses a different scope; a published owner remains lock evidence.
+# Remove the staged lock-owner directories a killed process left behind. A lock
+# is a symlink to its owner directory (<lock>.owner.<random>), and a process killed
+# between staging the directory and linking it, or after the lock was reclaimed
+# from it, leaves the directory with nothing pointing at it: one home carried
+# about 1540 of them, growing without bound. An owner directory is kept while
+# any of these holds, so a sweep can never touch a lock in use:
+#   - the lock it names still points at it;
+#   - the pid recorded inside it is alive;
+#   - it is younger than <min-age> seconds (a process may be mid-staging).
+# Removal is bounded by <max> directories per call so a large backlog drains over
+# several sweeps. Prints how many were removed.
+fm_lock_sweep_leaked_owners() {  # <state-dir> <min-age-secs> <max-removals>
+  local state=$1 min_age=$2 max=$3 owner lock pid removed=0
+  for owner in "$state"/.*.owner.* "$state"/*.owner.*; do
+    [ "$removed" -lt "$max" ] || break
+    [ -d "$owner" ] && [ ! -L "$owner" ] || continue
+    lock=${owner%%.owner.*}
+    [ "$(fm_path_age "$owner")" -ge "$min_age" ] || continue
+    fm_lock_points_to_owner "$lock" "$owner" && continue
+    pid=$(cat "$owner/pid" 2>/dev/null || true)
+    fm_pid_alive "$pid" && continue
+    fm_lock_discard_owner "$owner"
+    [ -d "$owner" ] || removed=$((removed + 1))
+  done
+  printf '%s' "$removed"
+}
+
 fm_lock_discard_staged_owners() {
   local lockdir=$1 scope=$2 mypid=$3 owner pid
   for owner in "$lockdir.owner.$scope."*; do

@@ -3587,6 +3587,67 @@ scan_signals() {
   return 0
 }
 
+# State-directory sweep. Two kinds of leaked state grew without bound in a busy
+# home: staged lock-owner directories a killed process never linked or removed
+# (about 1540 in one home), and the per-window markers of windows that no longer
+# exist (about 910 files). Nothing reads either, but every directory scan pays for
+# them. state_sweep removes only what is provably dead: an owner directory that no
+# lock points at and whose recorded pid is gone (fm_lock_sweep_leaked_owners), and
+# a per-window marker whose window key is not any recorded task's window and whose
+# file has not been touched for STATE_SWEEP_MIN_AGE seconds. A live window rewrites
+# its markers every poll, so an old marker of a live window cannot exist; a temp
+# file a killed marker writer left behind is removed on the same age. The sweep is
+# bounded per run and runs at most once per STATE_SWEEP_INTERVAL, starting with the
+# first iteration of a new watcher.
+STATE_SWEEP_MIN_AGE=${FM_WATCH_SWEEP_MIN_AGE:-3600}
+STATE_SWEEP_INTERVAL=${FM_WATCH_SWEEP_INTERVAL:-3600}
+STATE_SWEEP_MAX=${FM_WATCH_SWEEP_MAX:-300}
+case "$STATE_SWEEP_MIN_AGE" in ''|*[!0-9]*|0) STATE_SWEEP_MIN_AGE=3600 ;; esac
+case "$STATE_SWEEP_INTERVAL" in ''|*[!0-9]*|0) STATE_SWEEP_INTERVAL=3600 ;; esac
+case "$STATE_SWEEP_MAX" in ''|*[!0-9]*|0) STATE_SWEEP_MAX=300 ;; esac
+# Longest first, so a prefix that another one starts with never claims the file.
+WINDOW_MARKER_PREFIXES=(
+  .paused-resurfaced- .paused-rechecked- .paused-
+  .stale-since- .stale-status-
+  .stale-
+  .wedge-escalations- .wedge-permanent- .wedge-terminal-queued- .wedge-rollback-failed-
+  .writing-since- .writing-resurfaced- .validating-since- .validating-resurfaced-
+  .waiting-resurfaced- .churn-since- .model-stream-episode- .parked-surfaced- .pause-verdict-
+  .hash- .count-
+)
+
+state_sweep() {
+  local owners=0 markers=0 live='|' w f name prefix key
+  owners=$(fm_lock_sweep_leaked_owners "$STATE" "$STATE_SWEEP_MIN_AGE" "$STATE_SWEEP_MAX")
+  while IFS= read -r w; do
+    live="$live$(window_key "$w")|"
+  done < <(recorded_windows)
+  for f in "$STATE"/.*; do
+    [ "$markers" -lt "$STATE_SWEEP_MAX" ] || break
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    name=${f##*/}
+    case "$name" in
+      .seen-*.tmp.*|.hb-surfaced-*.tmp.*|.subsuper-seen-status-*.tmp.*)
+        [ "$(age_of "$f")" -ge "$STATE_SWEEP_MIN_AGE" ] || continue
+        rm -f -- "$f" && markers=$((markers + 1))
+        continue
+        ;;
+    esac
+    key=
+    for prefix in "${WINDOW_MARKER_PREFIXES[@]}"; do
+      case "$name" in "$prefix"?*) key=${name#"$prefix"}; break ;; esac
+    done
+    [ -n "$key" ] || continue
+    case "$live" in *"|$key|"*) continue ;; esac
+    [ "$(age_of "$f")" -ge "$STATE_SWEEP_MIN_AGE" ] || continue
+    rm -f -- "$f" && markers=$((markers + 1))
+  done
+  touch "$STATE/.last-state-sweep"
+  if [ "$owners" -gt 0 ] || [ "$markers" -gt 0 ]; then
+    triage_log "state sweep: removed $owners leaked lock owner directories and $markers orphaned window markers"
+  fi
+}
+
 # Deliver a durably queued process-event result to firstmate. Publication is
 # owned by bin/fm-procevent.sh - by the runner at capture time and by reconcile's
 # re-announcement - so this decides only whether a queued check record has been
@@ -4667,6 +4728,13 @@ while :; do
   # A process-event result carries richer adapter-owned wake context than the
   # generic recovery reason, so give that owner first refusal.
   resurface_after_downtime
+
+  # Hourly (and on a new watcher's first iteration): drop leaked lock-owner
+  # directories and orphaned window markers.
+  if [ "$(age_of "$STATE/.last-state-sweep")" -ge "$STATE_SWEEP_INTERVAL" ]; then
+    state_sweep
+    beacon_pulse
+  fi
 
   # The existing poll loop also owns the bounded inactive-outcome cadence.
   # This is mechanical and silent unless a durable terminal-outcome obligation
