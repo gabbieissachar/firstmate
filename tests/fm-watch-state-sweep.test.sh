@@ -136,6 +136,11 @@ test_the_sweep_is_bounded_per_run() {
 test_a_new_watcher_sweeps_on_its_first_iteration() {
   local dir state pid
   dir=$(sweep_case sweep-watcher); state="$dir/state"
+  # A real watcher also reclaims a lock whose recorded pid is gone, sweep or no
+  # sweep, so the lock this case keeps must belong to a process that is alive.
+  # The direct cases above isolate the "a lock points at it" rule and keep a
+  # dead pid on purpose.
+  cp "$dir/alive.pid" "$state/.meta-live.lock.owner.BBBBBB/pid"
   watch_bg "$state" "$dir/fakebin" "$dir/watch.out"; pid=$!
   wait_poll_cycle "$state" "$pid" 600 || { reap "$pid"; stop_alive "$dir"; fail "the watcher exited before its first full cycle: $(cat "$dir/watch.out")"; }
   reap "$pid"
