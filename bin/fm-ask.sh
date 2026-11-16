@@ -510,6 +510,7 @@ send_request() {
     else
       printf 'replay %s\n' "$request_id"
     fi
+    [ "$existing" = queued ] && return 3
     return 0
   fi
 
@@ -530,7 +531,7 @@ send_request() {
         outcome=delivered
       else
         ring_status=failed
-        outcome=recorded
+        outcome=queued
       fi
       ;;
     child|session)
@@ -555,10 +556,14 @@ send_request() {
       else
         ring_status=not-applicable
       fi
-      case "$ring_status" in
-        reached|rewake-armed) outcome=delivered ;;
-        *) outcome=recorded ;;
-      esac
+      if [ "$target_kind" = session ]; then
+        [ "$target_can" = true ] || outcome=queued
+      else
+        case "$ring_status" in
+          reached|rewake-armed) outcome=delivered ;;
+          *) outcome=recorded ;;
+        esac
+      fi
       ;;
     *) die "target role $target_role has an unsupported kind: $target_kind" ;;
   esac
@@ -600,8 +605,8 @@ send_request() {
       "$target_state/$target_task.replies/$request_id" \
       "$target_state/$target_task.inbox/handled/$(basename "$target_record")" "$resolved_role" || true
   fi
-  if [ "$target_kind" = session ] && [ "$outcome" = recorded ]; then
-    printf 'fm-ask: session %s is not known to be running; the request is recorded and shows up when it takes its next turn\n' \
+  if [ "$target_kind" = session ] && [ "$outcome" = queued ]; then
+    printf 'fm-ask: session %s is not known to be running; the request is saved and shows up when it takes its next turn\n' \
       "$resolved_role" >&2
   elif [ "$target_kind" = session ]; then
     # A running Claude session with the wake hook has a waiter armed for it.
@@ -625,6 +630,9 @@ send_request() {
     json_status_from_meta "$path" 1 "$outcome" '' "$wake_notice"
   else
     printf '%s %s target=%s\n' "$outcome" "$request_id" "$resolved_role"
+  fi
+  if [ "$outcome" = queued ]; then
+    return 3
   fi
 }
 

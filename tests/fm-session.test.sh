@@ -187,7 +187,7 @@ test_request_hook_reply_and_status() {
   assert_contains "$again" "Still unanswered" "an unanswered request comes back as a reminder"
   assert_not_contains "$again" "never the user's approval" "the reminder does not repeat the full notice"
   status=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" status req-1 --json 2>/dev/null)
-  assert_equals pending "$(printf '%s' "$status" | json_get outcome)" "an unanswered request is pending"
+  assert_equals unread "$(printf '%s' "$status" | json_get outcome)" "an unanswered request is unread"
   as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" reply req-1 -- 'four' >/dev/null 2>&1 ||
     fail "the receiver can reply"
   status=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" status req-1 --json 2>/dev/null)
@@ -251,7 +251,7 @@ test_missing_waiter_warns_in_send_and_status() {
   assert_contains "$out" "this request will not wake it" "delivery warns that no waiter is armed"
   assert_contains "$out" "tab registered as 'recv'" "delivery names the tab to type in"
   status=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" status req-no-wake 2>&1)
-  assert_contains "$status" "pending req-no-wake" "status remains pending until the request is read"
+  assert_contains "$status" "unread req-no-wake" "status remains unread until the request is read"
   assert_contains "$status" "this request will not wake it" "status repeats the no-waiter warning"
   assert_contains "$status" "tab registered as 'recv'" "status names the tab to type in"
   status_json=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" status req-no-wake --json 2>/dev/null)
