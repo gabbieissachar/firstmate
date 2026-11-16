@@ -174,36 +174,42 @@ test_report_empty_home_is_an_empty_answer() {
   pass "report with no sessions to map exits 0 with an empty answer"
 }
 
-# The spawner writes exactly one allow rule, for its own task's inbox
-# acknowledgement, and that rule covers the command the real Stop-hook waiter
-# prints for a record in that inbox, so Claude's auto mode never classifies the
-# move a hook-woken turn must make.
+# The spawner writes exactly one allow rule, for the validating ack wrapper of
+# its own tree, and that rule covers the command the real Stop-hook waiter named
+# in the same settings prints for a record in the task's inbox, so Claude's auto
+# mode never classifies the move a hook-woken turn must make. Running the printed
+# command must then acknowledge the record.
 assert_ack_rule_covers_waiter() {  # <settings> <task> <state-dir>
-  local settings=$1 task=$2 state=$3 rule pattern inbox out rc=0
+  local settings=$1 task=$2 state=$3 rule pattern script inbox out hook line rc=0
   [ "$(jq '.permissions.allow | length' "$settings")" = 1 ] \
     || fail "settings must carry exactly one allow rule: $(jq -c .permissions "$settings")"
   rule=$(jq -r '.permissions.allow[0]' "$settings")
   case "$rule" in
-    'Bash(mv '*'/*.msg '*'/handled/)') : ;;
-    *) fail "the allow rule is not the inbox acknowledgement shape: $rule" ;;
+    'Bash('*'/bin/fm-task-inbox-ack.sh *)') : ;;
+    *) fail "the allow rule is not the ack wrapper with an argument: $rule" ;;
   esac
   pattern=${rule#Bash(}
   pattern=${pattern%)}
-  inbox=${pattern#mv }
-  inbox=${inbox%%/\*.msg *}
-  [ "$inbox" = "$(cd "$state" && pwd -P)/$task.inbox" ] || fail "the allow rule names '$inbox', not this task's inbox"
+  script=${pattern% \*}
+  [ "$script" = "$(cd "$ROOT/bin" && pwd -P)/fm-task-inbox-ack.sh" ] || fail "the allow rule names '$script', not this tree's wrapper"
+  [ -x "$script" ] || fail "the allow rule names a wrapper that is not executable: $script"
+  inbox="$(cd "$state" && pwd -P)/$task.inbox"
   FM_STATE_OVERRIDE="$state" bash -c '. "$1"; fm_task_inbox_write "$2" "$3" "$4"' \
     _ "$ROOT/bin/fm-task-inbox-lib.sh" "$state" "$task" 'ack rule check' >/dev/null \
     || fail "could not write the ack-rule probe record"
+  hook=$(jq -r '.hooks.Stop[0].hooks[] | select(.asyncRewake == true) | .command' "$settings")
   out=$(FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
     FM_TASK_INBOX_WAKE_MAX_SECS=2 FM_SESSION_WAITER_TICK_SECS=1 \
-    bash "$ROOT/bin/fm-task-inbox-wake.sh") || rc=$?
+    bash -c "$hook") || rc=$?
   [ "$rc" -eq 2 ] || fail "the task-inbox waiter should wake for the probe record, got $rc"
+  line=$(printf '%s\n' "$out" | grep -F "$script " | head -n 1)
   # shellcheck disable=SC2254 # the rule body is deliberately a glob pattern
-  case "$(printf '%s\n' "$out" | grep '^mv ')" in
+  case "$line" in
     $pattern) : ;;
     *) fail "the allow rule does not cover the waiter's acknowledgement: $rule / $out" ;;
   esac
+  FM_TASK_INBOX="$inbox" bash -c "$line" || fail "the waiter's acknowledging command failed: $line"
+  [ -f "$inbox/handled/001.msg" ] && [ ! -e "$inbox/001.msg" ] || fail "the waiter's acknowledging command did not file the record in handled/"
 }
 
 test_spawn_wires_gauge_for_crewmate_and_secondmate() {

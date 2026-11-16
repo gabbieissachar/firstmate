@@ -6591,14 +6591,18 @@ BUSY_GEN=
     inbox_wake_cmd="bash $(shell_quote "$FM_ROOT/bin/fm-task-inbox-wake.sh")"
     j_inbox_wake=$(json_escape "$inbox_wake_cmd")
     inbox_wake_hook="{\"type\":\"command\",\"command\":\"$j_inbox_wake\",\"asyncRewake\":true,\"timeout\":28800}"
-    # The one command that acknowledges an inbox record (a bare mv into
-    # handled/, bin/fm-task-inbox-lib.sh owns the shape) is allow-listed for
-    # exactly this task's inbox, so Claude's auto mode never has to classify
-    # the move a hook-woken turn must make. The lib is sourced in a subshell so
-    # its own libraries cannot touch this script's state; an inbox path that
-    # needs shell quoting gets no rule and keeps the ordinary permission decision.
+    # The command that acknowledges an inbox record is the validating wrapper
+    # bin/fm-task-inbox-ack.sh run with the record's number
+    # (bin/fm-task-inbox-lib.sh owns the shape). It is allow-listed for this
+    # tree's wrapper only, so Claude's auto mode never has to classify the move
+    # a hook-woken turn must make, and the rule's one wildcard is an argument
+    # the wrapper validates. The rule names the wrapper under $FM_ROOT/bin, the
+    # same tree as the Stop hook above whose notice prints the command. The lib
+    # is sourced in a subshell so its own libraries cannot touch this script's
+    # state; a wrapper path that needs shell quoting gets no rule and keeps the
+    # ordinary permission decision.
     # shellcheck source=bin/fm-task-inbox-lib.sh
-    inbox_ack_rule=$(. "$SCRIPT_DIR/fm-task-inbox-lib.sh" && fm_task_inbox_ack_allow_rule "$STATE_REAL/$ID.inbox") || inbox_ack_rule=
+    inbox_ack_rule=$(. "$FM_ROOT/bin/fm-task-inbox-lib.sh" && fm_task_inbox_ack_allow_rule) || inbox_ack_rule=
     permissions_json=
     if [ -n "$inbox_ack_rule" ]; then
       permissions_json="\"permissions\":{\"allow\":[\"$(json_escape "$inbox_ack_rule")\"]},"

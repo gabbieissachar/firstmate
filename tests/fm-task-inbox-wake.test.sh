@@ -5,6 +5,7 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 WAKE="$ROOT/bin/fm-task-inbox-wake.sh"
 INBOX_LIB="$ROOT/bin/fm-task-inbox-lib.sh"
+ACK="$ROOT/bin/fm-task-inbox-ack.sh"
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/fm-task-inbox-wake.XXXXXX")
 
 fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
@@ -30,9 +31,9 @@ test_waiter_wakes_once_and_ignores_handled() {
   [ "$rc" -eq 2 ] || fail "the waiter should exit 2 after waking a new record, got $rc"
   [ "$(sed -n 1p "$out")" = ": Firstmate instruction waiting: read, act on and mv each \"\$FM_TASK_INBOX\"/*.msg to handled/." ] \
     || fail "the waiter's first line must stay the constant doorbell"
-  [ "$(grep -c '^mv ' "$out")" -eq 1 ] || fail "the waiter should print one acknowledging command for the one record"
-  [ "$(grep '^mv ' "$out")" = "mv $inbox/001.msg $inbox/handled/" ] \
-    || fail "the waiter printed the wrong acknowledging command: $(grep '^mv ' "$out")"
+  [ "$(grep -c "^$ACK " "$out")" -eq 1 ] || fail "the waiter should print one acknowledging command for the one record: $(cat "$out")"
+  [ "$(grep "^$ACK " "$out")" = "$ACK 001" ] \
+    || fail "the waiter printed the wrong acknowledging command: $(grep "^$ACK " "$out")"
   [ "$(cat "$inbox/.woken")" = 001.msg ] || fail "the waiter did not record its one wake"
 
   mv "$inbox/001.msg" "$inbox/handled/"
@@ -142,9 +143,9 @@ test_waiter_stops_for_headless_and_dead_harness() {
 
 # A hook-woken turn has no typed doorbell, so the notice must carry the exact
 # command that acknowledges each pending record: running it as printed has to
-# move the record into handled/, with no mkdir, and the next waiter must stay
-# silent for it. Records that arrived together are listed with the claimed one
-# first, each with its own command.
+# move the record into handled/, and the next waiter must stay silent for it.
+# Records that arrived together are listed with the claimed one first, each with
+# its own command.
 test_notice_commands_acknowledge_every_pending_record() {
   local state="$TMP_ROOT/notice/state" inbox out rc line
   mkdir -p "$state"
@@ -157,14 +158,14 @@ test_notice_commands_acknowledge_every_pending_record() {
     FM_TASK_INBOX_WAKE_MAX_SECS=2 FM_SESSION_WAITER_TICK_SECS=1 \
     bash "$WAKE" >"$out" || rc=$?
   [ "$rc" -eq 2 ] || fail "the waiter should exit 2, got $rc"
-  [ "$(grep -c '^mv ' "$out")" -eq 2 ] || fail "expected one acknowledging command per pending record: $(cat "$out")"
-  ! grep '^mv ' "$out" | grep -Eq 'mkdir|&&|;' \
-    || fail "an acknowledging command must be the bare mv; handled/ already exists"
-  [ "$(grep '^mv ' "$out" | sed -n 1p)" = "mv $inbox/001.msg $inbox/handled/" ] \
+  [ "$(grep -c "^$ACK " "$out")" -eq 2 ] || fail "expected one acknowledging command per pending record: $(cat "$out")"
+  [ "$(grep "^$ACK " "$out" | sed -n 1p)" = "$ACK 001" ] \
     || fail "the claimed record's command must come first"
+  [ "$(grep "^$ACK " "$out" | sed -n 2p)" = "$ACK 002" ] \
+    || fail "the second record's command is wrong: $(cat "$out")"
   while IFS= read -r line; do
     FM_TASK_INBOX="$inbox" bash -c "$line" || fail "the printed command failed: $line"
-  done < <(grep '^mv ' "$out")
+  done < <(grep "^$ACK " "$out")
   [ ! -e "$inbox/001.msg" ] && [ ! -e "$inbox/002.msg" ] || fail "the printed commands left a record unhandled"
   [ -f "$inbox/handled/001.msg" ] && [ -f "$inbox/handled/002.msg" ] || fail "the printed commands did not file both records in handled/"
   : > "$out"
@@ -176,9 +177,9 @@ test_notice_commands_acknowledge_every_pending_record() {
 }
 
 # The allow rule bin/fm-spawn.sh writes for Claude must cover the printed
-# acknowledgement for its own inbox and nothing outside this command shape.
-# Claude matches a rule's text against the command text; bash pattern matching
-# on the rule's body stands in for that here.
+# acknowledgement and only a command that runs this tree's wrapper. Claude
+# matches a rule's text against the command text; bash pattern matching on the
+# rule's body stands in for that here.
 test_allow_rule_matches_the_printed_command_shape() {
   local state="$TMP_ROOT/rule/state" inbox out rule pattern other
   mkdir -p "$state"
@@ -188,63 +189,138 @@ test_allow_rule_matches_the_printed_command_shape() {
   FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
     FM_TASK_INBOX_WAKE_MAX_SECS=2 FM_SESSION_WAITER_TICK_SECS=1 \
     bash "$WAKE" >"$out" || [ $? -eq 2 ] || fail "the waiter should wake"
-  rule=$(bash -c '. "$1"; fm_task_inbox_ack_allow_rule "$2"' _ "$INBOX_LIB" "$inbox") \
-    || fail "a plain inbox path must get an allow rule"
-  case "$rule" in
-    'Bash('*')') pattern=${rule#Bash(}; pattern=${pattern%)} ;;
-    *) fail "the allow rule must be a Bash rule: $rule" ;;
-  esac
+  rule=$(bash -c '. "$1"; fm_task_inbox_ack_allow_rule' _ "$INBOX_LIB") \
+    || fail "a plain tree path must get an allow rule"
+  [ "$rule" = "Bash($ACK *)" ] || fail "the allow rule must be the wrapper with any argument: $rule"
+  pattern=${rule#Bash(}
+  pattern=${pattern%)}
   # shellcheck disable=SC2254 # the rule body is deliberately a glob pattern
-  case "$(grep '^mv ' "$out")" in
+  case "$(grep "^$ACK " "$out")" in
     $pattern) : ;;
     *) fail "the allow rule does not cover the printed command: $rule" ;;
   esac
   for other in \
-    "mv $inbox/001.msg /tmp/" \
-    "mv $inbox/001.msg $inbox/handled/x" \
-    "mv $inbox/001.txt $inbox/handled/" \
-    "mv $state/t2.inbox/001.msg $state/t2.inbox/handled/" \
-    "mv $inbox/001.msg $inbox/handled/ ; touch /tmp/escape" \
-    "rm $inbox/001.msg"; do
+    "mv $inbox/001.msg $inbox/handled/" \
+    "$ROOT/bin/fm-task-inbox-wake.sh 001" \
+    "$ROOT/bin/other/fm-task-inbox-ack.sh 001" \
+    "/tmp/fm-task-inbox-ack.sh 001" \
+    "bash $ACK 001" \
+    "${ACK}x 001"; do
     # shellcheck disable=SC2254
     case "$other" in
       $pattern) fail "the allow rule must not cover: $other" ;;
     esac
   done
-  pass "the allow rule covers the printed acknowledgement and no other command shape"
+  pass "the allow rule covers the printed acknowledgement and only this tree's wrapper"
 }
 
-# A path that needs shell quoting gets a quoted, still runnable command and no
-# allow rule, so it falls back to the ordinary permission decision.
-test_unquotable_path_gets_a_quoted_command_and_no_rule() {
-  local state="$TMP_ROOT/spaced dir/state" inbox out rc line
-  mkdir -p "$state"
+# The wrapper is what the rule pre-approves, so it must refuse anything but one
+# record number inside $FM_TASK_INBOX, and move exactly that record.
+test_ack_wrapper_validates_its_argument() {
+  local dir="$TMP_ROOT/wrapper" inbox victim rc arg
+  inbox="$dir/state/t1.inbox"
+  victim="$dir/outside/x.msg"
+  mkdir -p "$dir/state" "$dir/outside" "$dir/work"
+  write_record "$dir/state" t1 'one'
+  write_record "$dir/state" t1 'two'
+  write_record "$dir/state" t1 'three'
+  printf 'keep\n' > "$victim"
+  printf 'keep\n' > "$dir/outside/001"
+  ln -s "$victim" "$inbox/004.msg"
+  mkdir "$inbox/005.msg"
+
+  # shellcheck disable=SC2016 # the command-substitution text is a literal hostile argument
+  for arg in '../outside/x' '../x' '001 002' '001;touch marker' '001.msg.msg' '.msg' '' '-1' '/abs/001' '0*1' "$inbox/001.msg" '001
+002' '$(touch marker)'; do
+    rc=0
+    ( cd "$dir/work" && FM_TASK_INBOX="$inbox" "$ACK" "$arg" ) >/dev/null 2>"$dir/err" || rc=$?
+    [ "$rc" -eq 2 ] || fail "the wrapper must refuse '$arg' with exit 2, got $rc"
+    [ "$(wc -l < "$dir/err" | tr -d ' ')" -eq 1 ] || fail "a refusal must be one stderr line for '$arg': $(cat "$dir/err")"
+  done
+  rc=0
+  ( cd "$dir/work" && FM_TASK_INBOX="$inbox" "$ACK" ) >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "the wrapper must refuse no argument with exit 2, got $rc"
+  rc=0
+  ( cd "$dir/work" && FM_TASK_INBOX="$inbox" "$ACK" 001 002 ) >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "the wrapper must refuse two arguments with exit 2, got $rc"
+  [ ! -e "$dir/work/marker" ] || fail "a refused argument was executed"
+  [ -f "$inbox/001.msg" ] && [ -f "$inbox/002.msg" ] && [ -f "$inbox/003.msg" ] || fail "a refusal moved a record"
+  [ -f "$victim" ] && [ -f "$dir/outside/001" ] || fail "a refusal touched a file outside the inbox"
+
+  rc=0
+  ( cd "$dir/work" && FM_TASK_INBOX="$inbox" "$ACK" 004 ) >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "the wrapper must refuse a symlinked record with exit 2, got $rc"
+  [ -L "$inbox/004.msg" ] && [ -f "$victim" ] || fail "a symlinked record was moved or followed"
+  rc=0
+  ( cd "$dir/work" && FM_TASK_INBOX="$inbox" "$ACK" 005.msg ) >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "the wrapper must refuse a non-regular record with exit 2, got $rc"
+  rc=0
+  ( cd "$dir/work" && env -u FM_TASK_INBOX "$ACK" 001 ) >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "the wrapper must refuse an unset FM_TASK_INBOX with exit 2, got $rc"
+  rc=0
+  ( cd "$dir/work" && FM_TASK_INBOX="$dir/no-such-inbox" "$ACK" 001 ) >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "the wrapper must refuse a missing inbox directory with exit 2, got $rc"
+  [ -f "$inbox/001.msg" ] || fail "a refused call moved a record"
+
+  ( cd "$dir/work" && FM_TASK_INBOX="$inbox" "$ACK" 001 ) >/dev/null 2>&1 || fail "the wrapper must accept 001"
+  ( cd "$dir/work" && FM_TASK_INBOX="$inbox" "$ACK" 002.msg ) >/dev/null 2>&1 || fail "the wrapper must accept 002.msg"
+  [ ! -e "$inbox/001.msg" ] && [ -f "$inbox/handled/001.msg" ] || fail "001 was not filed in handled/"
+  [ ! -e "$inbox/002.msg" ] && [ -f "$inbox/handled/002.msg" ] || fail "002.msg was not filed in handled/"
+  [ -f "$inbox/003.msg" ] || fail "an unnamed record was moved"
+  ( cd "$dir/work" && FM_TASK_INBOX="$inbox" "$ACK" 001 ) >/dev/null 2>&1 || fail "a repeated acknowledgement must succeed"
+  ( cd "$dir/work" && FM_TASK_INBOX="$inbox" "$ACK" 099 ) >/dev/null 2>&1 || fail "an acknowledgement for a record that is gone must succeed"
+  pass "the ack wrapper refuses anything but one record number and moves only that record"
+}
+
+# The command names this tree's wrapper by its real path and the record by
+# number, so an inbox path with spaces still works, while a tree path that needs
+# shell quoting gets a quoted runnable command and no allow rule.
+test_spaced_paths() {
+  local state="$TMP_ROOT/spaced inbox/state" inbox out rc line spaced="$TMP_ROOT/spaced root"
+  mkdir -p "$state" "$spaced"
   inbox="$state/t1.inbox"
-  write_record "$state" t1 'quoted path'
-  out="$TMP_ROOT/spaced.out"
+  write_record "$state" t1 'spaced inbox'
+  out="$TMP_ROOT/spaced-inbox.out"
   rc=0
   FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
     FM_TASK_INBOX_WAKE_MAX_SECS=2 FM_SESSION_WAITER_TICK_SECS=1 \
     bash "$WAKE" >"$out" || rc=$?
-  [ "$rc" -eq 2 ] || fail "the waiter should exit 2 for a spaced path, got $rc"
-  line=$(grep '^mv ' "$out") || fail "no acknowledging command for a spaced path: $(cat "$out")"
+  [ "$rc" -eq 2 ] || fail "the waiter should exit 2 for a spaced inbox, got $rc"
+  line=$(grep "^$ACK " "$out") || fail "no acknowledging command for a spaced inbox: $(cat "$out")"
+  FM_TASK_INBOX="$inbox" bash -c "$line" || fail "the command failed for a spaced inbox: $line"
+  [ -f "$inbox/handled/001.msg" ] || fail "the command did not acknowledge the record in a spaced inbox"
+
+  cp -R "$ROOT/bin" "$spaced/bin"
+  spaced=$(cd "$spaced" && pwd -P)
+  state="$TMP_ROOT/spaced-root/state"
+  mkdir -p "$state"
+  inbox="$state/t1.inbox"
+  write_record "$state" t1 'spaced tree'
+  out="$TMP_ROOT/spaced-root.out"
+  rc=0
+  FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
+    FM_TASK_INBOX_WAKE_MAX_SECS=2 FM_SESSION_WAITER_TICK_SECS=1 \
+    bash "$spaced/bin/fm-task-inbox-wake.sh" >"$out" || rc=$?
+  [ "$rc" -eq 2 ] || fail "the waiter should exit 2 from a spaced tree, got $rc"
+  line=$(sed -n 3p "$out")
   case "$line" in
-    "mv '$inbox/001.msg' '$inbox/handled/'") : ;;
-    *) fail "a spaced path must be single-quoted: $line" ;;
+    "'$spaced/bin/fm-task-inbox-ack.sh' 001") : ;;
+    *) fail "a tree path needing quotes must be single-quoted: $line" ;;
   esac
   FM_TASK_INBOX="$inbox" bash -c "$line" || fail "the quoted command failed: $line"
   [ -f "$inbox/handled/001.msg" ] || fail "the quoted command did not acknowledge the record"
-  if bash -c '. "$1"; fm_task_inbox_ack_allow_rule "$2"' _ "$INBOX_LIB" "$inbox" >"$TMP_ROOT/spaced.rule" 2>/dev/null; then
-    fail "a path that needs quoting must not get an allow rule"
+  if bash -c '. "$1"; fm_task_inbox_ack_allow_rule' _ "$spaced/bin/fm-task-inbox-lib.sh" >"$TMP_ROOT/spaced.rule" 2>/dev/null; then
+    fail "a tree path that needs quoting must not get an allow rule"
   fi
   [ ! -s "$TMP_ROOT/spaced.rule" ] || fail "a refused allow rule must print nothing"
-  pass "an inbox path needing quotes gets a quoted runnable command and no allow rule"
+  pass "a spaced inbox works as is, and a tree path needing quotes gets a quoted command and no allow rule"
 }
 
 test_waiter_wakes_once_and_ignores_handled
 test_notice_commands_acknowledge_every_pending_record
 test_allow_rule_matches_the_printed_command_shape
-test_unquotable_path_gets_a_quoted_command_and_no_rule
+test_ack_wrapper_validates_its_argument
+test_spaced_paths
 test_waiter_claims_one_owner
 test_waiter_wakes_for_every_later_record
 test_waiter_takes_over_from_a_killed_owner

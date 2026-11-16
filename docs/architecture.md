@@ -280,7 +280,7 @@ On an unmarked return, `bin/fm-afk-return.sh` owns ordered shutdown, the record 
 An [adopted](agent-control.md#adopting-a-pane-the-agent-moved-to) session that `fm-spawn.sh` never launched has no `FM_TASK_INBOX`, so its line names the inbox directory instead.
 A ring that fails reports why in `fm-send.sh` and `fm-ask.sh` output (`bin/fm-task-inbox-lib.sh` header).
 The doorbell line is a shell no-op for pane backends and is never delivered to an endpoint classified as dead or missing; that record surfaces once for recovery instead of walking the re-ring ladder (`bin/fm-task-inbox-lib.sh` header).
-A Claude worker is also woken by a Stop hook that prints the doorbell line plus the exact command acknowledging each pending record, and `bin/fm-spawn.sh` allow-lists that command in the worker's settings so auto mode never classifies it (`bin/fm-task-inbox-lib.sh` header).
+A Claude worker is also woken by a Stop hook that prints the doorbell line plus the exact command acknowledging each pending record, which runs the validating wrapper `bin/fm-task-inbox-ack.sh`, and `bin/fm-spawn.sh` allow-lists that wrapper in the worker's settings so auto mode never classifies the move (`bin/fm-task-inbox-lib.sh` header).
 The [`fm-send.sh` header](../bin/fm-send.sh) owns the local-only direct-submit plane and its pane-specific timing; [T3 native delivery](t3code-backend.md#current-lifecycle-and-safety) owns its request-id retry policy.
 
 Text for a worker to read and commands that drive a worker's process are separate planes.

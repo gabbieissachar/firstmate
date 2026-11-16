@@ -1265,8 +1265,8 @@ Refresh this section after a Claude or Herdr upgrade.
 This run checks, on a real idle Claude worker that only its Stop hook wakes, that the worker acknowledges each steering-inbox record on the turn the hook starts, so the watcher's re-ring ladder never types a doorbell for a steer the worker already handled.
 It ran on 2026-11-16 on macOS arm64 (Darwin 25.4.0) with Herdr 0.9.5 and Claude Code 2.1.325, whose default model on this account was Sonnet 5.5.
 "Old" is `bin/fm-task-inbox-wake.sh` at `95b2a929`, which printed only the constant doorbell line.
-"New" prints the doorbell line plus the exact `mv` for each pending record (`fm_task_inbox_hook_notice`), and `bin/fm-spawn.sh` writes the matching allow rule into the worker's settings (`fm_task_inbox_ack_allow_rule`).
-The new settings were taken from the output of the real `bin/fm-spawn.sh` run against a fake backend, keeping only its Stop `asyncRewake` entry and its `permissions` block; the old settings kept only the `asyncRewake` entry.
+"New" prints the doorbell line plus, for each pending record, the command that runs the validating wrapper `bin/fm-task-inbox-ack.sh` with the record's number (`fm_task_inbox_hook_notice`), and `bin/fm-spawn.sh` writes the allow rule for that wrapper into the worker's settings (`fm_task_inbox_ack_allow_rule`).
+The new settings were taken from the output of the real `bin/fm-spawn.sh` run against a fake backend, keeping only its Stop `asyncRewake` entry and its `permissions` block, and the new hook ran from the same tree; the old settings kept only the `asyncRewake` entry.
 
 The lab was the one described above: a named session from `bin/fm-herdr-lab.sh`, a scratch home outside every directory that holds a `CLAUDE.md`, trust from `bin/fm-claude-trust.sh --lab-home`, and every `herdr` call logged by a PATH guard that refused any call not scoped to the lab session.
 The trust helper also requires the lab home to hold an `AGENTS.md`, a `bin/` directory, and a git checkout of its own.
@@ -1275,10 +1275,10 @@ The worker launch is the production shape except where a row below says otherwis
 
 ```sh
 bin/fm-herdr-lab.sh run "$S" workspace create --cwd "$LAB_HOME" --label lab --no-focus
-bin/fm-herdr-lab.sh run "$S" tab create --workspace w1 --cwd "$LAB_HOME" --label fm-hookack-new1 --no-focus
+bin/fm-herdr-lab.sh run "$S" tab create --workspace w1 --cwd "$LAB_HOME" --label fm-hookack-n2b --no-focus
 bin/fm-herdr-lab.sh run "$S" pane run w1:p2 ". $LAB_HOME/launch.sh"
-# launch.sh: export FM_TASK_INBOX=<inbox>; CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --permission-mode auto --add-dir <inbox> --settings <file> --setting-sources project --name fm-hookack-new1 --append-system-prompt <task-channel statement> <startup prompt with the brief's inbox section>
-fm_task_inbox_write <state> hookack-new1 "LAB steer 1: reply with exactly the single word delta and nothing else."
+# launch.sh: export FM_TASK_INBOX=<inbox>; CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --permission-mode auto --add-dir <inbox> --settings <file> --setting-sources project --name fm-hookack-n2b --append-system-prompt <task-channel statement> <startup prompt with the brief's inbox section>
+fm_task_inbox_write <state> hookack-n2b "LAB steer 1: reply with exactly the single word delta and nothing else."
 ```
 
 Seconds after each write, for records 1, 2, and 3 (`-` is never):
@@ -1289,17 +1289,20 @@ Seconds after each write, for records 1, 2, and 3 (`-` is never):
 | Old, auto mode, no `--add-dir` (the earlier run's shape) | 1, 1, 2 | 9, 8, 8 | 9, 8, 8 |
 | Old, auto mode, `--model opus`, no inbox contract in the startup prompt, no `--add-dir` | 1, 2, 1 | 11, 9, 8 | 12, 11, 8 |
 | Old, auto mode, default model, no inbox contract in the startup prompt, no `--add-dir` | 1, 2, 2 | 10, 8, 7 | 11, 9, 8 |
-| New, auto mode, `--add-dir` | 1, 1, 1 | 11, 6, 6 | 13, 8, 7 |
+| New, auto mode, `--add-dir` | 2, 1, 1 | 13, 7, 7 | 17, 9, 9 |
 | Old, default permission mode, `--add-dir` (one record) | 1 | - | - |
-| New, default permission mode, `--add-dir` | 2, 1, 2 | 14, 6, 6 | 15, 7, 7 |
+| New, default permission mode, `--add-dir` | 1, 2, 1 | 8, 5, 5 | 9, 6, 6 |
+| New, default permission mode, `--add-dir`, allow rule removed (one record) | 2 | - | - |
 
 The old hook did not reproduce the earlier failure in auto mode: all four launches acknowledged all 12 hook-woken turns.
 Claude's session transcript (`~/.claude/projects/<cwd>/<session>.jsonl`) records a `permissionDecision.reasonType` for every Bash call.
 In the three old auto-mode launches that were fully recorded, every Bash call, the acknowledging `mv` included, was decided by `classifier` (9, 6, and 7 calls); the `--add-dir` launch recorded 6 `classifier` and 3 `mode` decisions across its 9 calls.
 The workers composed a different acknowledgement each time, among them `mkdir -p $d/handled; mv $d/001.msg $d/handled/` and `mv "$FM_TASK_INBOX"/001.msg "$FM_TASK_INBOX"/handled/`.
-In the new auto-mode launch the three reads were decided by `classifier` and the three acknowledgements by `subcommandResults`, which is the allow rule, and each worker ran exactly the printed command (`mv <inbox>/001.msg <inbox>/handled/`).
+In the new auto-mode launch the three reads were decided by `classifier` and the three acknowledgements by `subcommandResults`, which is the allow rule, and each worker ran exactly the printed command (`<tree>/bin/fm-task-inbox-ack.sh 001`, then `002`, then `003`).
+The startup prompt of every lab launch carries the brief's inbox section, which still tells the worker to `mv` the record itself.
+With a notice that only listed the commands, the worker followed the brief and ran its own `mv` for all three records (acknowledged, decided by `mode`, wrapper unused); with the notice saying to run the printed command instead of its own `mv`, the worker ran the wrapper for all three.
 
-Default permission mode makes the mechanism deterministic, because an unlisted `mv` needs approval there.
+Default permission mode makes the mechanism deterministic, because anything not allow-listed needs approval there.
 With the old hook the first hook-woken turn parked on the permission prompt below and the record stayed unhandled:
 
 ```text
@@ -1312,14 +1315,30 @@ With the old hook the first hook-woken turn parked on the permission prompt belo
    3. No
 ```
 
-With the new hook and rule the same mode acknowledged all three records with no prompt, and the pane ended in `manual mode on`.
-In every logged run the `herdr` calls after the first write were only `pane read` (25 to 121 per run) and the launch was the only `pane run`, so nothing was typed into any pane, and `state/<id>.inbox/.ring-state` was never created.
+With the new hook and rule the same mode acknowledged all three records with no prompt; all six Bash calls were decided by `subcommandResults`, and the pane ended in `manual mode on`.
+With the new hook and the `permissions` block removed from the settings, the printed wrapper command is not pre-approved and the turn parks, which shows the rule is what lets it run:
+
+```text
+⏺ Bash(<tree>/bin/fm-task-inbox-ack.sh 001)
+  ⎿  Waiting…
+ Bash command
+ This command requires approval
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: <tree>/bin/fm-task-inbox-ack.sh 001 *
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+```
+
+In every logged run the `herdr` calls after the first write were only `pane read` (21 to 121 per run) and the launch was the only `pane run`, so nothing was typed into any pane, and `state/<id>.inbox/.ring-state` was never created.
 The one call the guard refused was the run script's own unscoped `herdr --version` probe.
 The first old auto-mode launch has no call log because the guard was not yet on `PATH`.
 
-The portable regressions are `tests/fm-task-inbox-wake.test.sh` (the printed command acknowledges the record, and the allow rule covers it and nothing else) and `tests/fm-ctx-gauge.test.sh` (the real spawner writes that rule, and the real waiter's command matches it).
+A chained command, `<tree>/bin/fm-task-inbox-ack.sh 099; touch <state>/chained-marker`, written into a record in default permission mode, was not pre-approved by the rule: the worker parked on a permission prompt for it and the marker file was never created.
+The rule's one wildcard is the wrapper's argument, so the wrapper owns what the pre-approved command can do: it accepts exactly one argument made of digits or digits plus `.msg`, requires `$FM_TASK_INBOX` to name an existing directory, and moves only a regular, non-symlink record from that directory into its `handled/` directory.
+The portable regressions are `tests/fm-task-inbox-wake.test.sh` (the printed command acknowledges the record, the allow rule covers it and no other command, and the wrapper refuses `../x`, `001 002`, `001;touch x`, an empty argument, and a symlinked record while accepting `001` and `001.msg`) and `tests/fm-ctx-gauge.test.sh` (the real spawner writes that rule, and the command the real waiter prints matches it and acknowledges the record).
 The Claude hook-woken leg of `tests/fm-send-inbox-doorbell-live-e2e.test.sh` refreshes this result after a Claude upgrade.
-It launches Claude in its default permission mode in a disposable lab home with only the hook and the spawner's allow rule, writes three records one after another, and requires each to be acknowledged on its own turn.
+It launches Claude in its default permission mode in a disposable lab home with only the hook and the spawner's allow rule, names the inbox in the startup prompt as a brief does, writes three records one after another, and requires each to be acknowledged on its own turn.
 It ran on 2026-11-16 with Claude Code 2.1.325 from a scratch copy of the tree with the file's own doorbell leg skipped, because that leg launches Claude in the checkout, whose tracked hooks a lab must not load:
 
 ```sh
@@ -1335,35 +1354,10 @@ The same leg with the `permissions` entry removed from its settings fails, namin
 
 ```text
 not ok - claude (2.1.325 (Claude Code)): hook-woken record 1 not acknowledged on its own turn within 45s (replied=no acked=no)
-#    │ mv <lab>/state/live-claude-hook.inbox/001.msg <lab>/state/live-claude-hook.inbox/handled/
+#    <tree>/bin/fm-task-inbox-ack.sh 001
+#    This command requires approval
 #    Do you want to proceed?
 ```
-
-## Idle pane text drift
-
-The watcher's staleness hash (`hash_pane` in `bin/fm-watch.sh`) treats two consecutive identical captures with no busy signature as a stopped pane, so any text that changes with no worker activity makes a stopped pane look new and re-wakes it.
-This section records which text of an idle Claude Code pane does that; `tests/fm-watch-pane-hash.test.sh` pins the normalization built on it.
-
-Run on 2026-11-16 on macOS arm64 with Claude Code 2.1.325 and Herdr 0.9.5, in a named session from `bin/fm-herdr-lab.sh` and a scratch lab home.
-An interactive worker was launched with the shape `bin/fm-spawn.sh` uses (`claude --permission-mode auto --name fm-<id> --setting-sources project`, a settings file with no hooks), given two one-word turns, and left idle.
-The watcher's own primitive was captured every 30 seconds for 25 minutes: the pane's visible text through `bin/fm-herdr-lab.sh run <session> pane read <pane> --source visible`, last 40 lines, md5.
-
-| Perturbation | Observed |
-| --- | --- |
-| 25 minutes of pure idle | 55 captures from 0 to 1505 s idle hash to one value: no clock tick, token counter, banner, compaction or redraw. |
-| Split, resize and close in a headless lab server | The text did not change at any step. |
-| A real client attached, then a split or resize (`bin/fm-herdr-lab.sh viewer start`) | The hash changed within 3 seconds, once, then stayed stable: the `─` rule rows, the wrapped notice text, the header's working-directory ellipsis and, when the row count dropped, the top rows scrolling off. Closing the split restored the earlier hash exactly. |
-| The idle-return hint `new task? /clear to save <N>k tokens` | Appended to the footer row, or alone on a row in a narrow pane; the hash changed once (absent to present) and then stayed byte-identical for 800 s. The installed binary shows it only after 75 minutes idle with at least 100k tokens of context; with `CLAUDE_CODE_IDLE_THRESHOLD_MINUTES=2` and `CLAUDE_CODE_IDLE_TOKEN_THRESHOLD=1` it appeared at 122 s (`54.6k` for a two-turn chat). |
-
-Not reproduced: idle auto-compaction (the binary runs it only with `CLAUDE_CODE_SLEEP_COMPACT` set and at least 60k tokens of context), an away recap after 7 minutes unfocused, and a ticking clock (the only time text is `done 10:41 AM`, fixed at turn end).
-So an idle pane never drifts on its own, the hint and any pane width change can, and compaction and clocks are not supported causes.
-Which of these caused the 2026-11-11 stale-wake burst in the audited home is unproven.
-
-`hash_pane` therefore rewrites only the hint, the `─` rows (any run collapses to one) and the header's working-directory text before hashing.
-A width re-wrap of ordinary text and the scroll-off of the top rows when the pane gets shorter are not neutralized, so a width change can still cost one extra wake.
-The unproven parts are the real 75-minute hint (shortened with the two vendor knobs above), whether the real Herdr client forwards focus and resize events the same way as the lab viewer, and whether any fleet worker sets `CLAUDE_CODE_SLEEP_COMPACT`.
-
-Refresh this section after a Claude or Herdr upgrade by repeating the 30-second capture and comparing the md5 column.
 
 ## Waiting-worker command ceilings
 

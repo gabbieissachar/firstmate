@@ -18,7 +18,8 @@
 #
 # Claude workers have a second delivery path: the Stop hook
 # bin/fm-task-inbox-wake.sh wakes an idle worker with no typed doorbell and
-# prints the exact acknowledging command, which bin/fm-spawn.sh allow-lists.
+# prints the exact acknowledging command (the validating wrapper
+# bin/fm-task-inbox-ack.sh), which bin/fm-spawn.sh allow-lists.
 # When claude is installed, a final leg launches it with only that hook and
 # allow rule (the fm-send-free path) in a disposable lab home, in Claude's
 # default permission mode so a command the rule did not cover would park on a
@@ -214,7 +215,7 @@ check_harness_doorbell() {  # <name>
 # spawner's allow rule from --settings, so the acknowledgement is unclassified
 # only when the rule covers the command the hook printed.
 check_claude_hook_wake() {
-  local version win="hx-claude-hook" home state task inbox settings rule i n word pane replied handled
+  local version win="hx-claude-hook" home state task inbox settings rule startup i n word pane replied handled
   version=$(harness_version claude)
   command -v jq >/dev/null 2>&1 || { FAILED=1; printf 'not ok - claude (%s) hook leg: jq is required to write its settings\n' "$version" >&2; return 0; }
   # The worker runs in a disposable lab home, never in the checkout, so none of
@@ -233,13 +234,17 @@ check_claude_hook_wake() {
     printf 'not ok - claude (%s) hook leg: could not prepare the lab home\n' "$version" >&2
     return 0
   fi
-  rule=$(fm_task_inbox_ack_allow_rule "$inbox") || { FAILED=1; printf 'not ok - claude (%s) hook leg: no allow rule for %s\n' "$version" "$inbox" >&2; return 0; }
+  rule=$(fm_task_inbox_ack_allow_rule) || { FAILED=1; printf 'not ok - claude (%s) hook leg: no allow rule for the ack wrapper\n' "$version" >&2; return 0; }
   settings="$LAB/claude-hook-settings.json"
   jq -n --arg cmd "bash $ROOT/bin/fm-task-inbox-wake.sh" --arg rule "$rule" \
     '{feedbackDrafts: "off", permissions: {allow: [$rule]}, hooks: {Stop: [{hooks: [{type: "command", command: $cmd, asyncRewake: true, timeout: 28800}]}]}}' \
     > "$settings" || { FAILED=1; printf 'not ok - claude (%s) hook leg: could not write settings\n' "$version" >&2; return 0; }
+  # Like the brief a real worker gets, the startup prompt names the inbox by its
+  # absolute path, so reading a record needs no variable expansion, which
+  # Claude's default permission mode cannot check in advance.
+  startup="Reply with exactly the single word ready, then wait. Your Firstmate instruction inbox is $inbox; read its records by absolute path."
   tmux -L "$SOCKET" new-window -d -t "$SESSION:" -n "$win" -c "$home" \
-    -- bash -lc "export FM_TASK_INBOX=$(printf '%q' "$inbox"); CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --permission-mode default --add-dir $(printf '%q' "$inbox") --settings $(printf '%q' "$settings") --setting-sources project 'Reply with exactly the single word ready, then wait.'" \
+    -- bash -lc "export FM_TASK_INBOX=$(printf '%q' "$inbox"); CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --permission-mode default --add-dir $(printf '%q' "$inbox") --settings $(printf '%q' "$settings") --setting-sources project $(printf '%q' "$startup")" \
     || { FAILED=1; printf 'not ok - claude (%s) hook leg: could not launch in the isolated tmux server\n' "$version" >&2; return 0; }
   # Wait for the startup turn to end: its Stop hook arms the waiter.
   i=0

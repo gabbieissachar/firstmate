@@ -51,9 +51,13 @@
 # acknowledges each pending record (fm_task_inbox_ack_command). A hook-woken turn
 # has no typed doorbell to follow, and a worker-composed acknowledgement is a
 # permission decision Claude's auto mode can refuse, which leaves the record
-# unhandled for the re-ring ladder below. bin/fm-spawn.sh therefore writes the
-# matching allow rule (fm_task_inbox_ack_allow_rule) into the worker's per-task
-# settings, so that one move is never classified.
+# unhandled for the re-ring ladder below. The printed command runs
+# bin/fm-task-inbox-ack.sh, a wrapper that validates its one argument (a record
+# number) and moves only that record out of $FM_TASK_INBOX into handled/, and
+# bin/fm-spawn.sh writes the allow rule for that wrapper
+# (fm_task_inbox_ack_allow_rule) into the worker's per-task settings, so the
+# move is never classified and the rule's one wildcard is an argument the
+# wrapper checks.
 #
 # Sequence numbers are never reused within a task: allocation scans both the
 # inbox root and handled/, so a message is processed at most once per worker
@@ -402,11 +406,12 @@ fm_task_inbox_doorbell_line() {  # <record-path>
   printf '%s' ": Firstmate instruction waiting: read, act on and mv each \"\$FM_TASK_INBOX\"/*.msg to handled/."
 }
 
-# The acknowledgement a worker runs, as one exact command: a bare mv of the
-# record into its inbox's handled/ directory with absolute paths and no mkdir
-# (the writer and bin/fm-spawn.sh both create handled/). A path made only of the
-# bytes below needs no shell quoting, so the command and its allow rule are the
-# same plain text; any other path is single-quoted and gets no allow rule.
+# The acknowledgement a worker runs, as one exact command: the validating
+# wrapper bin/fm-task-inbox-ack.sh of this tree and the record's number (001).
+# The wrapper path is the real directory of this library; a path made only of
+# the bytes below needs no shell quoting, so the command and its allow rule are
+# the same plain text, and any other path is single-quoted and gets no allow
+# rule.
 _fm_task_inbox_ack_bare() {  # <path>
   case "$1" in
     ''|*[!A-Za-z0-9_./+@-]*) return 1 ;;
@@ -423,18 +428,27 @@ _fm_task_inbox_ack_word() {  # <path>
   fi
 }
 
-fm_task_inbox_ack_command() {  # <record-path>
-  local dir=${1%/*}
-  printf 'mv %s %s' "$(_fm_task_inbox_ack_word "$1")" "$(_fm_task_inbox_ack_word "$dir/handled/")"
+_fm_task_inbox_ack_script() {
+  local dir
+  dir=$(cd "$_FM_TASK_INBOX_LIB_DIR" 2>/dev/null && pwd -P) || return 1
+  printf '%s/fm-task-inbox-ack.sh' "$dir"
 }
 
-# The Claude permission rule covering exactly that command shape for one inbox.
-# It prints nothing and fails for a path that needs quoting, leaving that inbox
-# to the ordinary permission decision.
-fm_task_inbox_ack_allow_rule() {  # <inbox-dir>
-  local inbox=${1%/}
-  _fm_task_inbox_ack_bare "$inbox" || return 1
-  printf 'Bash(mv %s/*.msg %s/handled/)' "$inbox" "$inbox"
+fm_task_inbox_ack_command() {  # <record-path>
+  local script name=${1##*/}
+  script=$(_fm_task_inbox_ack_script) || return 1
+  printf '%s %s' "$(_fm_task_inbox_ack_word "$script")" "${name%.msg}"
+}
+
+# The Claude permission rule covering that command: the wrapper with any
+# argument, which the wrapper itself validates. It prints nothing and fails for
+# a wrapper path that needs quoting, leaving that tree to the ordinary
+# permission decision.
+fm_task_inbox_ack_allow_rule() {
+  local script
+  script=$(_fm_task_inbox_ack_script) || return 1
+  _fm_task_inbox_ack_bare "$script" || return 1
+  printf 'Bash(%s *)' "$script"
 }
 
 # The text the Stop-hook waiter prints: the doorbell line, then the exact
@@ -443,7 +457,7 @@ fm_task_inbox_hook_notice() {  # <record-path>...
   local rec
   fm_task_inbox_doorbell_line "$1" || return 1
   printf '\n'
-  printf 'Acknowledge each record once you have acted on it by running exactly its command below, with no mkdir (handled/ already exists):\n'
+  printf 'Acknowledge each record once you have acted on it by running exactly its command below instead of your own mv; the command checks the record and files it in handled/:\n'
   for rec in "$@"; do
     fm_task_inbox_ack_command "$rec"
     printf '\n'
