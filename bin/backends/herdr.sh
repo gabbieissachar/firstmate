@@ -3647,8 +3647,17 @@ fm_backend_herdr_composer_clear() {  # <target> <text>
   return 1
 }
 
+# fm_backend_herdr_send_note: hand the caller one line saying why the send that
+# is about to report `send-failed` failed. bin/fm-backend.sh's fm_backend_send_note
+# owns the sink; a caller that sets none (every caller but the doorbell ring)
+# loses nothing, and sourcing this adapter alone, as the adapter tests do,
+# leaves the call a no-op.
+fm_backend_herdr_send_note() {  # <reason>
+  ! declare -F fm_backend_send_note >/dev/null 2>&1 || fm_backend_send_note "$1"
+}
+
 fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep> <settle>
-  local target=$1 text=$2 retries=$3 sleep_s=$4 settle=$5 i=0 verdict baseline confirm_sleep
+  local target=$1 text=$2 retries=$3 sleep_s=$4 settle=$5 i=0 verdict baseline confirm_sleep send_err send_rc=0
   local raw_status footer_baseline='' allow_rendered=0 enter_sent=0 identity proof=0 content busy_harness=''
   fm_backend_herdr_parse_target "$target" || { printf 'unknown'; return 0; }
   # Claude on Herdr is the live-verified truncation shape: Enter is withheld
@@ -3660,15 +3669,22 @@ fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep>
   if [ "${identity%%$'\t'*}" = claude ]; then
     proof=1
     content=$(fm_backend_herdr_composer_content "$target") \
-      || { printf 'send-failed'; return 0; }
-    [ -z "${content//[$' \t\r\n\v\f']/}" ] || { printf 'send-failed'; return 0; }
+      || { fm_backend_herdr_send_note "the Claude composer could not be read before typing, so nothing was typed (no composer is visible on the pane: a dialog, a menu or a full-screen view may be open)"; printf 'send-failed'; return 0; }
+    [ -z "${content//[$' \t\r\n\v\f']/}" ] \
+      || { fm_backend_herdr_send_note "the Claude composer already holds text, so nothing was typed over it"; printf 'send-failed'; return 0; }
   fi
-  fm_backend_herdr_send_literal "$target" "$text" || { printf 'send-failed'; return 0; }
+  # The transport's stderr is the caller's to see, so it is captured only to quote
+  # it in the note and is replayed unchanged.
+  send_err=$(fm_backend_herdr_send_literal "$target" "$text" 2>&1 >/dev/null) || send_rc=$?
+  [ -z "$send_err" ] || printf '%s\n' "$send_err" >&2
+  [ "${send_rc:-0}" -eq 0 ] \
+    || { fm_backend_herdr_send_note "herdr refused the typed text on $target (${send_err:-no error text}); the pane's herdr server may be unreachable"; printf 'send-failed'; return 0; }
   sleep "$settle"
   if [ "$proof" = 1 ]; then
     if ! content=$(fm_backend_herdr_composer_content "$target") \
       || ! fm_backend_herdr_composer_payload_shown "$text" "$content"; then
       if fm_backend_herdr_composer_clear "$target" "$text"; then
+        fm_backend_herdr_send_note "the typed text never appeared in the Claude composer, so Enter was not sent and the stray text was cleared"
         printf 'send-failed'
       else
         printf 'unknown'
@@ -3692,6 +3708,7 @@ fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep>
     elif [ "$enter_sent" -eq 0 ]; then
       i=$((i + 1))
       if [ "$i" -ge "$retries" ]; then
+        fm_backend_herdr_send_note "the text was typed but herdr could not deliver Enter to $target in $retries tries, so it was not submitted"
         printf 'send-failed'
         return 0
       fi
@@ -3739,6 +3756,7 @@ fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep>
     i=$((i + 1))
     if [ "$i" -ge "$retries" ]; then
       if [ "$enter_sent" -eq 0 ]; then
+        fm_backend_herdr_send_note "the text was typed but herdr could not deliver Enter to $target in $retries tries, so it was not submitted"
         printf 'send-failed'
       else
         fm_composer_queued_enter_verdict "$verdict" \

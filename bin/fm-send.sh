@@ -329,33 +329,52 @@ fm_send_record_interrupt() { # <key>
   }
 }
 
+# The reason a ring did not land, from fm_task_inbox_ring in this same shell
+# (bin/fm-task-inbox-lib.sh owns FM_TASK_INBOX_RING_REASON). Empty for a ring
+# that reached or is covered by an armed rewake, so a healthy send prints
+# exactly what it always did.
+fm_send_ring_reason() {  # <ring-status>
+  case "$1" in
+    reached|rewake-armed) return 0 ;;
+  esac
+  printf '%s' "${FM_TASK_INBOX_RING_REASON:-}"
+}
+
 fm_send_emit_inbox_result() {  # <record> <ring> [json]
-  local record=$1 ring=$2 json_mode=${3:-0}
+  local record=$1 ring=$2 json_mode=${3:-0} reason
   ring=$(fm_task_inbox_public_ring_verdict "$ring")
+  reason=$(fm_send_ring_reason "$ring")
   if [ "$json_mode" -eq 1 ]; then
-    python3 - "$record" "$ring" <<'PY'
+    python3 - "$record" "$ring" "$reason" <<'PY'
 import json, sys
-print(json.dumps({"schema": "fm-send.v1", "recorded": sys.argv[1],
-                  "ring": sys.argv[2], "read": "unconfirmed"}, separators=(",", ":")))
+out = {"schema": "fm-send.v1", "recorded": sys.argv[1],
+       "ring": sys.argv[2], "read": "unconfirmed"}
+if sys.argv[3]:
+    out["ring_reason"] = sys.argv[3]
+print(json.dumps(out, separators=(",", ":")))
 PY
   else
-    printf 'recorded=%s ring=%s read=unconfirmed\n' "$record" "$ring"
+    printf 'recorded=%s ring=%s read=unconfirmed' "$record" "$ring"
+    [ -z "$reason" ] || printf ' ring-reason=%s' "$reason"
+    printf '\n'
   fi
 }
 
 fm_send_ring_notice() {  # <ring-status> <target> <task> <record>
-  local ring_cmd
+  local ring_cmd reason
   ring_cmd=$(printf '%q %q --ring' "$FM_ROOT/bin/fm-send.sh" "$3")
+  reason=$(fm_send_ring_reason "$1")
+  [ -z "$reason" ] || reason=" Reason: $reason."
   case "$1" in
     reached|rewake-armed) return 0 ;;
     skipped-pending)
-      printf 'fm-send: recorded, NOT yet read at %s; the doorbell was skipped because the composer holds pending text. Type exactly : Firstmate instruction waiting in tab %s or run: %s\n' "$4" "$2" "$ring_cmd" >&2
+      printf 'fm-send: recorded, NOT yet read at %s; the doorbell was skipped because the composer holds pending text.%s Type exactly : Firstmate instruction waiting in tab %s or run: %s\n' "$4" "$reason" "$2" "$ring_cmd" >&2
       ;;
     failed|send-failed)
-      printf 'fm-send: recorded, NOT yet read at %s; the doorbell send failed. Type exactly : Firstmate instruction waiting in tab %s or run: %s\n' "$4" "$2" "$ring_cmd" >&2
+      printf 'fm-send: recorded, NOT yet read at %s; the doorbell send failed.%s Type exactly : Firstmate instruction waiting in tab %s or run: %s\n' "$4" "$reason" "$2" "$ring_cmd" >&2
       ;;
     agent-exited)
-      printf 'fm-send: recorded, NOT yet read at %s; the agent in tab %s has exited. Do not auto-restart. Type exactly : Firstmate instruction waiting in that tab after recovery or run: %s\n' "$4" "$2" "$ring_cmd" >&2
+      printf 'fm-send: recorded, NOT yet read at %s; the agent in tab %s has exited.%s Do not auto-restart. Type exactly : Firstmate instruction waiting in that tab after recovery or run: %s\n' "$4" "$2" "$reason" "$ring_cmd" >&2
       ;;
   esac
 }
@@ -1275,7 +1294,7 @@ else
     case "$ring_rc" in
     1|2)
       if [ -n "$FIRE_AND_FORGET_ID" ]; then
-        echo "fm-send: recorded, NOT yet read at $INBOX_RECORD; the doorbell $ring_status and $ring_retry" >&2
+        echo "fm-send: recorded, NOT yet read at $INBOX_RECORD; the doorbell $ring_status and $ring_retry$(ring_reason=$(fm_send_ring_reason "$ring_status"); [ -z "$ring_reason" ] || printf ' (reason: %s)' "$ring_reason")" >&2
       else
         fm_send_ring_notice "$ring_status" "$T" "$INBOX_TASK_ID" "$INBOX_RECORD"
       fi

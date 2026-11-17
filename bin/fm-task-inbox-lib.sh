@@ -379,6 +379,15 @@ fm_task_inbox_doorbell_line() {  # <record-path>
   case "$name" in
     ''|*[![:print:]]*) return 1 ;;
   esac
+  # A session fm-control adopted was not launched by fm-spawn, so it has no
+  # $FM_TASK_INBOX to resolve (bin/fm-adopt-lib.sh leaves this marker in the
+  # inbox). Its line names the directory itself, quoted so a path with a space
+  # or a quote still reads as one word.
+  if [ -e "$abs/.doorbell-path" ]; then
+    case "$abs" in *[![:print:]]*) return 1 ;; esac
+    printf ": Firstmate instruction waiting: read, act on and mv each '%s'/*.msg to handled/." "${abs//\'/\'\\\'\'}"
+    return 0
+  fi
   printf '%s' ": Firstmate instruction waiting: read, act on and mv each \"\$FM_TASK_INBOX\"/*.msg to handled/."
 }
 
@@ -400,24 +409,49 @@ fm_task_inbox_doorbell_line() {  # <record-path>
 # whose Enter never landed, so on an agent not reported busy it is submitted
 # rather than skipped; skipping it would block every later ring. On both paths
 # a lost first Enter gets one confirmed retry.
+#
+# Why a ring did not land: every nonzero return leaves one plain sentence in
+# FM_TASK_INBOX_RING_REASON (empty after a ring that reached), so a caller can
+# say WHY instead of only "the doorbell failed". The reason comes from the
+# check that refused or, for a send the adapter reported failed, from the
+# adapter's own note (bin/fm-backend.sh's fm_backend_send_note) or the error it
+# printed. A caller must read it in the shell that called the ring, not through
+# a command substitution. Like the return value, it is never delivery proof.
 fm_task_inbox_ring() {  # <backend> <target> <record-path> [expected-label]
-  local backend=$1 target=$2 rec=$3 label=${4:-} line cstate verdict
-  case "$(fm_backend_agent_state "$backend" "$target" 2>/dev/null || true)" in
-    dead|missing) return 3 ;;
+  local backend=$1 target=$2 rec=$3 label=${4:-} line cstate verdict state notes='' errs='' note='' err='' rc=0
+  FM_TASK_INBOX_RING_REASON=
+  state=$(fm_backend_agent_state "$backend" "$target" 2>/dev/null || true)
+  case "$state" in
+    dead|missing)
+      FM_TASK_INBOX_RING_REASON="no agent is running at $target (the $backend backend reads it as $state), so nothing was typed"
+      return 3
+      ;;
   esac
   if ! line=$(fm_task_inbox_doorbell_line "$rec"); then
+    FM_TASK_INBOX_RING_REASON="the doorbell line could not be built because the inbox path has bytes outside printable ASCII; nothing was typed"
     return 2
   fi
   cstate=$(fm_backend_composer_state "$backend" "$target" "$label" 2>/dev/null) || cstate=unknown
   case "$cstate" in
     pending)
-      fm_task_inbox_composer_holds "$backend" "$target" "$line" "$label" \
-        && [ "$(fm_backend_busy_state "$backend" "$target" 2>/dev/null)" != busy ] \
-        || return 1
-      fm_backend_send_key "$backend" "$target" Enter "$label" >/dev/null 2>&1 || return 2
+      if ! fm_task_inbox_composer_holds "$backend" "$target" "$line" "$label"; then
+        FM_TASK_INBOX_RING_REASON="the composer holds text that is not this doorbell, so it was left alone"
+        return 1
+      fi
+      if [ "$(fm_backend_busy_state "$backend" "$target" 2>/dev/null)" = busy ]; then
+        FM_TASK_INBOX_RING_REASON="the composer holds an earlier copy of this doorbell but the agent is busy, so Enter was not sent"
+        return 1
+      fi
+      if ! fm_backend_send_key "$backend" "$target" Enter "$label" >/dev/null 2>&1; then
+        FM_TASK_INBOX_RING_REASON="Enter could not be delivered to $target to submit the doorbell already in its composer"
+        return 2
+      fi
       sleep 0.3
       fm_task_inbox_composer_holds "$backend" "$target" "$line" "$label" || return 0
-      fm_backend_send_key "$backend" "$target" Enter "$label" >/dev/null 2>&1 || return 2
+      if ! fm_backend_send_key "$backend" "$target" Enter "$label" >/dev/null 2>&1; then
+        FM_TASK_INBOX_RING_REASON="the first Enter did not submit the doorbell and the retry Enter could not be delivered to $target"
+        return 2
+      fi
       return 0
       ;;
   esac
@@ -425,13 +459,25 @@ fm_task_inbox_ring() {  # <backend> <target> <record-path> [expected-label]
   # steps, so an agent exiting after the liveness check could leave a bare
   # shell only a suffix; the `: ` prefix protects complete lines only. Do not
   # add process-bound atomic delivery here unless an incident reopens this.
-  if ! verdict=$(fm_backend_send_text_submit "$backend" "$target" "$line" 2 0.4 0.3 "$label" 2>/dev/null); then
-    return 2
+  notes=$(mktemp "${TMPDIR:-/tmp}/fm-ring-note.XXXXXX" 2>/dev/null) || notes=
+  errs=$(mktemp "${TMPDIR:-/tmp}/fm-ring-err.XXXXXX" 2>/dev/null) || errs=
+  if verdict=$(FM_BACKEND_SEND_NOTE_SINK=$notes fm_backend_send_text_submit "$backend" "$target" "$line" 2 0.4 0.3 "$label" 2>"${errs:-/dev/null}"); then
+    # The verdict is read only to report a failed keystroke; every other value
+    # (empty, pending, unknown, ...) is deliberately ignored, never proof.
+    [ "$verdict" != send-failed ] || rc=2
+  else
+    rc=2
   fi
-  # The verdict is read only to report a failed keystroke; every other value
-  # (empty, pending, unknown, ...) is deliberately ignored, never proof.
-  [ "$verdict" != send-failed ] || return 2
-  return 0
+  if [ "$rc" -ne 0 ]; then
+    [ -z "$notes" ] || note=$(sed -n '1p' "$notes" 2>/dev/null || true)
+    [ -z "$errs" ] || err=$(sed -n '$p' "$errs" 2>/dev/null || true)
+    FM_TASK_INBOX_RING_REASON=${note:-$err}
+    [ -n "$FM_TASK_INBOX_RING_REASON" ] \
+      || FM_TASK_INBOX_RING_REASON="the $backend adapter reported the send as failed and gave no further detail"
+  fi
+  [ -z "$notes" ] || rm -f "$notes"
+  [ -z "$errs" ] || rm -f "$errs"
+  return "$rc"
 }
 
 fm_task_inbox_ring_verdict() {  # <ring-status>

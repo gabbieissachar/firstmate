@@ -1130,6 +1130,21 @@ fm_backend_send_key() {  # <backend> <target> <key> [expected-label]
   esac
 }
 
+# fm_backend_send_note: an adapter's one-line account of WHY a send it is about
+# to report as failed failed. It appends to the file named by
+# FM_BACKEND_SEND_NOTE_SINK when a caller set one and does nothing otherwise, so
+# an adapter calls it unconditionally. A file rather than a variable because
+# the send runs inside a command substitution, which a variable cannot leave.
+# bin/fm-task-inbox-lib.sh's fm_task_inbox_ring is the one reader: it turns the
+# note into the reason a failed doorbell reports. Newlines are flattened so one
+# note stays one line.
+fm_backend_send_note() {  # <reason>
+  local note=${1-}
+  [ -n "${FM_BACKEND_SEND_NOTE_SINK:-}" ] || return 0
+  note=${note//$'\n'/ }
+  printf '%s\n' "$note" >> "$FM_BACKEND_SEND_NOTE_SINK" 2>/dev/null || true
+}
+
 # fm_backend_send_text_submit: submit and verify through the selected adapter.
 # Pane backends type once and retry only submission; T3 uses a native send.
 # Echoes the backend's verdict; callers require exact empty for confirmed delivery.

@@ -282,6 +282,7 @@ result = {
     "outcome": sys.argv[3],
     "delivery": meta.get("outcome") or None,
     "ring_status": meta.get("ring_status") or None,
+    "ring_reason": meta.get("ring_reason") or None,
     "sender": {"kind": meta.get("sender_kind"), "role": meta.get("sender_ref")},
     "target": {"kind": meta.get("target_kind"), "role": meta.get("target_role"),
                "home": meta.get("target_home"), "task_id": meta.get("target_task") or None},
@@ -379,7 +380,7 @@ for row in (data.get("pending", []) + data.get("handled", [])):
         if [ -n "${reply:-}" ]; then
           reply_override_set=1
           reply_override=$reply
-          write_meta "$path" request_id "$id" outcome "$(meta_value "$path" outcome)" ring_status "$(meta_value "$path" ring_status)" sender_kind "$(meta_value "$path" sender_kind)" sender_ref "$(meta_value "$path" sender_ref)" sender_home "$sender_home" target_kind leader target_role "$(meta_value "$path" target_role)" target_home "$target_home" target_task "$(meta_value "$path" target_task)" target_record "$(meta_value "$path" target_record)" target_note_id "$target_note"
+          write_meta "$path" request_id "$id" outcome "$(meta_value "$path" outcome)" ring_status "$(meta_value "$path" ring_status)" ring_reason "$(meta_value "$path" ring_reason)" sender_kind "$(meta_value "$path" sender_kind)" sender_ref "$(meta_value "$path" sender_ref)" sender_home "$sender_home" target_kind leader target_role "$(meta_value "$path" target_role)" target_home "$target_home" target_task "$(meta_value "$path" target_task)" target_record "$(meta_value "$path" target_record)" target_note_id "$target_note"
         fi
       fi
       ;;
@@ -422,7 +423,7 @@ for row in (data.get("pending", []) + data.get("handled", [])):
         status_value=replied
         reply_override_set=1
         reply_override=$reply
-        write_meta "$path" request_id "$id" outcome "$(meta_value "$path" outcome)" ring_status "$(meta_value "$path" ring_status)" sender_kind "$(meta_value "$path" sender_kind)" sender_ref "$(meta_value "$path" sender_ref)" sender_home "$sender_home" target_kind child target_role "$(meta_value "$path" target_role)" target_home "$(meta_value "$path" target_home)" target_state "$state_dir" target_task "$task_id" target_record "$record" target_copy_request_id "$(meta_value "$path" target_copy_request_id)" target_copy_note_id "$alternate_id"
+        write_meta "$path" request_id "$id" outcome "$(meta_value "$path" outcome)" ring_status "$(meta_value "$path" ring_status)" ring_reason "$(meta_value "$path" ring_reason)" sender_kind "$(meta_value "$path" sender_kind)" sender_ref "$(meta_value "$path" sender_ref)" sender_home "$sender_home" target_kind child target_role "$(meta_value "$path" target_role)" target_home "$(meta_value "$path" target_home)" target_state "$state_dir" target_task "$task_id" target_record "$record" target_copy_request_id "$(meta_value "$path" target_copy_request_id)" target_copy_note_id "$alternate_id"
       fi
       ;;
   esac
@@ -484,7 +485,7 @@ send_request() {
   local target_session_id='' wake_armed_before=0
   local sender_line sender_kind sender_ref sender_home sender_state sender_task sender_leader _sender_meta _sender_can
   local ledger path existing outcome=delivered target_note_id='' target_record='' ring_rc=0 ring_status=not-applicable wake_notice=''
-  local target_copy_id target_copy_note_id='' sender_copy_id copy_rc=0 copy_json=''
+  local target_copy_id target_copy_note_id='' sender_copy_id copy_rc=0 copy_json='' ring_reason=''
   local -a note_args copy_args
 
   target_json=$(who_json "$target_role") || die "could not resolve target role $target_role"
@@ -552,6 +553,14 @@ send_request() {
           ring_status=rewake-armed
         fi
         ring_status=$(fm_task_inbox_public_ring_verdict "$ring_status")
+        case "$ring_status" in
+          reached|rewake-armed) ;;
+          *)
+            ring_reason=${FM_TASK_INBOX_RING_REASON:-}
+            [ -z "$ring_reason" ] || printf 'fm-ask: the doorbell to %s did not land (%s); the request is recorded and the watcher will re-ring it\n' \
+              "$resolved_role" "$ring_reason" >&2
+            ;;
+        esac
       else
         ring_status=not-applicable
       fi
@@ -591,7 +600,7 @@ send_request() {
     target_task "$target_task" target_leader "$target_leader" target_meta "$target_meta" \
     target_copy_request_id "${target_copy_id:-}" \
     target_copy_note_id "${target_copy_note_id:-}" \
-    target_note_id "$target_note_id" target_record "$target_record" ring_status "$ring_status" || die "could not save request ledger"
+    target_note_id "$target_note_id" target_record "$target_record" ring_status "$ring_status" ring_reason "$ring_reason" || die "could not save request ledger"
 
   if [ "$target_kind" = session ]; then
     # Remember that this sender waits on an answer: when it is a Claude session
