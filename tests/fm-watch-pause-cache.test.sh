@@ -112,6 +112,41 @@ test_cache_expires_at_the_recheck_cadence() {
   pass "the cached verdict comes due again at the existing recheck cadence"
 }
 
+# The verdict is stored in the state directory, so it outlives the watcher that
+# wrote it. A watcher restarted with a different backstop interval, or with the
+# parked-wait gate switched, decides the window under different rules and must not
+# honor a verdict whose due time was computed under the old ones. Each start is a
+# handling successor, so the downtime a kill leaves behind is not announced as a
+# wake that would end the run before it could be observed.
+test_cache_is_dropped_when_the_cadence_settings_change_across_a_restart() {
+  local dir state pid
+  dir=$(paused_worker_case pause-cache-settings); state="$dir/state"
+  mkdir -p "$dir/config" "$dir/data"
+  start_paused_watcher "$dir" FM_WATCH_HANDLING_SUCCESSOR=1 FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data"; pid=$!
+  wait_for_evaluations "$state" 1 || { reap "$pid"; fail "the watcher never evaluated the declared pause"; }
+  quiet_cycles "$state" "$pid" 3 1 || { reap "$pid"; fail "the pause was not cached before the restart cases"; }
+  reap "$pid"
+  # Control: the same settings after a restart keep honoring the cached verdict.
+  start_paused_watcher "$dir" FM_WATCH_HANDLING_SUCCESSOR=1 FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data"; pid=$!
+  quiet_cycles "$state" "$pid" 4 1 \
+    || { reap "$pid"; fail "a restart with unchanged settings evaluated the cached pause again: $(cat "$state/.watch-triage.log")"; }
+  reap "$pid"
+  # A different backstop interval is a different rule.
+  start_paused_watcher "$dir" FM_WATCH_HANDLING_SUCCESSOR=1 FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data" \
+    FM_PARKED_BACKSTOP_SECS=3600; pid=$!
+  wait_for_evaluations "$state" 2 || { reap "$pid"; fail "a changed backstop interval did not drop the cached verdict"; }
+  quiet_cycles "$state" "$pid" 3 2 || { reap "$pid"; fail "the pause was not re-cached under the new backstop interval"; }
+  reap "$pid"
+  # So is the gate switched off.
+  : > "$dir/config/parked-wake-gate-off"
+  start_paused_watcher "$dir" FM_WATCH_HANDLING_SUCCESSOR=1 FM_HOME="$dir" FM_CONFIG_OVERRIDE="$dir/config" FM_DATA_OVERRIDE="$dir/data" \
+    FM_PARKED_BACKSTOP_SECS=3600; pid=$!
+  wait_for_evaluations "$state" 3 || { reap "$pid"; fail "switching the parked-wait gate did not drop the cached verdict"; }
+  reap "$pid"
+  pass "a restart with a changed backstop interval or gate switch evaluates the cached pause again"
+}
+
 test_declared_pause_is_evaluated_once_then_cached
 test_cache_is_dropped_when_the_status_log_or_the_pane_moves
 test_cache_expires_at_the_recheck_cadence
+test_cache_is_dropped_when_the_cadence_settings_change_across_a_restart

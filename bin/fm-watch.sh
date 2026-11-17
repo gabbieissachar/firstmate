@@ -2935,7 +2935,9 @@ stale_status_repeat_absorbable() {  # <window-key> <task>
 # time. The cache records the verdict beside .stale-<key> and lets the next polls
 # skip the whole evaluation until something it depends on moves:
 #   - the pane hash or the status log's mtime (any append or touch);
-#   - the cadence parameters the verdict was computed under;
+#   - the cadence parameters the verdict was computed under (both recheck
+#     cadences, the parked-wait backstop interval and whether that gate is on),
+#     so a restart with other settings never honors an old due time;
 #   - the earliest moment the evaluation could act on its own: the next
 #     re-surface (status age or last re-surface plus PAUSE_RESURFACE_SECS), a
 #     declared `until` time, the parked-wait backstop tick, and
@@ -2945,11 +2947,13 @@ stale_status_repeat_absorbable() {  # <window-key> <task>
 # never records. The cache never wakes anything by itself: a skipped poll is
 # exactly a poll that handle_paused_stale would have absorbed.
 pause_verdict_cached() {  # <window-key> <hash> <task>
-  local key=$1 h=$2 task=$3 rh rmtime rprs resc rdue now mtime stale=
+  local key=$1 h=$2 task=$3 rh rmtime rprs resc rbs rgate rdue now mtime stale='' gate=0
   local f="$STATE/.pause-verdict-$key"
   [ -f "$f" ] && [ -e "$STATE/.paused-$key" ] || return 1
-  IFS=$'\t' read -r rh rmtime rprs resc rdue < "$f" || return 1
-  [ "$rh" = "$h" ] && [ "$rprs" = "$PAUSE_RESURFACE_SECS" ] && [ "$resc" = "$STALE_ESCALATE_SECS" ] || return 1
+  IFS=$'\t' read -r rh rmtime rprs resc rbs rgate rdue < "$f" || return 1
+  parked_gate_on && gate=1
+  [ "$rh" = "$h" ] && [ "$rprs" = "$PAUSE_RESURFACE_SECS" ] && [ "$resc" = "$STALE_ESCALATE_SECS" ] \
+    && [ "$rbs" = "$PARKED_BACKSTOP_SECS" ] && [ "$rgate" = "$gate" ] || return 1
   case "$rmtime" in ''|*[!0-9]*) return 1 ;; esac
   case "$rdue" in ''|*[!0-9]*) return 1 ;; esac
   fm_epoch_seconds_to now
@@ -2965,7 +2969,7 @@ pause_verdict_cached() {  # <window-key> <hash> <task>
 }
 
 pause_verdict_record() {  # <window-key> <hash> <task>
-  local key=$1 h=$2 task=$3 last mtime now due next throttle t_mtime until tick
+  local key=$1 h=$2 task=$3 last mtime now due next throttle t_mtime until tick gate=0
   local statusf="$STATE/$task.status"
   # An emptied record never reads as a cached verdict, so whatever follows that
   # declines to cache leaves the window deciding on every poll.
@@ -2988,13 +2992,14 @@ pause_verdict_record() {  # <window-key> <hash> <task>
   if until=$(status_paused_until "$last"); then
     [ "$until" -ge "$due" ] || due=$until
   fi
-  if parked_gate_on && parked_wait_line "$last" && parked_record_read "$key"; then
+  parked_gate_on && gate=1
+  if [ "$gate" -eq 1 ] && parked_wait_line "$last" && parked_record_read "$key"; then
     tick=$(parked_backstop_tick "$PARKED_REC_EPOCH")
     [ "$tick" -ge "$due" ] || due=$tick
   fi
   [ "$due" -gt "$now" ] || return 0
-  printf '%s\t%s\t%s\t%s\t%s\n' "$h" "$mtime" "$PAUSE_RESURFACE_SECS" "$STALE_ESCALATE_SECS" "$due" \
-    > "$STATE/.pause-verdict-$key" 2>/dev/null || true
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$h" "$mtime" "$PAUSE_RESURFACE_SECS" "$STALE_ESCALATE_SECS" \
+    "$PARKED_BACKSTOP_SECS" "$gate" "$due" > "$STATE/.pause-verdict-$key" 2>/dev/null || true
 }
 
 # Apply the busy-pane completed-turn bound to a window whose bound has already
