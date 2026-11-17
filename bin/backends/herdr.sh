@@ -2499,6 +2499,38 @@ fm_backend_herdr_pane_agent_session_ref() {  # <session> <pane_id>
   printf '%s\t%s' "$agent" "$value"
 }
 
+# fm_backend_herdr_pane_inventory: every pane of one Herdr session from ONE
+# `pane list` read, one line per pane with these fields joined by the ASCII unit
+# separator (\037, so an empty field survives `read` and a label may hold tabs
+# or spaces):
+#
+#   pane_id  tab_id  workspace_id  agent  agent_status  agent_session  pane_label  cwd
+#
+# `agent_session` is the session reference value Herdr's registration holds for
+# the pane (the harness session id for an `id` reference, a path for a `path`
+# reference), empty when the pane has none. `cwd` is the foreground process's
+# cwd, which is the agent's own directory, falling back to the pane's creation
+# cwd. A pane with no registered agent has an empty `agent`.
+#
+# This is the read behind matching a registered plain session (bin/fm-session-
+# lib.sh) to the pane it runs in: the session id the harness hands that session
+# is the value Herdr bound to the pane. It grants no authority over the pane;
+# every caller that acts on a row still classifies the pane itself. Returns
+# nonzero, printing nothing, when the session cannot be read or the body is not
+# a pane list.
+fm_backend_herdr_pane_inventory() {  # <session>
+  local session=$1 out
+  [ -n "$session" ] || return 1
+  out=$(fm_backend_herdr_cli "$session" pane list 2>/dev/null) || return 1
+  printf '%s' "$out" | jq -e '(.result.panes | type) == "array"' >/dev/null 2>&1 || return 1
+  printf '%s' "$out" | jq -r '
+    .result.panes[]?
+    | [.pane_id // "", .tab_id // "", .workspace_id // "", .agent // "",
+       .agent_status // "", (.agent_session.value // ""), .label // "",
+       (.foreground_cwd // .cwd // "")]
+    | join("\u001f")' 2>/dev/null
+}
+
 # fm_backend_herdr_tab_is_husk: true (0) only for the two conservative husk
 # states (dead, no-agent) fm_backend_herdr_pane_agent_state can positively
 # confirm; live, stale-agent, and unknown all refuse (1), so an inconclusive

@@ -50,12 +50,13 @@ fm_control_verbs() {
 interrupt
 exit
 relaunch
+adopt
 EOF
 }
 
 fm_control_verb_allowed() {  # <verb>
   case "${1-}" in
-    interrupt|exit|relaunch) return 0 ;;
+    interrupt|exit|relaunch|adopt) return 0 ;;
   esac
   return 1
 }
@@ -390,6 +391,18 @@ fm_control_backend_exit_supported() {  # <backend>
 fm_control_backend_relaunch_supported() {  # <backend>
   case "${1-}" in
     tmux|herdr|rex) return 0 ;;
+  esac
+  return 1
+}
+
+# Whether <backend> can ADOPT a pane a task's agent moved to. The proof adopt
+# needs is that a live pane holds the registered session, and only Herdr's own
+# registration (`pane list`'s agent_session) says which session a pane holds; it
+# also needs the absence proof for the old endpoint, which only Herdr and Rex can
+# supply. Rex exposes no session reference, so Herdr is the one backend.
+fm_control_backend_adopt_supported() {  # <backend>
+  case "${1-}" in
+    herdr) return 0 ;;
   esac
   return 1
 }

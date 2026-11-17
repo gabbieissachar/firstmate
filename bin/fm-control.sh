@@ -7,6 +7,8 @@
 #        fm-control.sh <task-id> relaunch [--harness <name>] [--model <name>]
 #                                         [--effort <level>]
 #                                         (--note <text> | --note-file <path>)
+#        fm-control.sh <task-id> adopt (--session <name> | --pane <pane-id>)
+#                                      [--pane <pane-id>]
 #
 # Why this exists, and how it differs from fm-send.sh. bin/fm-send.sh is the
 # DATA plane: conversational text for the agent to read, always routing-marked
@@ -106,6 +108,43 @@
 #              state; it never leaves a half-transitioned task claiming to be
 #              running.
 #
+#   adopt      Point a task's record at the live Herdr pane its agent MOVED to,
+#              without starting or stopping any agent. It is for a session the
+#              captain restarted by hand in a new pane (from a handoff, after
+#              closing the old tab): the record still names the closed pane, and
+#              `relaunch` would start a second agent beside the live one.
+#              --session <name> names the plain session that registered itself
+#              (bin/fm-session.sh); the pane is the one whose Herdr registration
+#              holds that session's id. --pane <pane-id> names the pane directly;
+#              given with --session, the two must agree.
+#              It proves before it rewrites, and refuses on the first proof that
+#              fails, changing nothing: the recorded Herdr session's server is
+#              running; the new pane holds a live agent and, when a session was
+#              named, that session's id; the recorded pane is PROVEN GONE (the
+#              same absence proof exit and relaunch use, so a pane that still
+#              exists, even agent-free, refuses and points at relaunch); the
+#              live agent's adapter is not positively a different harness than
+#              the record's; no other task of any home in this tree records the
+#              pane, and neither the pane nor its tab carries another task's or
+#              a leader's label. The new pane must be in the herdr session the
+#              record names. Ship and scout tasks only: a persistent secondmate
+#              has its own adopting path (bin/fm-spawn.sh <id> --secondmate),
+#              and a task launched with a Herdr presentation projection keeps
+#              its journal's endpoint, so it refuses.
+#              Then, in this order: the record is backed up to
+#              state/<id>.control-adopt.meta-prior; the inbox gets the marker that
+#              makes its doorbell name the inbox directory (an adopted session has
+#              no $FM_TASK_INBOX; bin/fm-task-inbox-lib.sh owns the line); the
+#              pane and its tab are labelled with the worker label; and exactly
+#              window, herdr_workspace_id, herdr_tab_id and herdr_pane_id are
+#              rewritten atomically under the record lock, with adopted_at,
+#              adopted_from, adopted_session and adopted_session_id added so
+#              fm-who treats the worker label and the session name as one
+#              target. The result is read back; a record that does not
+#              validate, or a pane that does not read alive, restores the backup
+#              and the labels. Repeating it for a pane the record already names
+#              reports `already-adopted` and changes nothing. Herdr only.
+#
 # Teardown and discard are NOT verbs here and never will be. `exit` stops an
 # agent and preserves everything else; removing a worktree, killing an
 # endpoint, or discarding work stays with bin/fm-teardown.sh, which owns the
@@ -203,6 +242,8 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 . "$SCRIPT_DIR/fm-omp-profile-lib.sh"
 # shellcheck source=bin/fm-exclude-tools-lib.sh
 . "$SCRIPT_DIR/fm-exclude-tools-lib.sh"
+# shellcheck source=bin/fm-adopt-lib.sh
+. "$SCRIPT_DIR/fm-adopt-lib.sh"
 
 POLL=${FM_CONTROL_POLL:-0.5}
 SETTLE_WAIT=${FM_CONTROL_SETTLE_WAIT:-5}
@@ -270,6 +311,10 @@ MODEL_SET=0
 EFFORT_SET=0
 NOTE=
 NOTE_SET=0
+ADOPT_PANE=
+ADOPT_SESSION=
+ADOPT_PANE_SET=0
+ADOPT_SESSION_SET=0
 control_want_value=
 for control_arg in "$@"; do
   if [ -n "$control_want_value" ]; then
@@ -281,6 +326,8 @@ for control_arg in "$@"; do
       model) NEW_MODEL=$control_arg; MODEL_SET=1 ;;
       effort) NEW_EFFORT=$control_arg; EFFORT_SET=1 ;;
       note) NOTE=$control_arg; NOTE_SET=1 ;;
+      pane) ADOPT_PANE=$control_arg; ADOPT_PANE_SET=1 ;;
+      session) ADOPT_SESSION=$control_arg; ADOPT_SESSION_SET=1 ;;
       note_file)
         [ -f "$control_arg" ] || die "--note-file '$control_arg' is not a readable file"
         NOTE=$(cat "$control_arg")
@@ -299,6 +346,10 @@ for control_arg in "$@"; do
     --effort=*) NEW_EFFORT=${control_arg#--effort=}; EFFORT_SET=1 ;;
     --note) control_want_value=note ;;
     --note=*) NOTE=${control_arg#--note=}; NOTE_SET=1 ;;
+    --pane) control_want_value=pane ;;
+    --pane=*) ADOPT_PANE=${control_arg#--pane=}; ADOPT_PANE_SET=1 ;;
+    --session) control_want_value=session ;;
+    --session=*) ADOPT_SESSION=${control_arg#--session=}; ADOPT_SESSION_SET=1 ;;
     --note-file) control_want_value=note_file ;;
     --note-file=*)
       [ -f "${control_arg#--note-file=}" ] || die "--note-file '${control_arg#--note-file=}' is not a readable file"
@@ -316,6 +367,15 @@ fi
 if [ "$VERB" != relaunch ]; then
   [ "$HARNESS_SET" = 0 ] && [ "$MODEL_SET" = 0 ] && [ "$EFFORT_SET" = 0 ] && [ "$NOTE_SET" = 0 ] \
     || die "--harness, --model, --effort, and --note apply to 'relaunch' only"
+fi
+if [ "$VERB" != adopt ]; then
+  [ "$ADOPT_PANE_SET" = 0 ] && [ "$ADOPT_SESSION_SET" = 0 ] \
+    || die "--pane and --session apply to 'adopt' only"
+else
+  [ "$ADOPT_PANE_SET" = 0 ] || [ -n "$ADOPT_PANE" ] || die "--pane requires a non-empty value"
+  [ "$ADOPT_SESSION_SET" = 0 ] || [ -n "$ADOPT_SESSION" ] || die "--session requires a non-empty value"
+  [ -n "$ADOPT_PANE$ADOPT_SESSION" ] \
+    || die "adopt needs --session <registered-name> or --pane <pane-id> to say which live pane the task's agent moved to"
 fi
 [ "$HARNESS_SET" = 0 ] || [ -n "$NEW_HARNESS" ] || die "--harness requires a non-empty value"
 [ "$MODEL_SET" = 0 ] || [ -n "$NEW_MODEL" ] || die "--model requires a non-empty value"
@@ -1278,6 +1338,155 @@ do_relaunch() {
   echo "relaunched $ID harness=$TARGET_HARNESS from=$PRIOR_RECORDED_HARNESS model=$TARGET_MODEL effort=$TARGET_EFFORT backend=$BACKEND endpoint=$T worktree=$WT"
 }
 
+# --- adopt ------------------------------------------------------------------
+#
+# The proofs run first and each refuses with its own reason, changing nothing;
+# only after all of them does the verb write, in the order the header gives. The
+# record is the commit point: labels and the inbox marker are harmless on their
+# own, so they go first and are undone if the record cannot be published.
+
+ADOPT_BACKUP="$STATE/$ID.control-adopt.meta-prior"
+
+# Put a pane's and a tab's labels back as they were read before adopt renamed
+# them. A pane that had no label gets its label cleared; a tab whose label was
+# unreadable is left alone, because nothing says what to restore.
+adopt_restore_labels() {  # <herdr-session> <pane> <tab> <prior-pane-label> <prior-tab-label>
+  if [ -n "$4" ]; then
+    fm_backend_herdr_cli "$1" pane rename "$2" "$4" >/dev/null 2>&1 || true
+  else
+    fm_backend_herdr_cli "$1" pane rename "$2" --clear >/dev/null 2>&1 || true
+  fi
+  [ -z "$5" ] || fm_backend_herdr_cli "$1" tab rename "$3" "$5" >/dev/null 2>&1 || true
+}
+
+do_adopt() {
+  local herdr_session old_pane raw absence verdict reason state claimants
+  local session_name='' session_id='' same_pane=0 new_target label owner pane_label tab_label
+  local prior_pane_label prior_tab_label l
+
+  fm_control_backend_adopt_supported "$BACKEND" \
+    || die "task $ID runs on the $BACKEND backend; adopt is Herdr-only, because only Herdr's own pane registration says which session a pane holds, so a moved agent cannot be proven there"
+  case "$KIND" in
+    ship|scout) ;;
+    secondmate)
+      die "task $ID is a persistent secondmate, which already has its own way to take over a live agent it finds in its Herdr session: bin/fm-spawn.sh $ID --secondmate"
+      ;;
+    *) die "task $ID records kind '$KIND', which has no defined adopt shape" ;;
+  esac
+  fm_backend_source herdr || die "the herdr adapter could not be loaded"
+  herdr_session=$(fm_meta_get "$META" herdr_session)
+  old_pane=$(fm_meta_get "$META" herdr_pane_id)
+  [ ! -e "$(fm_backend_herdr_projection_journal_path "$STATE" "$ID")" ] \
+    || die "task $ID was launched with a Herdr presentation projection, whose journal records the endpoint its cleanup closes; adopting a pane outside that journal would leave cleanup pointed at the wrong one, so nothing was changed"
+
+  # 1. Something is running to adopt, and where it is.
+  [ "$(fm_backend_herdr_server_running_state "$herdr_session")" = running ] \
+    || die "herdr session '$herdr_session', which task $ID's record names, has no running server, so no pane there can hold the agent; nothing was changed (adopt never starts a server)"
+  if [ -n "$ADOPT_SESSION" ]; then
+    fm_adopt_session_lookup "$ADOPT_SESSION" || die "$FM_ADOPT_ERROR"
+    session_name=$ADOPT_SESSION
+    session_id=$FM_ADOPT_SESSION_ID
+  fi
+  fm_adopt_resolve_pane "$herdr_session" "$ADOPT_PANE" "$session_id" || die "$FM_ADOPT_ERROR"
+  if ! fm_backend_endpoint_atom_valid "${FM_ADOPT_PANE//:/_}" \
+    || ! fm_backend_endpoint_atom_valid "${FM_ADOPT_TAB//:/_}" \
+    || ! fm_backend_endpoint_atom_valid "${FM_ADOPT_WORKSPACE//:/_}"; then
+    die "herdr reported pane '$FM_ADOPT_PANE' (tab '$FM_ADOPT_TAB', workspace '$FM_ADOPT_WORKSPACE') with an id that cannot be recorded safely; nothing was changed"
+  fi
+  new_target="$herdr_session:$FM_ADOPT_PANE"
+  [ "$FM_ADOPT_PANE" != "$old_pane" ] || same_pane=1
+
+  # 2. That pane holds a live agent of the right adapter.
+  state=$(fm_backend_herdr_pane_agent_state "$herdr_session" "$FM_ADOPT_PANE")
+  [ "$state" = live ] \
+    || die "pane $FM_ADOPT_PANE does not hold a live agent (Herdr reads it as '$state'); adopting it would point the task at nothing, so nothing was changed"
+  fm_adopt_agent_matches_harness "$FM_ADOPT_AGENT" "$RECORDED_HARNESS" \
+    || die "pane $FM_ADOPT_PANE runs a '$FM_ADOPT_AGENT' agent but task $ID records harness '$RECORDED_HARNESS'; adopt cannot change a task's harness, so nothing was changed"
+
+  # 3. The recorded pane is gone, so no second agent is created by moving on.
+  if [ "$same_pane" -eq 0 ]; then
+    raw=$(agent_state)
+    case "$raw" in
+      alive)
+        die "task $ID's recorded pane $old_pane still holds a live agent, so adopting pane $FM_ADOPT_PANE would leave two agents on one task; stop one first (fm-control.sh $ID exit), nothing was changed"
+        ;;
+      dead)
+        die "task $ID's recorded pane $old_pane still exists and holds no agent; fm-control.sh $ID relaunch reuses it, or close it and run adopt again, nothing was changed"
+        ;;
+      missing|unreadable) ;;
+      *) die "task $ID's recorded pane reads '$raw', which adopt cannot act on; nothing was changed" ;;
+    esac
+    absence=$(fm_control_endpoint_absence_verdict "$BACKEND" "$T" "$META")
+    verdict=${absence%%$'\t'*}
+    reason=${absence#*$'\t'}
+    case "$verdict" in
+      gone) ;;
+      alive) die "task $ID's recorded pane $old_pane came back with a live agent, so adopting pane $FM_ADOPT_PANE would leave two agents on one task; nothing was changed" ;;
+      dead) die "task $ID's recorded pane $old_pane exists after all and holds no agent; fm-control.sh $ID relaunch reuses it, nothing was changed" ;;
+      *) die "task $ID's recorded pane $old_pane cannot be proven gone ($reason); nothing was changed" ;;
+    esac
+  fi
+
+  # 4. Nobody else owns the pane.
+  claimants=$(fm_adopt_pane_claimants "$herdr_session" "$FM_ADOPT_PANE" "$META" "$STATE")
+  [ -z "$claimants" ] \
+    || die "pane $FM_ADOPT_PANE is already recorded by task ${claimants%% *} ($(printf '%s' "$claimants" | sed -n '1s/^[^ ]* //p')); one pane belongs to one task, so nothing was changed"
+  label=$(fm_worker_label_of_meta "$META" "$ID")
+  pane_label=$FM_ADOPT_PANE_LABEL
+  tab_label=$(fm_backend_herdr_tab_label "$herdr_session" "$FM_ADOPT_WORKSPACE" "$FM_ADOPT_TAB" 2>/dev/null || true)
+  for l in "$pane_label" "$tab_label"; do
+    [ -n "$l" ] && [ "$l" != "$label" ] || continue
+    if owner=$(fm_adopt_label_owner "$l" "$META" "$STATE"); then
+      die "pane $FM_ADOPT_PANE (or its tab) is labelled '$l', which belongs to $owner; nothing was changed"
+    fi
+  done
+
+  # Every proof held. A record that already names this exact endpoint is done.
+  if [ "$same_pane" -eq 1 ] \
+    && [ "$(fm_meta_get "$META" herdr_workspace_id)" = "$FM_ADOPT_WORKSPACE" ] \
+    && [ "$(fm_meta_get "$META" herdr_tab_id)" = "$FM_ADOPT_TAB" ]; then
+    echo "already-adopted $ID harness=$HARNESS backend=$BACKEND endpoint=$new_target session=${session_name:--} worktree=$WT"
+    return 0
+  fi
+
+  # Write, in order. The record is last because it is the commit point.
+  fm_adopt_mark_doorbell "$STATE" "$ID" \
+    || die "task $ID's inbox could not be prepared for the adopted session's doorbell; nothing else was changed"
+  prior_pane_label=$pane_label
+  prior_tab_label=$tab_label
+  if [ "$pane_label" != "$label" ] || [ "$tab_label" != "$label" ]; then
+    if ! fm_secondmate_identity_label "$herdr_session" "$FM_ADOPT_PANE" "$FM_ADOPT_TAB" "$label"; then
+      adopt_restore_labels "$herdr_session" "$FM_ADOPT_PANE" "$FM_ADOPT_TAB" "$prior_pane_label" "$prior_tab_label"
+      die "pane $FM_ADOPT_PANE and its tab could not be labelled '$label'; the labels were put back and the record was not changed"
+    fi
+  fi
+  if ! fm_adopt_rewrite_meta "$META" "$STATE" "$ADOPT_BACKUP" \
+    "window=$new_target" "herdr_workspace_id=$FM_ADOPT_WORKSPACE" \
+    "herdr_tab_id=$FM_ADOPT_TAB" "herdr_pane_id=$FM_ADOPT_PANE" \
+    "adopted_at=$(date +%s)" "adopted_from=$T" \
+    "adopted_session=$session_name" "adopted_session_id=${session_id:-$FM_ADOPT_SESSION_VALUE}"; then
+    adopt_restore_labels "$herdr_session" "$FM_ADOPT_PANE" "$FM_ADOPT_TAB" "$prior_pane_label" "$prior_tab_label"
+    die "task $ID's record was not changed and the labels were put back: $FM_ADOPT_ERROR"
+  fi
+
+  # Read it back through the same checks every other verb starts with.
+  if ! fm_backend_validate_task_endpoint "$META" "$ID" >/dev/null \
+    || [ "$FM_BACKEND_VALIDATED_TARGET" != "$new_target" ] \
+    || [ "$(fm_backend_agent_state "$BACKEND" "$new_target")" != alive ]; then
+    fm_adopt_restore_meta "$META" "$STATE" "$ADOPT_BACKUP" || true
+    adopt_restore_labels "$herdr_session" "$FM_ADOPT_PANE" "$FM_ADOPT_TAB" "$prior_pane_label" "$prior_tab_label"
+    die "task $ID's rewritten record did not read back as a live endpoint, so the prior record ($ADOPT_BACKUP) and the labels were put back"
+  fi
+  echo "adopted $ID harness=$HARNESS backend=$BACKEND from=$T endpoint=$new_target session=${session_name:--} label=$label worktree=$WT backup=$ADOPT_BACKUP"
+  # A session that took its name from its tab label loses it once that label is
+  # the (reserved) worker label: bin/fm-session.sh releases a label-derived name
+  # at the session's next turn. Say so, so the name is not lost by surprise.
+  if [ -n "$session_name" ] \
+    && [ "$(fm_session_name_source "$(fm_session_meta_path "$(fm_session_registry_dir)" "$session_name")")" = label ]; then
+    echo "note: session $session_name took its name from its tab label, which is now $label; fm-session releases a label-derived name whose label is no longer usable, so the session stays reachable as $label, and as $session_name only if it registers that name explicitly (fm-session register $session_name)"
+  fi
+}
+
 # --- verbs ------------------------------------------------------------------
 
 case "$VERB" in
@@ -1303,5 +1512,8 @@ case "$VERB" in
     ;;
   relaunch)
     do_relaunch
+    ;;
+  adopt)
+    do_adopt
     ;;
 esac
