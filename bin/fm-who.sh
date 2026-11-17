@@ -14,6 +14,12 @@
 # session, can_receive is true when its recorded harness process is running,
 # false when it is not, and "unknown" when no process was recorded.
 #
+# A registered session and a worker are ONE target when they are the same agent:
+# the worker's record names the session it adopted (bin/fm-control.sh adopt), or
+# Herdr's registration for the pane the record names holds the session's id
+# (bin/fm-adopt-lib.sh owns the test). A name that two different agents answer to
+# stays ambiguous.
+#
 # Exit status is 0 for one resolved role, 1 for unknown roles, and 2 for an
 # ambiguous selector. The JSON object goes to stdout and the human summary to
 # stderr so callers can consume either surface without losing the other.
@@ -42,6 +48,8 @@ FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/fm-backend.sh"
 # shellcheck source=bin/fm-session-lib.sh
 . "$SCRIPT_DIR/fm-session-lib.sh"
+# shellcheck source=bin/fm-adopt-lib.sh
+. "$SCRIPT_DIR/fm-adopt-lib.sh"
 
 die() { printf 'fm-who: %s\n' "$*" >&2; exit 1; }
 
@@ -372,13 +380,35 @@ if [ "${#matches[@]}" -eq 0 ] && [ "$NO_SESSIONS" -eq 0 ] && resolve_session "$R
   exit 0
 fi
 
+# Whether every fleet candidate that matched $ROLE is the very agent the plain
+# session registered under that name: each is a worker whose record says it took
+# that session over, or whose Herdr pane holds that session's id
+# (bin/fm-adopt-lib.sh owns the test). A name that two DIFFERENT agents answer to
+# stays a collision.
+matches_are_the_registered_session() {
+  local m kind _resolved _home _state _task meta
+  for m in "${matches[@]}"; do
+    IFS=$'\t' read -r kind _resolved _home _state _task meta <<<"$m"
+    [ "$kind" = child ] && [ -n "$meta" ] && [ "$meta" != - ] || return 1
+    fm_adopt_same_target "$meta" "$ROLE" || return 1
+  done
+}
+
 # A registered session that shares a name with a fleet role or worker label is
 # a collision, never a quiet win for either side: a custom worker prefix
 # (config/worker-name-prefix) puts worker labels in the session name space, and
-# fm-ask would otherwise deliver a request to whichever it found first.
+# fm-ask would otherwise deliver a request to whichever it found first. The one
+# exception is a worker and a session that are the same agent: a session the
+# captain restarted in a new pane and a task adopted onto it answer to both names
+# (tab label, session name, worker label) and are ONE target.
+COLLAPSED_SESSION_ID=
 if [ "${#matches[@]}" -ge 1 ] && [ "$NO_SESSIONS" -eq 0 ] && fm_session_name_valid "$ROLE" &&
   [ -f "$(fm_session_meta_path "$(fm_session_registry_dir)" "$ROLE")" ]; then
-  matches+=("session"$'\t'"$ROLE"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+  if matches_are_the_registered_session; then
+    COLLAPSED_SESSION_ID=$(fm_session_meta_get "$(fm_session_meta_path "$(fm_session_registry_dir)" "$ROLE")" session_id)
+  else
+    matches+=("session"$'\t'"$ROLE"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+  fi
 fi
 
 if [ "${#matches[@]}" -eq 0 ]; then
@@ -416,7 +446,10 @@ print(json.dumps(rows,separators=(",",":")))')
   exit 2
 fi
 
-IFS=$'\t' read -r KIND RESOLVED HOME STATE TASK_ID META <<<"${matches[0]}"
+# The matched record's firstmate home goes in TARGET_HOME, never HOME: HOME is
+# the environment's own variable, and every child this script starts (the herdr
+# client locates its session socket under it) would inherit the record's home.
+IFS=$'\t' read -r KIND RESOLVED TARGET_HOME STATE TASK_ID META <<<"${matches[0]}"
 [ "$TASK_ID" = - ] && TASK_ID=
 [ "$META" = - ] && META=
 SESSION_ID=
@@ -455,11 +488,12 @@ print(json.dumps({
 PY
   )
 else
-  READY=$(FM_HOME="$HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-inbox.sh" ready 2>/dev/null || true)
+  READY=$(FM_HOME="$TARGET_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-inbox.sh" ready 2>/dev/null || true)
   if [ -f "$STATE/.lock-session" ] && [ ! -L "$STATE/.lock-session" ]; then
     SESSION_ID=$(sed -n '1p' "$STATE/.lock-session")
   fi
 fi
+[ -z "$COLLAPSED_SESSION_ID" ] || SESSION_ID=$COLLAPSED_SESSION_ID
 AGENTS_JSON=
 READY_PID=$(printf '%s' "$READY" | python3 -c 'import json,sys
 try:
@@ -471,11 +505,11 @@ if [ -n "$READY_PID" ] && command -v claude >/dev/null 2>&1; then
 fi
 LEADER=
 if [ "$KIND" = child ]; then
-  if [ "$HOME" = "$ROOT" ]; then
+  if [ "$TARGET_HOME" = "$ROOT" ]; then
     LEADER=big-boss
   else
     while IFS=$'\t' read -r _leader_kind _leader_role _leader_home _leader_state _leader_id _leader_meta; do
-      if [ "$_leader_home" = "$HOME" ]; then
+      if [ "$_leader_home" = "$TARGET_HOME" ]; then
         LEADER=$_leader_role
         break
       fi
@@ -490,7 +524,7 @@ elif [ -n "$META" ]; then
   RECORD_LABEL=$(fm_leader_label_of_meta "$META")
 fi
 [ -z "$META" ] || HERDR_LABEL=$(herdr_live_label "$META" 2>/dev/null || true)
-emit_json ok "$ROLE" "$KIND" "$RESOLVED" "$TASK_ID" "$LEADER" "$HOME" "$STATE" "$META" "$READY" "$SESSION_ID" "$AGENTS_JSON" "$RECORD_LABEL" "$HERDR_LABEL"
+emit_json ok "$ROLE" "$KIND" "$RESOLVED" "$TASK_ID" "$LEADER" "$TARGET_HOME" "$STATE" "$META" "$READY" "$SESSION_ID" "$AGENTS_JSON" "$RECORD_LABEL" "$HERDR_LABEL"
 printf '%s' "$READY" | python3 -c 'import json, sys
 kind, role, home, task_id, session_id, record_label, herdr_label = sys.argv[1:8]
 raw = sys.stdin.read()
@@ -508,4 +542,4 @@ print("fm-who: %s %s home=%s pid=%s session=%s can_receive=%s identity=%s" %
        session_id or "unknown", ready.get("can_receive", "unknown"), identity))
 if identity.startswith("disagreement"):
     print("fm-who: running Claude session rename command: /rename %s" % record_label)
-' "$KIND" "$RESOLVED" "$HOME" "$TASK_ID" "$SESSION_ID" "$RECORD_LABEL" "$HERDR_LABEL" >&2
+' "$KIND" "$RESOLVED" "$TARGET_HOME" "$TASK_ID" "$SESSION_ID" "$RECORD_LABEL" "$HERDR_LABEL" >&2

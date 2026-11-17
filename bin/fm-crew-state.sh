@@ -13,6 +13,12 @@
 # A ship `done:` is current-state done only when bin/fm-dod-lib.sh accepts the
 # named head as reachable outside the worker's disposable copy; otherwise blocked.
 #
+# A herdr task whose recorded pane is gone reads "backend target gone"; when exactly
+# one registered plain session is live in a pane that is provably the task's, the
+# detail also names it and the verb that adopts it (`fm-control.sh <id> adopt
+# --session <name>`), because the agent may have moved to a new pane rather than
+# died (bin/fm-adopt-lib.sh owns the match, docs/agent-control.md the verb).
+#
 # The determinism lives entirely here - run-step / pane / log reads, fixed
 # mapping logic, and terminal passed-run PR detail from bounded evidence only,
 # with no heuristics and no LLM.
@@ -1370,6 +1376,24 @@ if [ "$HAVE_RUN" = 1 ]; then
   emit "$RUN_STATE" run-step "$RUN_DETAIL"
 fi
 
+# A herdr pane that is gone may not mean the agent is: a session the captain
+# restarted by hand runs in a NEW pane while the record still names the closed
+# one. When exactly one registered session is live in a pane that is provably
+# this task's, name it and the verb that takes the task over to it
+# (bin/fm-adopt-lib.sh owns the match; bin/fm-control.sh adopt owns the proof).
+# Prints nothing otherwise, so the plain "gone" reading is unchanged.
+moved_session_hint() {
+  local hit name pane
+  # shellcheck source=bin/fm-adopt-lib.sh
+  . "$SCRIPT_DIR/fm-adopt-lib.sh" 2>/dev/null || return 0
+  hit=$(fm_adopt_session_hint "$META" "$ID" "$STATE" 2>/dev/null) || return 0
+  [ -n "$hit" ] || return 0
+  name=${hit%% *}
+  pane=${hit#* }
+  printf '; registered session %s is live in pane %s - adopt it with: fm-control.sh %s adopt --session %s' \
+    "$name" "$pane" "$ID" "$name"
+}
+
 # --- fallback: no run attributed to this crew ------------------------------
 # The run-step path above already handled any crew with a run, regardless of pane
 # liveness, so a finished-but-pane-closed crew never reaches here. Down here there
@@ -1416,7 +1440,10 @@ if ! pane_readable "$BACKEND_TARGET"; then
   case "$TASK_BACKEND:$AGENT_STATE" in
     tmux:alive|herdr:alive|rex:alive|t3code:alive)
       ;;
-    tmux:missing|herdr:missing|rex:missing|t3code:missing)
+    herdr:missing)
+      emit unknown none "backend target gone: $BACKEND_TARGET$(moved_session_hint)"
+      ;;
+    tmux:missing|rex:missing|t3code:missing)
       emit unknown none "backend target gone: $BACKEND_TARGET"
       ;;
     tmux:dead|herdr:dead|rex:dead|t3code:dead)
