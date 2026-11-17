@@ -894,6 +894,15 @@ The session file may not exist any more: Pi creates it at exactly that path, so 
 The read grants no send, close, or lifecycle authority of its own - it is a read of Herdr's record.
 The portable halves are pinned by `tests/fm-backend-herdr.test.sh` (the read, against a canned CLI) and `tests/fm-control.test.sh` (the per-adapter rule), and `tests/fm-control-herdr-smoke.test.sh` exercises the relaunch path against the real binary; the versioned live measurement, including the reproduction and the resume that lifts it, is [`verification/runtime-backends.md`](verification/runtime-backends.md) "Pane status authority across a relaunch".
 
+## Moved panes and the session reference
+
+`herdr pane list` reports, for a pane whose agent integration has reported one, the session reference Herdr bound to it (`agent_session`).
+For an `id` reference that value is the harness session id, which is also what a plain session records when it registers ([`bin/fm-session.sh`](../bin/fm-session.sh)).
+`fm_backend_herdr_pane_inventory` reads every pane of a session, with that reference, in one call.
+It is how firstmate recognises that a registered session now runs in a pane other than the one a task's record names, and it is the only evidence [`fm-control.sh <id> adopt`](agent-control.md#adopting-a-pane-the-agent-moved-to) accepts for it.
+A pane can hold a reference without a registered agent and the reverse, so an adoption also requires the pane to read live through the ordinary classifier.
+[`verification/runtime-backends.md`](verification/runtime-backends.md#adopting-a-pane-the-agent-moved-to) records the measured behavior.
+
 ## Codex session reporting
 
 Herdr's own Codex integration reports a pane's Codex session id from a Codex lifecycle hook.
@@ -1021,6 +1030,8 @@ tests/fm-backend-herdr-agent-exit-shell-e2e.test.sh
 tests/fm-herdr-pi-stale-registration-live-e2e.test.sh
 tests/fm-backend-herdr-eventwait-smoke.test.sh
 tests/fm-control-herdr-smoke.test.sh
+tests/fm-control-adopt.test.sh
+tests/fm-control-adopt-herdr-lab.test.sh
 tests/fm-herdr-session-cleanup.test.sh
 tests/fm-herdr-session-cleanup-e2e.test.sh
 tests/fm-herdr-groups.test.sh

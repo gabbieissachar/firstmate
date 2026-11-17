@@ -15,7 +15,7 @@ The failure repeated across harnesses and homes, and the workaround (remember to
 
 `bin/fm-control-lib.sh` is the single executable owner of three capability tables, which have no side effects, so they can be read as a contract:
 
-- The **verb allowlist**: `interrupt`, `exit`, `relaunch`.
+- The **verb allowlist**: `interrupt`, `exit`, `relaunch`, `adopt`.
   There is no arbitrary-text and no generic raw-key entry point.
   A caller either names an allowlisted verb or is refused.
 - **Per-harness mechanics**: the key that cancels a running turn, how many times it must be delivered, whether the composer needs clearing afterwards, the command that exits the agent, and which task kinds the adapter is verified to run.
@@ -35,6 +35,7 @@ A recorded `harness=` is not always an exact adapter name: a task launched from 
 | `interrupt` | Deliver the harness's verified interrupt sequence while leaving the agent running. | Delivery succeeds while the endpoint still exists and the agent is still alive where the backend can classify that; cancellation is confirmed only from an adapter-owned acknowledgement and otherwise reports `cancel=unconfirmed`. |
 | `exit` | Stop the agent, preserving the endpoint, the worktree, and every uncommitted change. | The backend's recovery-grade classifier reports the agent gone. Already-stopped is idempotent success. An endpoint reading `missing` (or, on Rex, `unreadable`) goes through the same [absence proof](#reclaiming-a-task-whose-endpoint-is-gone) the reclaim uses before anything is claimed about it, and only Herdr and Rex can supply one (T3 Code refuses `exit` before reading anything): proven gone reports `endpoint-gone` (the agent went with it, and the endpoint this verb normally preserves did not survive), a pane that turns out to be there and idle is the ordinary `already-stopped`, one whose agent is back takes the ordinary interrupt-then-exit path. A tmux `missing` always refuses rather than claim a stop it cannot see. |
 | `relaunch` | Replace the running agent with a new one in the same worktree - and the same endpoint whenever that endpoint still exists - on the exact recorded adapter or an explicitly chosen harness, model, and effort. | The new agent is alive on the endpoint the task's record now names, and that record names the harness that is actually running. |
+| `adopt` | Point a Herdr task's record at the live pane its agent moved to, starting and stopping nothing. | The record names a pane proven to hold a live agent (and the named registered session), the old pane is proven gone, and the prior record is kept. See [Adopting a pane the agent moved to](#adopting-a-pane-the-agent-moved-to). |
 
 An exit that delivers lifecycle input but cannot prove the agent stopped fails with `exit=unconfirmed`, reports the observed agent state and any interrupt cancellation claim, and never claims that nothing changed.
 Interrupt never rewrites busy state as proof of its own success.
@@ -160,6 +161,51 @@ The stray pane holds a bare shell - the harness is not delivered until after pub
 That self-heals only when the retry resolves the *same* workspace, which the placement rule above does not guarantee.
 The worktree and the task's records are unaffected either way.
 
+### Adopting a pane the agent moved to
+
+A captain-driven session can move: the captain restarts a worker from a handoff in a new Herdr pane, and the plain session there registers itself ([`bin/fm-session.sh`](../bin/fm-session.sh)).
+The task's record still names the pane that closed, so `fm-crew-state` reads the target gone.
+The reclaim above cannot help, and would hurt: it proves the recorded pane absent, which is true, and then creates a second agent in the worktree beside the one that is running.
+`adopt` is the verb for that shape.
+It answers one question the other verbs never ask, which pane holds this agent, and it answers it from Herdr's own registration: `herdr pane list` reports the session reference Herdr bound to each pane, and the session id a plain session recorded when it registered is the same value.
+A name, a tab label, or a working directory can make a pane a candidate; only that equality, or an explicit `--pane`, licenses the rewrite.
+
+`fm-control.sh <id> adopt --session <name>` finds the one pane of the recorded Herdr session whose registration holds that session's id.
+`--pane <pane-id>` names the pane directly, and given beside `--session` the two must agree.
+It proves each of these before it writes, refuses on the first that fails, and changes nothing when it refuses:
+
+- The recorded Herdr session's server is running.
+  Adopt never starts one, because nothing is live in a session that is not running.
+- The target pane holds a live agent by the same classifier the other verbs use, and that agent's adapter is not positively a different harness than the record's.
+- The recorded pane is proven gone by the same absence proof `exit` and `relaunch` share.
+  A pane that still holds a live agent refuses, because adopting would leave two agents on one task.
+  A pane that survives with no agent refuses and points at `relaunch`, which reuses it.
+- No other task of any home in this tree records the target pane, and neither the pane nor its tab carries another task's worker label or a leader's label.
+- The task is a ship or scout.
+  A persistent secondmate already adopts a live agent it finds in its Herdr session through `bin/fm-spawn.sh <id> --secondmate`, so adopt refuses it and names that path.
+  A task launched with a Herdr presentation projection also refuses, because its journal records the endpoint cleanup closes.
+
+Then it writes, in this order, and the record is the commit point:
+
+1. The record is copied to `state/<id>.control-adopt.meta-prior`.
+2. The task's inbox gets the marker that makes its doorbell name the inbox directory.
+   A session that `fm-spawn` did not launch has no `$FM_TASK_INBOX`, so the constant doorbell line would lead it nowhere.
+3. The pane and its tab are labelled with the task's worker label.
+4. `window`, `herdr_workspace_id`, `herdr_tab_id`, and `herdr_pane_id` are rewritten atomically under the record lock, with `adopted_at`, `adopted_from`, `adopted_session`, and `adopted_session_id` added.
+   The Herdr session never changes, and every other line is kept byte for byte.
+5. The record is read back through the shared endpoint validation and the new pane must read alive.
+   If either fails, the backup and the old labels are put back.
+
+The `adopted_*` keys are what let [`bin/fm-who.sh`](../bin/fm-who.sh) treat the worker label and the session name as one target.
+Without them it still does when Herdr's registration for the recorded pane holds the registered session's id, which also covers a record fixed by hand.
+Two different agents that share a name stay ambiguous.
+Repeating the verb for a pane the record already names reports `already-adopted` and changes nothing.
+Adopt is Herdr-only: only Herdr exposes which session a pane holds, and tmux cannot prove an old endpoint gone at all.
+
+`fm-crew-state` prints the hint that leads here.
+When a task's Herdr pane is gone and exactly one registered session is live in a pane that is provably the task's, it says `registered session <name> is live in pane <id>` and names the verb.
+The pane qualifies when its Herdr registration holds that session's id, no other task claims it, and the pane's directory or the session's registered directory is the task's worktree, the pane carries the task's worker label, or the session is registered under the task's id or label.
+
 ### Failure and rollback
 
 - A refusal **before** the agent is stopped leaves the durable record and the instructions byte-identical.
@@ -190,6 +236,7 @@ The worktree and the task's records are unaffected either way.
   t3code is refused before anything is stopped: a T3 thread keeps its conversation, so a new turn or a provider change on it continues the same agent rather than launching a fresh one.
 - An ambiguous or unreadable endpoint state refuses.
   Only a positively classified state acts; a Rex `unreadable` acts only once the absence proof above settles it.
+- `adopt` refuses every backend but Herdr, every kind but ship and scout, and every target it cannot prove, and a refusal leaves the record, the labels, and the endpoints exactly as they were ([above](#adopting-a-pane-the-agent-moved-to)).
 - `exit`'s composer-empty check, above, is itself a fail-closed boundary that `relaunch` inherits by stopping the old agent through `exit`.
 - `fm-spawn --relaunch` independently refuses unless the endpoint is positively agent-free - either a `dead` endpoint that survives, or a Herdr or Rex endpoint proven gone by the absence proof above - so a replacement can never join a live agent.
   An `alive`, `ambiguous`, or `unreadable` verdict all refuse (a Rex `unreadable` after the absence proof cannot settle it), and so does any endpoint whose absence is not provable, which on tmux is every `missing`; absence is claimed only from positive evidence of it.
@@ -218,5 +265,7 @@ The empirical basis for each adapter's value is the `harness-adapters` skill's v
 - `tests/fm-control.test.sh` - the adapter contract for its verified-harness lane (adapters outside the lane pin their control mechanics in their own harness suites), the backend capability matrix, exact-id scoping, the closed verb list, the busy, idle, dead, and idempotent lifecycle cases, and marker non-regression, all against a stubbed session provider.
 - `tests/fm-control-relaunch.test.sh` - the relaunch transaction: identity preservation, harness switching, the progress note, checkpoint refusals, rollback after a failed launch, and the endpoint-absence proof both verbs share - the Herdr reclaim of a destroyed endpoint, and tmux refusing one it cannot prove absent.
 - `tests/fm-control-herdr-smoke.test.sh` - the second state-verified backend against the real herdr binary, on an isolated throwaway lab session.
+- `tests/fm-control-adopt.test.sh` - the adopt verb against a stateful fake `herdr`: the proofs and their refusals, the claim checks, the atomic rewrite and backup, idempotence and rollback, and the three consumers of the same evidence (`fm-crew-state`'s hint, `fm-who`'s single target, the adopted session's doorbell and its failure reason).
+- `tests/fm-control-adopt-herdr-lab.test.sh` - the same flow against the real herdr binary on an isolated lab session; [`docs/verification/runtime-backends.md`](verification/runtime-backends.md#adopting-a-pane-the-agent-moved-to) records the dated result.
 - `tests/fm-backend-rex.test.sh` and `tests/fm-backend-rex-smoke.test.sh` - the Rex classifier and absence proof against a stateful fake CLI and a private test server; [`docs/verification/runtime-backends.md`](verification/runtime-backends.md#rex) records the live `interrupt`, `exit`, endpoint-gone, and reclaim runs.
 - `tests/fm-backend-t3code.test.sh` - the t3code exit and relaunch refusals and the native interrupt against a fake T3 server.

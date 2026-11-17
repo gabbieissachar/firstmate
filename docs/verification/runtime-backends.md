@@ -2257,6 +2257,70 @@ poll 8: {"agent_status":"working","session":".../2026-09-21T14-10-08-776Z_01a0c4
 
 The read that supplies the reference is `bin/backends/herdr.sh`'s `fm_backend_herdr_pane_agent_session_ref`, the per-harness rule is `bin/fm-control-lib.sh`'s `fm_control_relaunch_resume_flag`, and the launch argument is composed by `relaunch_resume_args` in `bin/fm-spawn.sh`; `docs/herdr-backend.md` "Agent status authority and relaunch" owns the contract. Nothing here changes `resume` as a control verb, and only a relaunch asks for it.
 
+### Adopting a pane the agent moved to
+
+Measured on macOS arm64 against Herdr 0.9.5 (client protocol 22) in isolated `fm-lab-` sessions (`bin/fm-herdr-lab.sh`), on 2026-11-16 (the pre-change and post-change comparison) and 2026-11-17 (the registration probe and the lab suite).
+No harness is launched: a symlink named `codex` over a long-running stand-in is the agent-named process `pane process-info` reads, and `pane report-agent` is the registry the adapter reads.
+
+`bin/fm-control.sh <id> adopt` rests on four Herdr behaviors.
+The registration probe, a throwaway script run once in a named lab session, measured them:
+
+```sh
+# bare pane: a session report with no registered agent
+herdr pane report-agent w1:p2 --source herdr:codex --agent codex --state idle --agent-session-id 7c1f0a52-3d4e-4b6a-9f10-2c8e5d7a9b31 --session "$LAB"
+# agent pane: a custom-source registration over a real agent-named process, then the same session report
+herdr pane report-agent w1:p3 --source fm-adopt-lab --agent codex --state idle --session "$LAB"
+herdr pane report-agent w1:p3 --source herdr:codex --agent codex --state idle --agent-session-id 7c1f0a52-3d4e-4b6a-9f10-2c8e5d7a9b31 --session "$LAB"
+```
+
+```text
+bare pane, pane list:  {"agent":null,"agent_status":"unknown","agent_session":{"agent":"codex","kind":"id","source":"herdr:codex","value":"7c1f0a52-3d4e-4b6a-9f10-2c8e5d7a9b31"}}
+bare pane, agent get:  "agent_not_found"
+agent pane, pane list: {"agent":"codex","agent_status":"idle","agent_session":{"agent":"codex","kind":"id","source":"herdr:codex","value":"7c1f0a52-3d4e-4b6a-9f10-2c8e5d7a9b31"}}
+agent pane, pane get:  {"agent":"codex","agent_status":"idle","agent_session":{"agent":"codex","kind":"id","source":"herdr:codex","value":"7c1f0a52-3d4e-4b6a-9f10-2c8e5d7a9b31"}}
+agent pane, agent get: {"agent":"codex","agent_status":"idle","agent_session":{"agent":"codex","kind":"id","source":"herdr:codex","value":"7c1f0a52-3d4e-4b6a-9f10-2c8e5d7a9b31"}}
+after pane release-agent, pane list: {"agent":"codex","agent_status":"unknown","agent_session":{"agent":"codex","kind":"id","source":"herdr:codex","value":"7c1f0a52-3d4e-4b6a-9f10-2c8e5d7a9b31"}}
+```
+
+- A session report makes `pane list`, `pane get`, and `agent get` carry the session id as `agent_session.value`, the same value a plain session records when it registers, so one equality ties a registered session to its pane.
+- A pane can hold that reference with no registered agent (`agent` is null and `agent get` reports `agent_not_found`), and releasing the registration leaves the reference behind, so the reference alone never proves a live agent; adopt also requires the pane to read live through the ordinary classifier.
+- A workspace vanishes when its last tab closes (`workspace list` read `[]` after the three tabs of the probe workspace were closed), so a lab, like the lab suite, creates a bystander tab and the new tab before it closes the original pane.
+- The Herdr client locates its session socket from `$HOME`: with `HOME` set to a path of more than 90 characters, `herdr pane list --session "$LAB"` printed `Error: Custom { kind: InvalidInput, error: "local socket name length exceeds capacity of sun_path of sockaddr_un" }`.
+  `bin/fm-who.sh` used to read the matched record's firstmate home into `HOME`, which made every Herdr child read `agent_state=missing` and made `fm-ask` record without ringing; it no longer does, and the fake `herdr` in `tests/fm-control-adopt.test.sh` fails the same way when `HOME` is wrong.
+
+The pre-change and post-change comparison ran the same scenario on the base tree and on this tree: a ship task whose recorded pane was closed while a registered session ran in a new pane of the same lab workspace, plus a second task on a second harness.
+
+| Step | Base tree | This tree |
+| --- | --- | --- |
+| `fm-crew-state <id>` | `backend target gone: <session>:w1:p2`, nothing about the live session | the same line, then `registered session bc-39-design is live in pane w1:p3 - adopt it with: fm-control.sh lane-c adopt --session bc-39-design` |
+| Absence proof that licenses a relaunch | `gone`; `fm-control relaunch` created a second pane and a tab labelled `fm-lane-r` beside the live session (4 panes to 5) | unchanged (see the limit below) |
+| Record update | four keys rewritten by hand | `fm-control.sh <id> adopt --session <name>` rewrote them atomically, kept `state/<id>.control-adopt.meta-prior`, labelled pane and tab `fm-lane-c`, and created or closed no pane |
+| `fm-who` on a name the tab and the session share | `outcome: ambiguous`, and `fm-ask` ended `could not resolve target role bc-39-design` | one `kind: child` target for the task, and `fm-ask` recorded the request for it |
+| `fm-send` when the doorbell cannot land | `ring=failed read=unconfirmed`, no reason | the same, plus `ring-reason=the Claude composer could not be read before typing, so nothing was typed (no composer is visible on the pane: a dialog, a menu or a full-screen view may be open)` |
+| The line typed into the adopted pane | `: Firstmate instruction waiting: read, act on and mv each "$FM_TASK_INBOX"/*.msg to handled/.` | `: Firstmate instruction waiting: read, act on and mv each '<home>/state/lane-x.inbox'/*.msg to handled/.` |
+
+The real-binary suite refreshes the evidence above and is the command that refreshes it:
+
+```sh
+bash tests/fm-control-adopt-herdr-lab.test.sh
+```
+
+```text
+ok - real herdr 0.9.5: pane list reports the session id bound to a pane
+ok - real herdr: a closed pane reads gone and fm-crew-state names the live session in the new pane
+ok - real herdr: adopt refuses a pane with no agent and a pane that does not hold the named session, changing nothing
+ok - real herdr: adopt moves the record, labels the real pane and tab, keeps a backup, and creates or closes nothing
+ok - real herdr: a worker label and a session name that point at one pane resolve to one target, and fm-ask reaches it
+ok - real herdr: the doorbell typed into the adopted pane names the task's inbox directory
+ok - real herdr: a doorbell to an agent that is gone reports why it was not typed
+```
+
+`tests/fm-control-adopt.test.sh` pins the same logic portably against a stateful fake `herdr` over real files, so CI enforces it where the real binary is absent.
+
+Known limit: `relaunch` is unchanged, so it still cannot tell a moved live agent from a dead one and starts a second agent when the recorded pane is gone.
+The `fm-crew-state` hint and `adopt` are the mitigation.
+A guard inside the reclaim path was considered and not added, because a false positive would block a legitimate relaunch, which has no override.
+
 ### Away-mode transport
 
 The away daemon is no longer launched on Pi; the away posture there is the record `bin/fm-afk-contract.sh` owns.

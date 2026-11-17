@@ -871,6 +871,7 @@ test_verb_allowlist_is_closed() {
   expect_code 2 "$rc" "an unknown verb should be a usage error"
   assert_contains "$out" "is not a control verb" "the refusal should say so"
   assert_contains "$out" "interrupt" "the refusal should list the allowed verbs"
+  assert_contains "$out" "adopt" "the refusal should list adopt among the allowed verbs"
   out=$(run_control "$dir" t1 --key); rc=$?
   expect_code 2 "$rc" "a raw key is not a control verb"
   out=$(run_control "$dir" t1 clear); rc=$?
