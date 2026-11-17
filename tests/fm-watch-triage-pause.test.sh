@@ -850,33 +850,54 @@ test_open_captain_call_bounds_stale_churn() {
 
 
 # The other half of the same bound, and the one that decides whether widening the
-# wait was safe: the identical fixtures with NO hold must keep alarming on every
-# new hash, on both branches.
+# wait was safe: the identical fixtures with NO hold. A worker line keeps alarming
+# on every new hash. A finished or blocked line alarms on its first sight and
+# absorbs a bare repeat (a new pane hash with the status log where it was and
+# nothing unread) only for the repeat bound's cadence, so it alarms again once
+# that has passed: a forgotten finished worker is never silenced for good.
 test_stale_churn_without_a_captain_call_still_alarms() {
-  local spec name line dir state out capture round wakes
+  local spec name mode line dir state out capture round wakes
   command -v tasks-axi >/dev/null 2>&1 \
     || fail "tasks-axi is required (unheld stale alarm)"
   for spec in \
-    'unheld-delivery|done: PR https://example.invalid/pull/1 checks green' \
-    'unheld-blocker|blocked: cannot reach the release host' \
-    'unheld-worker-line|working: still tidying the branch'
+    'unheld-delivery|bounded|done: PR https://example.invalid/pull/1 checks green' \
+    'unheld-blocker|bounded|blocked: cannot reach the release host' \
+    'unheld-worker-line|every|working: still tidying the branch'
   do
-    name=${spec%%|*}; line=${spec#*|}
+    name=${spec%%|*}; mode=${spec#*|}; line=${mode#*|}; mode=${mode%%|*}
     dir=$(make_hold_home "$name" "$line" nohold) \
       || fail "[$name] could not build an unheld backlog fixture"
     state="$dir/state"; out="$dir/watch.out"; capture="$dir/pane.txt"
-    round=1
-    while [ "$round" -le 2 ]; do
-      hold_watch_surface "$dir" "$out" "$capture" "idle, elapsed ${round}s" \
-        || fail "[$name] an unheld stale window stopped alarming on round $round"
-      wakes=$(hold_stale_wakes "$state")
-      [ "$wakes" -eq 1 ] \
-        || fail "[$name] round $round produced $wakes wakes instead of one"
-      ack_stopped_cycle "$state" || fail "[$name] could not acknowledge round $round"
-      round=$((round + 1))
-    done
+    if [ "$mode" = every ]; then
+      round=1
+      while [ "$round" -le 2 ]; do
+        hold_watch_surface "$dir" "$out" "$capture" "idle, elapsed ${round}s" \
+          || fail "[$name] an unheld stale window stopped alarming on round $round"
+        wakes=$(hold_stale_wakes "$state")
+        [ "$wakes" -eq 1 ] \
+          || fail "[$name] round $round produced $wakes wakes instead of one"
+        ack_stopped_cycle "$state" || fail "[$name] could not acknowledge round $round"
+        round=$((round + 1))
+      done
+      continue
+    fi
+    hold_watch_surface "$dir" "$out" "$capture" 'idle, elapsed 1s' \
+      || fail "[$name] first sight of an unheld stale window did not surface"
+    [ "$(hold_stale_wakes "$state")" -eq 1 ] || fail "[$name] first sight did not produce exactly one wake"
+    ack_stopped_cycle "$state" || fail "[$name] could not acknowledge the first sight"
+    hold_watch_churn "$dir" "$out" "$capture" 'idle, tick' 1 \
+      || fail "[$name] a bare repeat woke the watcher out of its cycle: $(cat "$out")"
+    [ "$(hold_stale_wakes "$state")" -eq 0 ] || fail "[$name] a bare repeat inside the repeat bound alarmed again"
+    grep -F "absorbed bare stale" "$state/.watch-triage.log" >/dev/null \
+      || fail "[$name] the absorbed repeat left no triage line: $(cat "$state/.watch-triage.log" 2>/dev/null)"
+    [ -e "$state/.stale-status-$(hold_key)" ] || fail "[$name] the surfaced stale recorded no repeat bound"
+    set_mtime "$(( $(date +%s) - 5000 ))" "$state/.stale-status-$(hold_key)"
+    hold_watch_surface "$dir" "$out" "$capture" 'idle, elapsed 9s' \
+      || fail "[$name] an unheld stale window did not alarm again once its repeat bound passed"
+    [ "$(hold_stale_wakes "$state")" -eq 1 ] \
+      || fail "[$name] the elapsed repeat bound produced the wrong number of wakes"
   done
-  pass "a stale window with no open captain call keeps alarming on every new hash"
+  pass "a stale window with no open captain call alarms on first sight and again once its repeat bound passes"
 }
 
 

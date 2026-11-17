@@ -2899,7 +2899,8 @@ handle_paused_stale() {  # <window> <task> <hash>
 # surfaced under, so the repeat is absorbed (and logged) only while the log has
 # not moved, and only for PAUSE_RESURFACE_SECS: past that cadence the pane
 # surfaces again, so a forgotten finished worker still resurfaces. A busy pane
-# means work resumed and drops the marker.
+# means work resumed and drops the marker. A task under an open captain call is
+# left to captain_call_stale_bound, which keys on the call's identity.
 stale_status_repeat_record() {  # <window-key> <task>
   local sig
   sig=$(fm_wake_signal_sig "$STATE/$2.status") || return 0
@@ -2925,6 +2926,10 @@ stale_status_repeat_absorbable() {  # <window-key> <task>
   recorded=$(cat "$f" 2>/dev/null) || return 1
   current=$(fm_wake_signal_sig "$STATE/$task.status") || return 1
   [ "$recorded" = "$current" ] || return 1
+  # An open captain call is invisible to the status log: a task released and held
+  # again is a new decision with no status append, so its first sight must alarm.
+  # captain_call_stale_bound owns that case, keyed on the call's identity.
+  ! task_captain_call_open "$task" || return 1
   ! task_has_unread_surface "$task"
 }
 
