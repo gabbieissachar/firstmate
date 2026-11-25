@@ -160,7 +160,7 @@ print_ack_marker() {
   [ "$RECOVERY_ACK_MOVED" != true ] || return 0
   [ "$PRESENTED_MAX" -le "$ACK_THROUGH" ] || return 0
   [ -f "$file" ] && [ ! -L "$file" ] || return 0
-  verdict=$(cat "$file" 2>/dev/null) || return 0
+  fm_read_file_to verdict "$file" || return 0
   case "$verdict" in
     nothing-new)
       if newer_actor_rows_exist "$ACK_THROUGH"; then return 0; fi
@@ -391,7 +391,7 @@ STATUS_OUTCOME_BACKSTOP_ACKNOWLEDGED=
 outcome_index_ready_ok() { # <ready-path>
   local seq
   [ -f "$1" ] && [ -r "$1" ] && [ ! -L "$1" ] || return 1
-  seq=$(LC_ALL=C command cat "$1" 2>/dev/null) || return 1
+  fm_read_file_to seq "$1" || return 1
   case "$seq" in ''|*[!0-9]*) return 1 ;; esac
   return 0
 }
@@ -415,7 +415,7 @@ load_branch_outcome_index() { # <task>
     BRANCH_OUTCOME_INDEX_STATE=invalid
     return 0
   fi
-  data=$(LC_ALL=C command cat "$path" 2>/dev/null) \
+  fm_read_file_to data "$path" \
     || { BRANCH_OUTCOME_INDEX_STATE=invalid; return 0; }
   case "$data" in *$'\n'*) BRANCH_OUTCOME_INDEX_STATE=invalid; return 0 ;; esac
   IFS=$(printf '\t') read -r version seq endpoint ident extra <<EOF
@@ -465,6 +465,9 @@ print_status_outcome_backstop_section() {  # <task-and-endpoint-snapshot>
   fi
 
   STATUS_OUTCOME_BACKSTOP_ACKNOWLEDGED=
+  # One batched stat answers every per-task read below (see "status stat epochs"
+  # in fm-classify-lib.sh); status_snapshot_latest_event's after-read stays fresh.
+  _fm_stat_epoch_begin_state "$STATE"
   while IFS=$(printf '\t') read -r task endpoint ident; do
     [ -n "$task" ] || continue
     receipt=$(status_outcome_backstop_cursor_offset "$STATE/$task.status") || { rc=1; break; }
@@ -514,6 +517,7 @@ print_status_outcome_backstop_section() {  # <task-and-endpoint-snapshot>
   done <<EOF
 $snapshot
 EOF
+  _fm_stat_epoch_end
 
   if [ -e "$store" ] || [ -L "$store" ]; then fm_lock_release "$lock"; fi
   if [ "$rc" -eq 1 ]; then return 1; fi
