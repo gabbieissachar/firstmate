@@ -145,9 +145,15 @@ Some digest work remains local but unbounded:
 
 So the whole digest still runs as one bounded child, default 120s via `FM_SESSION_START_TIMEOUT`.
 
-Each per-task endpoint liveness read runs serially in its own crash-isolated child, bounded by `FM_SESSION_START_ENDPOINT_TIMEOUT` (default 10s; a non-numeric or zero value falls back to the default).
+The stale Herdr projection sweep that opens the bootstrap stage runs under its own bounds, because it used to be unbounded.
+It starts no further candidate after `FM_HERDR_SESSION_CLEANUP_BUDGET` seconds (default 20), and `bin/fm-session-start.sh` stops it at `FM_HERDR_SESSION_CLEANUP_TIMEOUT` seconds (default 40) if a single Herdr call stalls.
+Both bounds only ever skip: a candidate that was not examined keeps its tab and its journal and is examined again at the next session start.
+The publication of the home summary runs detached beside the digest, because nothing in the digest reads it and a large fleet made it the slowest single step.
+
+Each per-task endpoint liveness read runs in its own crash-isolated child, bounded by `FM_SESSION_START_ENDPOINT_TIMEOUT` (default 10s; a non-numeric or zero value falls back to the default).
+The children run in batches of `FM_SESSION_START_ENDPOINT_JOBS` (default 8), and the digest prints each task's result in record order afterwards.
 So a read that hangs or dies becomes that task's own `endpoint: error` line and the digest continues.
-With a wedged backend the stage's ceiling is tasks times that per-read bound and can itself reach the digest bound.
+With a wedged backend the stage's ceiling is the number of batches times that per-read bound and can itself reach the digest bound.
 
 The per-item backlog row reads inside bootstrap's reconcile and close-replay sweeps are the exception.
 Each of those reads is bounded by `FM_BACKLOG_ROW_TIMEOUT_SECS` (default 10s) through `bin/fm-backlog-transition-lib.sh`.
@@ -166,6 +172,7 @@ The parent then prints a `STARTUP TRUNCATED` banner on any nonzero child exit, n
 - The stage that did not finish.
 - The stages that were therefore never emitted.
 - Whether the child hit its bound or died unexpectedly with its exit status.
+- The step inside that stage that was running, when it is one of the slow children a stage runs in turn (the stale Herdr projection sweep, bootstrap, the wake drain), read from the breadcrumb `bin/fm-session-start.sh` keeps beside its stage file.
 
 The parent still exits 0.
 The regression evidence for both shapes is in [`docs/verification/supervision.md`](verification/supervision.md#per-task-endpoint-reads-cannot-truncate-the-digest).

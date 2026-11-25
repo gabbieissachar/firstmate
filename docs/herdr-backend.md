@@ -444,6 +444,12 @@ An unconfirmed close retains the journal.
 A confirmed close may retire it even when focus restoration reported an error after the close.
 A second run finds no matching title or journal and is a no-op.
 
+The sweep has a time budget, because every examined candidate costs several Herdr calls and a locked inspection.
+After `FM_HERDR_SESSION_CLEANUP_BUDGET` seconds (default 20) it starts no further candidate and prints one warning naming how many it skipped.
+`bin/fm-session-start.sh` additionally stops the whole sweep at `FM_HERDR_SESSION_CLEANUP_TIMEOUT` seconds (default 40) and names the step it was in.
+A skipped candidate keeps its tab and its journal, so a bound can postpone a cleanup but can never close anything the sweep had not already proven stale and revalidated.
+A candidate whose task record still exists is skipped before any lock or Herdr call is spent on it.
+
 Any of these preserves the candidate and lets session startup continue with at most a concise warning:
 
 - A malformed or missing title or token.
