@@ -1348,7 +1348,15 @@ _fm_open_decisions_file_ident() {  # <file> -> strongest available identity
 # (the after-read of status_snapshot_latest_event, a cursor commit's identity
 # check) calls _fm_status_stat_fields_fresh, which never consults an epoch.
 # Test-injected identity or size readers bypass epochs entirely.
-_FM_STAT_EPOCH=
+# The open epoch is two parallel arrays, one stat record per file, plus the index
+# after the last file answered (where a walk in the batch's own order looks
+# next). A lookup compares names rather than pattern-matching one long string: a
+# glob over the few KB of records a 40-task fleet makes costs tens of
+# milliseconds a call in bash, and a drain asks hundreds of times.
+_FM_STAT_EPOCH_FILES=()
+_FM_STAT_EPOCH_RECS=()
+_FM_STAT_EPOCH_N=0
+_FM_STAT_EPOCH_HINT=0
 
 # Set _FM_STAT_IDENTITY, _FM_STAT_SIZE, and _FM_STAT_MTIME from one stat record.
 # <dev-ino> <size> <birth-epoch> <birth-fraction> <mtime>
@@ -1399,19 +1407,22 @@ _fm_status_stat_fields_fresh() {  # <file>
 # The three _FM_STAT_ fields for <file>, from the open epoch when it holds the
 # file and from a fresh stat otherwise.
 _fm_status_stat_fields() {  # <file>
-  local f=$1 rest dev_ino size epoch birth mtime
-  case "$_FM_STAT_EPOCH" in
-    *$'\n'"$f"$'\t'*)
-      rest=${_FM_STAT_EPOCH#*$'\n'"$f"$'\t'}
-      rest=${rest%%$'\n'*}
+  local f=$1 n=$_FM_STAT_EPOCH_N i=$_FM_STAT_EPOCH_HINT looked=0 rest dev_ino size epoch birth mtime
+  while [ "$looked" -lt "$n" ]; do
+    [ "$i" -lt "$n" ] || i=0
+    if [ "${_FM_STAT_EPOCH_FILES[i]}" = "$f" ]; then
+      rest=${_FM_STAT_EPOCH_RECS[i]}
+      _FM_STAT_EPOCH_HINT=$((i + 1))
       dev_ino=${rest%%$'\t'*}; rest=${rest#*$'\t'}
       size=${rest%%$'\t'*}; rest=${rest#*$'\t'}
       epoch=${rest%%$'\t'*}; rest=${rest#*$'\t'}
       birth=${rest%%$'\t'*}; mtime=${rest#*$'\t'}
       _fm_stat_parse "$dev_ino" "$size" "$epoch" "$birth" "$mtime"
       return
-      ;;
-  esac
+    fi
+    i=$((i + 1))
+    looked=$((looked + 1))
+  done
   _fm_status_stat_fields_fresh "$f"
 }
 
@@ -1419,8 +1430,8 @@ _fm_status_stat_fields() {  # <file>
 # return (absent, or a name carrying a tab or newline the record format cannot
 # hold) is simply not in the epoch, so its reads stay fresh stats.
 _fm_stat_epoch_begin() {  # <file>...
-  local f out
-  _FM_STAT_EPOCH=
+  local f out line
+  _fm_stat_epoch_end
   [ "$#" -gt 0 ] || return 0
   [ -z "${FM_STATUS_IDENTITY_READER:-}${FM_STATUS_SIZE_READER:-}" ] || return 0
   for f in "$@"; do
@@ -1428,11 +1439,21 @@ _fm_stat_epoch_begin() {  # <file>...
   done
   out=$(_fm_stat_records_named "$@") || true
   [ -n "$out" ] || return 0
-  _FM_STAT_EPOCH=$'\n'"$out"$'\n'
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    _FM_STAT_EPOCH_FILES[_FM_STAT_EPOCH_N]=${line%%$'\t'*}
+    _FM_STAT_EPOCH_RECS[_FM_STAT_EPOCH_N]=${line#*$'\t'}
+    _FM_STAT_EPOCH_N=$((_FM_STAT_EPOCH_N + 1))
+  done <<EOF
+$out
+EOF
 }
 
 _fm_stat_epoch_end() {
-  _FM_STAT_EPOCH=
+  _FM_STAT_EPOCH_FILES=()
+  _FM_STAT_EPOCH_RECS=()
+  _FM_STAT_EPOCH_N=0
+  _FM_STAT_EPOCH_HINT=0
 }
 
 # Open an epoch over every status file in <state> (the glob the presentation
@@ -1722,7 +1743,9 @@ status_open_decisions_incremental() {  # <status-file> [<captured-end-offset>] [
     chunk=${chunk%"$nl"}
     while IFS= read -r line || [ -n "$line" ]; do
       _fm_decision_fold_line_core "$open" "$line" "$resolve" "$held" "$kind" "$timed"
-      open=$_FM_FOLD_OPEN
+      # The command substitution this call replaced dropped every trailing newline
+      # from the open set, and the persisted cursor's bytes depend on that.
+      open=${_FM_FOLD_OPEN%"${_FM_FOLD_OPEN##*[!$'\n']}"}
     done <<EOF
 $chunk
 EOF

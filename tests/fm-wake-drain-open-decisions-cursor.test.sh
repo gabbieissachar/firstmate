@@ -406,7 +406,32 @@ test_kind_changes_invalidate_folded_decisions() {
   pass "folded decisions are rebuilt when task-kind evidence changes"
 }
 
+# The persisted cursor holds the open set one record per line with no newline
+# after the last record, whatever order the log opened and closed decisions in.
+test_persisted_cursor_ends_without_a_newline_after_the_last_open_record() {
+  local dir state status cursor last
+  dir=$(make_case cursor-trailing-newline); state="$dir/state"; status="$state/task.status"
+  cursor="$state/.task.open-decisions-cursor"
+  printf 'blocked [key=one]: first\nneeds-decision [key=two]: second\n' > "$status"
+  bash -c '. "$1"; status_open_decisions_incremental "$2" >/dev/null' _ "$ROOT/bin/fm-classify-lib.sh" "$status" \
+    || fail "the incremental fold failed"
+  [ -f "$cursor" ] || fail "the incremental fold wrote no cursor"
+  grep -F $'one\tblocked\tfirst' "$cursor" >/dev/null && grep -F $'two\tneeds-decision\tsecond' "$cursor" >/dev/null \
+    || fail "the cursor lost an open decision"
+  last=$(tail -c 1 "$cursor" | od -An -tx1 | tr -d ' \n')
+  [ "$last" != 0a ] || fail "the persisted cursor ends with a newline after its last open record"
+  printf 'resolved [key=one]: done with it\n' >> "$status"
+  bash -c '. "$1"; status_open_decisions_incremental "$2" >/dev/null' _ "$ROOT/bin/fm-classify-lib.sh" "$status" \
+    || fail "the incremental fold failed after a resolution"
+  grep -F $'one\tblocked' "$cursor" >/dev/null && fail "a resolved decision stayed in the cursor"
+  grep -F $'two\tneeds-decision\tsecond' "$cursor" >/dev/null || fail "the cursor lost the still-open decision on resolution"
+  last=$(tail -c 1 "$cursor" | od -An -tx1 | tr -d ' \n')
+  [ "$last" != 0a ] || fail "the cursor ends with a newline after a resolution"
+  pass "the persisted cursor never ends with a newline after its last open record"
+}
+
 test_terminal_supersession_reaches_cached_drains
+test_persisted_cursor_ends_without_a_newline_after_the_last_open_record
 test_kind_changes_invalidate_folded_decisions
 test_truncated_log_falls_back_to_a_full_refold_not_a_dropped_decision
 test_same_size_rewrite_is_detected_via_inode_identity

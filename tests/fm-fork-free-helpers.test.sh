@@ -595,7 +595,21 @@ _fm_status_stat_fields "$d/missing.status" && printf 'a missing file read as suc
 _fm_stat_epoch_end
 # Injected readers bypass epochs entirely.
 _fm_stat_epoch_begin "${files[@]}"
-[ -z "$_FM_STAT_EPOCH" ] || { FM_STATUS_IDENTITY_READER=echo _fm_stat_epoch_begin "${files[@]}"; [ -z "$_FM_STAT_EPOCH" ] || printf 'an injected reader did not bypass the epoch\n'; }
+[ "$_FM_STAT_EPOCH_N" -eq 3 ] || printf 'an epoch over three files held %s\n' "$_FM_STAT_EPOCH_N"
+FM_STATUS_IDENTITY_READER=echo _fm_stat_epoch_begin "${files[@]}"
+[ "$_FM_STAT_EPOCH_N" -eq 0 ] || printf 'an injected reader did not bypass the epoch\n'
+_fm_stat_epoch_end
+# Reads in any order, and repeated reads, each answer from their own file's record.
+_fm_stat_epoch_begin "${files[@]}"
+for f in "${files[2]}" "${files[0]}" "${files[2]}" "${files[1]}" "${files[1]}" "${files[0]}"; do
+  _fm_status_stat_fields "$f"
+  got="$_FM_STAT_IDENTITY $_FM_STAT_SIZE $_FM_STAT_MTIME"
+  want=$(declare_fresh "$f")
+  [ "$got" = "$want" ] || printf 'an out-of-order epoch read of %s is %q, a fresh stat says %q\n' "${f##*/}" "$got" "$want"
+done
+# Opening a second epoch replaces the first rather than adding to it.
+_fm_stat_epoch_begin "${files[1]}"
+[ "$_FM_STAT_EPOCH_N" -eq 1 ] || printf 'a second epoch kept %s records of the first\n' "$_FM_STAT_EPOCH_N"
 _fm_stat_epoch_end
 SH
   run_everywhere "status stat epoch" "$script" "$shim" "$log" "$dir"
