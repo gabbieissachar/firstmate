@@ -172,7 +172,7 @@ The parent then prints a `STARTUP TRUNCATED` banner on any nonzero child exit, n
 - The stage that did not finish.
 - The stages that were therefore never emitted.
 - Whether the child hit its bound or died unexpectedly with its exit status.
-- The step inside that stage that was running, when it is one of the slow children a stage runs in turn (the stale Herdr projection sweep, bootstrap, the wake drain), read from the breadcrumb `bin/fm-session-start.sh` keeps beside its stage file.
+- The step inside that stage that was running, when it is one of the slow children a stage runs in turn (the stale Herdr projection sweep, bootstrap, the wake drain), read from the breadcrumb file `bin/fm-session-start.sh` keeps beside its stage file.
 
 The parent still exits 0.
 The regression evidence for both shapes is in [`docs/verification/supervision.md`](verification/supervision.md#per-task-endpoint-reads-cannot-truncate-the-digest).

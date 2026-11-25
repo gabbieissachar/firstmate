@@ -35,7 +35,7 @@
 #     nothing it had not already proven stale and revalidated, because every
 #     close is the last step of its own candidate.
 # While it runs, the script records its current step in the session-start
-# breadcrumb (FM_SESSION_START_STAGE_FILE.sub when that variable names a file),
+# breadcrumb (the file FM_SESSION_START_SUBSTAGE_FILE names, when it is set),
 # so a truncated start names the sub-stage that was running.
 set -u
 
@@ -59,8 +59,8 @@ fm_herdr_cleanup_warn() {
 # Record the current step for bin/fm-session-start.sh's truncation banner. Only
 # a real breadcrumb file is written; a standalone run leaves nothing behind.
 fm_herdr_cleanup_substage() {
-  [ -n "${FM_SESSION_START_STAGE_FILE:-}" ] && [ "$FM_SESSION_START_STAGE_FILE" != /dev/null ] || return 0
-  printf 'herdr-session-cleanup: %s\n' "$*" > "$FM_SESSION_START_STAGE_FILE.sub" 2>/dev/null || true
+  [ -n "${FM_SESSION_START_SUBSTAGE_FILE:-}" ] || return 0
+  printf 'herdr-session-cleanup: %s\n' "$*" > "$FM_SESSION_START_SUBSTAGE_FILE" 2>/dev/null || true
 }
 
 FM_HERDR_CLEANUP_STARTED=

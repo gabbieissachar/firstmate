@@ -205,7 +205,8 @@
 # records its progress in FM_SESSION_START_STAGE_FILE, which is also the flag
 # that tells a child it is the child - the parent never recurses. A stage that
 # runs several slow children in turn also records the step it is in beside that
-# file (FM_SESSION_START_STAGE_FILE.sub, written by substage below and by
+# file (FM_SESSION_START_SUBSTAGE_FILE, a second mktemp file the parent creates
+# and the children inherit, written by substage below and by
 # bin/fm-herdr-session-cleanup.sh), and the banner names it.
 # The stale Herdr projection sweep that opens the bootstrap stage runs under its
 # own hard bound, FM_HERDR_SESSION_CLEANUP_TIMEOUT (default 40s), on top of the
@@ -312,18 +313,19 @@ stage() {  # <stage-name>: breadcrumb for the parent's truncation banner
   [ -n "${FM_SESSION_START_STAGE_FILE:-}" ] || return 0
   printf '%s\n' "$1" > "$FM_SESSION_START_STAGE_FILE" 2>/dev/null || true
   # A new stage starts with no sub-stage recorded.
-  [ "$FM_SESSION_START_STAGE_FILE" = /dev/null ] || : > "$FM_SESSION_START_STAGE_FILE.sub" 2>/dev/null || true
+  [ -z "${FM_SESSION_START_SUBSTAGE_FILE:-}" ] || : > "$FM_SESSION_START_SUBSTAGE_FILE" 2>/dev/null || true
 }
 
 # substage <what is running>: the finer breadcrumb inside the current stage. A
 # stage such as bootstrap runs several slow children in turn, so the stage name
 # alone cannot say which one a truncated start was inside; the parent's banner
-# prints this line too. The file is FM_SESSION_START_STAGE_FILE.sub, which child
+# prints this line too. The file is FM_SESSION_START_SUBSTAGE_FILE, which child
 # scripts that inherit the variable (bin/fm-herdr-session-cleanup.sh) may also
-# write; every stage change clears it.
+# write; every stage change clears it. It is its own mktemp file, never a name
+# derived from the stage file's, so no other user can pre-create a link at it.
 substage() {
-  [ -n "${FM_SESSION_START_STAGE_FILE:-}" ] && [ "$FM_SESSION_START_STAGE_FILE" != /dev/null ] || return 0
-  printf '%s\n' "$1" > "$FM_SESSION_START_STAGE_FILE.sub" 2>/dev/null || true
+  [ -n "${FM_SESSION_START_SUBSTAGE_FILE:-}" ] || return 0
+  printf '%s\n' "$1" > "$FM_SESSION_START_SUBSTAGE_FILE" 2>/dev/null || true
 }
 
 # shellcheck source=bin/fm-timeout-lib.sh
@@ -344,23 +346,28 @@ if [ -z "${FM_SESSION_START_STAGE_FILE:-}" ]; then
     # is lost, so the child still runs bounded.
     SESSION_START_STAGE_FILE=/dev/null
   fi
+  SESSION_START_SUBSTAGE_FILE=$(mktemp "${TMPDIR:-/tmp}/fm-session-start-sub.XXXXXX" 2>/dev/null) || SESSION_START_SUBSTAGE_FILE=
   if [ "$REEMIT" -eq 1 ]; then
     if [ -n "$SESSION_SOURCE" ]; then
       fm_run_timed "$SESSION_START_BUDGET" \
         env FM_SESSION_START_STAGE_FILE="$SESSION_START_STAGE_FILE" \
+        FM_SESSION_START_SUBSTAGE_FILE="$SESSION_START_SUBSTAGE_FILE" \
         "$SCRIPT_DIR/fm-session-start.sh" --reemit --source "$SESSION_SOURCE"
     else
       fm_run_timed "$SESSION_START_BUDGET" \
         env FM_SESSION_START_STAGE_FILE="$SESSION_START_STAGE_FILE" \
+        FM_SESSION_START_SUBSTAGE_FILE="$SESSION_START_SUBSTAGE_FILE" \
         "$SCRIPT_DIR/fm-session-start.sh" --reemit
     fi
   elif [ -n "$SESSION_SOURCE" ]; then
     fm_run_timed "$SESSION_START_BUDGET" \
       env FM_SESSION_START_STAGE_FILE="$SESSION_START_STAGE_FILE" \
+        FM_SESSION_START_SUBSTAGE_FILE="$SESSION_START_SUBSTAGE_FILE" \
       "$SCRIPT_DIR/fm-session-start.sh" --source "$SESSION_SOURCE"
   else
     fm_run_timed "$SESSION_START_BUDGET" \
       env FM_SESSION_START_STAGE_FILE="$SESSION_START_STAGE_FILE" \
+        FM_SESSION_START_SUBSTAGE_FILE="$SESSION_START_SUBSTAGE_FILE" \
       "$SCRIPT_DIR/fm-session-start.sh"
   fi
   SESSION_START_RC=$?
@@ -372,8 +379,8 @@ if [ -z "${FM_SESSION_START_STAGE_FILE:-}" ]; then
     SESSION_START_LAST_STAGE=$(cat "$SESSION_START_STAGE_FILE" 2>/dev/null) || SESSION_START_LAST_STAGE=
     [ -n "$SESSION_START_LAST_STAGE" ] || SESSION_START_LAST_STAGE=unknown
     SESSION_START_LAST_SUBSTAGE=
-    if [ "$SESSION_START_STAGE_FILE" != /dev/null ]; then
-      SESSION_START_LAST_SUBSTAGE=$(cat "$SESSION_START_STAGE_FILE.sub" 2>/dev/null) || SESSION_START_LAST_SUBSTAGE=
+    if [ -n "$SESSION_START_SUBSTAGE_FILE" ]; then
+      SESSION_START_LAST_SUBSTAGE=$(cat "$SESSION_START_SUBSTAGE_FILE" 2>/dev/null) || SESSION_START_LAST_SUBSTAGE=
     fi
     SESSION_START_PENDING=$(
       printf '%s\n' "$SESSION_START_STAGES" | tr ' ' '\n' |
@@ -404,7 +411,7 @@ if [ -z "${FM_SESSION_START_STAGE_FILE:-}" ]; then
     fi
     printf '%s\n' "$BAR"
   fi
-  rm -f "$SESSION_START_STAGE_FILE" "$SESSION_START_STAGE_FILE.sub" 2>/dev/null || true
+  rm -f "$SESSION_START_STAGE_FILE" ${SESSION_START_SUBSTAGE_FILE:+"$SESSION_START_SUBSTAGE_FILE"} 2>/dev/null || true
   exit 0
 fi
 
@@ -945,8 +952,8 @@ else
     cleanup_rc=$?
     if fm_timed_out "$cleanup_rc"; then
       cleanup_step=
-      if [ -n "${FM_SESSION_START_STAGE_FILE:-}" ] && [ "$FM_SESSION_START_STAGE_FILE" != /dev/null ]; then
-        cleanup_step=$(cat "$FM_SESSION_START_STAGE_FILE.sub" 2>/dev/null) || cleanup_step=
+      if [ -n "${FM_SESSION_START_SUBSTAGE_FILE:-}" ]; then
+        cleanup_step=$(cat "$FM_SESSION_START_SUBSTAGE_FILE" 2>/dev/null) || cleanup_step=
       fi
       printf 'warning: herdr session-start projection cleanup: stopped at its %ss hard bound (%s); nothing it had not already proven stale was closed, and the rest is examined at the next session start\n' \
         "$HERDR_CLEANUP_TIMEOUT" "${cleanup_step:-no step recorded}"

@@ -378,7 +378,7 @@ SH
 chmod +x "$INTEGRATION_ROOT/bin/fm-lock.sh"
 cat > "$INTEGRATION_ROOT/bin/fm-herdr-session-cleanup.sh" <<'SH'
 #!/usr/bin/env bash
-printf 'herdr-session-cleanup: checking stalled-task in workspace w9\n' > "${FM_SESSION_START_STAGE_FILE:?}.sub"
+printf 'herdr-session-cleanup: checking stalled-task in workspace w9\n' > "${FM_SESSION_START_SUBSTAGE_FILE:?}"
 sleep 30
 SH
 chmod +x "$INTEGRATION_ROOT/bin/fm-herdr-session-cleanup.sh"
