@@ -1648,7 +1648,10 @@ _fm_status_latest_in_span() {  # <span-text> <start> <skip-first: 0|1>
   fi
   trimmed=${text%"${text##*[![:space:]]}"}
   [ -n "$trimmed" ] || return 1
-  tail=${text#"$trimmed"}
+  # Cut the tail by length: removing the trimmed text as a prefix pattern makes
+  # bash try every prefix length, which is quadratic and took six seconds on a
+  # 64 KiB span.
+  tail=${text:${#trimmed}}
   line=${trimmed##*"$nl"}
   case "$tail" in
     *"$nl"*)
