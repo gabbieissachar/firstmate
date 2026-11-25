@@ -1441,6 +1441,48 @@ EOF
   pass "herdr endpoint liveness is reported per task: alive, dead for exit 1, dead for any other probe status"
 }
 
+# The per-task endpoint reads run in concurrent batches, but the digest prints
+# each task's result under that task, in record order, whatever order they
+# finished in and however many run at once.
+test_endpoint_reads_print_in_record_order_at_any_concurrency() {
+  local rec root home fakebin out jobs order=''
+  rec=$(new_world endpoint-order)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  # make_fake_herdr knows one live pane; this world needs three, and one dead.
+  cat > "$fakebin/herdr" <<'SH'
+#!/usr/bin/env bash
+set -u
+if [ "${1:-}" = pane ] && [ "${2:-}" = get ]; then
+  case "${3:-}" in p-a|p-c|p-e) exit 0 ;; esac
+  exit 1
+fi
+exit 1
+SH
+  chmod +x "$fakebin/herdr"
+  printf 'window=sess:p-a\nkind=ship\nbackend=herdr\n' > "$home/state/task-a.meta"
+  printf 'window=sess:p-b\nkind=ship\nbackend=herdr\n' > "$home/state/task-b.meta"
+  printf 'window=sess:p-c\nkind=ship\nbackend=herdr\n' > "$home/state/task-c.meta"
+  printf 'kind=ship\nbackend=herdr\n' > "$home/state/task-d.meta"
+  printf 'window=sess:p-e\nkind=ship\nbackend=herdr\n' > "$home/state/task-e.meta"
+  for jobs in 1 2 8; do
+    out=$(FM_SESSION_START_ENDPOINT_JOBS=$jobs run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+    order=$(printf '%s\n' "$out" | awk '
+      /^--- task-[a-e] ---$/ { task = $2 }
+      /^endpoint: / && task != "" { sub(/ \(.*/, ""); print task " " $0; task = "" }
+    ')
+    [ "$order" = "task-a endpoint: alive
+task-b endpoint: dead
+task-c endpoint: alive
+task-d endpoint: unknown
+task-e endpoint: alive" ] || fail "with $jobs concurrent endpoint read(s) the digest did not show each task's own endpoint in record order: $order"
+  done
+  pass "endpoint reads print under their own task in record order at one, two, and eight concurrent reads"
+}
+
 # A live endpoint whose worker process runs outside its recorded worktree reads
 # healthy on every other surface, so the digest must name it and offer the
 # relaunch that puts it back, while a worker inside its worktree stays quiet.
@@ -3243,6 +3285,7 @@ test_status_tail_line_cap
 test_orphan_status_logs_are_printed
 test_endpoint_liveness_tmux
 test_endpoint_liveness_herdr
+test_endpoint_reads_print_in_record_order_at_any_concurrency
 test_worker_outside_its_worktree_is_named_in_the_digest
 test_endpoint_read_death_is_isolated_and_reported
 test_endpoint_read_hang_is_bounded_and_reported

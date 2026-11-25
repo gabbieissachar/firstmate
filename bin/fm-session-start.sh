@@ -724,7 +724,8 @@ session_start_endpoint_prefetch() {  # <dir>
   local dir=$1 meta id running=0
   for meta in "$STATE"/*.meta; do
     [ -f "$meta" ] || continue
-    id=$(basename "$meta" .meta)
+    id=${meta##*/}
+    id=${id%.meta}
     ( session_start_endpoint_block "$meta" "$id" > "$dir/$id.out" 2>&1 ) &
     running=$((running + 1))
     if [ "$running" -ge "$ENDPOINT_JOBS" ]; then
@@ -1180,7 +1181,8 @@ subsection "Orphan status logs (state/*.status without matching .meta)"
 ORPHAN_STATUS_FOUND=0
 for status in "$STATE"/*.status; do
   [ -f "$status" ] || continue
-  id=$(basename "$status" .status)
+  id=${status##*/}
+  id=${id%.status}
   [ -f "$STATE/$id.meta" ] && continue
   ORPHAN_STATUS_FOUND=1
   printf '\n--- %s ---\n' "$id"
