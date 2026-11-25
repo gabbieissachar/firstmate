@@ -349,18 +349,30 @@ divergence_is_redundant() { # <dir> <local-commit> <target-commit>
 # The meta file is the liveness signal; data/secondmates.md is only the fallback
 # for durable fields such as home= when an older/incomplete meta lacks them.
 # Output is pipe-delimited: id|home|window|meta-file.
+# One pass over each record with the shell's own loop: a record is a secondmate
+# when any line is exactly kind=secondmate, and its home and window are the last
+# home= and window= values, as the grep | tail -1 | cut -d= -f2- reads they
+# replace gave. A primary home carries a record per task, and the three greps
+# per record were a process start each on every session start.
 live_secondmate_meta_records() {
-  local state=$1 registry=${2:-} meta id home window
+  local state=$1 registry=${2:-} meta id home window line is_secondmate
   [ -d "$state" ] || return 0
   for meta in "$state"/*.meta; do
     [ -f "$meta" ] || continue
-    grep -q '^kind=secondmate$' "$meta" 2>/dev/null || continue
-    id=$(basename "$meta" .meta)
-    home=$(grep '^home=' "$meta" 2>/dev/null | tail -1 | cut -d= -f2- || true)
+    is_secondmate=0 home='' window=''
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        kind=secondmate) is_secondmate=1 ;;
+        home=*) home=${line#*=} ;;
+        window=*) window=${line#*=} ;;
+      esac
+    done 2>/dev/null < "$meta"
+    [ "$is_secondmate" -eq 1 ] || continue
+    id=${meta##*/}
+    id=${id%.meta}
     if [ -z "$home" ] && [ -n "$registry" ]; then
       home=$(secondmate_registry_field "$registry" "$id" home || true)
     fi
-    window=$(grep '^window=' "$meta" 2>/dev/null | tail -1 | cut -d= -f2- || true)
     printf '%s|%s|%s|%s\n' "$id" "$home" "$window" "$meta"
   done
 }

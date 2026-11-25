@@ -61,8 +61,9 @@
 #                       is alive also gets bin/fm-worker-cwd.sh's one-line
 #                       WORKER_OUTSIDE_WORKTREE diagnostic when its worker runs
 #                       outside its recorded worktree, under the same bound. The per-task reads
-#                       run serially, so with a wedged backend the stage's
-#                       ceiling is tasks x the per-read bound
+#                       run in concurrent batches of FM_SESSION_START_ENDPOINT_JOBS
+#                       (default 8) and print in record order, so with a wedged
+#                       backend the stage's ceiling is batches x the per-read bound
 #                       (FM_SESSION_START_ENDPOINT_TIMEOUT, default 10s) and
 #                       can itself reach the digest's runtime bound.
 #   7. network checks - the result of the deferred network stage started back at
@@ -202,7 +203,17 @@
 # that did not finish and the sections that were therefore never emitted, and
 # still exits 0. The child
 # records its progress in FM_SESSION_START_STAGE_FILE, which is also the flag
-# that tells a child it is the child - the parent never recurses.
+# that tells a child it is the child - the parent never recurses. A stage that
+# runs several slow children in turn also records the step it is in beside that
+# file (FM_SESSION_START_STAGE_FILE.sub, written by substage below and by
+# bin/fm-herdr-session-cleanup.sh), and the banner names it.
+# The stale Herdr projection sweep that opens the bootstrap stage runs under its
+# own hard bound, FM_HERDR_SESSION_CLEANUP_TIMEOUT (default 40s), on top of the
+# softer per-candidate budget its script owns; a stopped sweep is named in the
+# digest and never costs more than that bound.
+# The publication of the home summary runs detached beside the digest: nothing
+# in the digest reads it, it is atomic and bounded by its own timeout, and on a
+# large fleet it was the slowest single step.
 # Hosts without timeout, gtimeout, or perl use the shared pure-Bash watchdog, so
 # the digest never runs without the same hard bound and process-group cleanup.
 #
@@ -300,6 +311,19 @@ SESSION_START_STAGES='lock role bootstrap wake-queue supervision-instructions re
 stage() {  # <stage-name>: breadcrumb for the parent's truncation banner
   [ -n "${FM_SESSION_START_STAGE_FILE:-}" ] || return 0
   printf '%s\n' "$1" > "$FM_SESSION_START_STAGE_FILE" 2>/dev/null || true
+  # A new stage starts with no sub-stage recorded.
+  [ "$FM_SESSION_START_STAGE_FILE" = /dev/null ] || : > "$FM_SESSION_START_STAGE_FILE.sub" 2>/dev/null || true
+}
+
+# substage <what is running>: the finer breadcrumb inside the current stage. A
+# stage such as bootstrap runs several slow children in turn, so the stage name
+# alone cannot say which one a truncated start was inside; the parent's banner
+# prints this line too. The file is FM_SESSION_START_STAGE_FILE.sub, which child
+# scripts that inherit the variable (bin/fm-herdr-session-cleanup.sh) may also
+# write; every stage change clears it.
+substage() {
+  [ -n "${FM_SESSION_START_STAGE_FILE:-}" ] && [ "$FM_SESSION_START_STAGE_FILE" != /dev/null ] || return 0
+  printf '%s\n' "$1" > "$FM_SESSION_START_STAGE_FILE.sub" 2>/dev/null || true
 }
 
 # shellcheck source=bin/fm-timeout-lib.sh
@@ -347,6 +371,10 @@ if [ -z "${FM_SESSION_START_STAGE_FILE:-}" ]; then
   if [ "$SESSION_START_RC" -ne 0 ]; then
     SESSION_START_LAST_STAGE=$(cat "$SESSION_START_STAGE_FILE" 2>/dev/null) || SESSION_START_LAST_STAGE=
     [ -n "$SESSION_START_LAST_STAGE" ] || SESSION_START_LAST_STAGE=unknown
+    SESSION_START_LAST_SUBSTAGE=
+    if [ "$SESSION_START_STAGE_FILE" != /dev/null ]; then
+      SESSION_START_LAST_SUBSTAGE=$(cat "$SESSION_START_STAGE_FILE.sub" 2>/dev/null) || SESSION_START_LAST_SUBSTAGE=
+    fi
     SESSION_START_PENDING=$(
       printf '%s\n' "$SESSION_START_STAGES" | tr ' ' '\n' |
         awk -v from="$SESSION_START_LAST_STAGE" '$0 == from {seen = 1} seen' | tr '\n' ' '
@@ -361,6 +389,9 @@ if [ -z "${FM_SESSION_START_STAGE_FILE:-}" ]; then
     fi
     printf '●  It stopped during the "%s" stage, so everything above is COMPLETE\n' "$SESSION_START_LAST_STAGE"
     printf '●  only up to that point.\n'
+    if [ -n "$SESSION_START_LAST_SUBSTAGE" ]; then
+      printf '●  The step that was running: %s\n' "$SESSION_START_LAST_SUBSTAGE"
+    fi
     printf '●  RECONCILE these stages before acting on anything they would have shown:\n'
     printf '●    %s\n' "${SESSION_START_PENDING% }"
     printf '●  Rerun bin/fm-session-start.sh now to finish taking the helm. If it truncates\n'
@@ -373,7 +404,7 @@ if [ -z "${FM_SESSION_START_STAGE_FILE:-}" ]; then
     fi
     printf '%s\n' "$BAR"
   fi
-  rm -f "$SESSION_START_STAGE_FILE" 2>/dev/null || true
+  rm -f "$SESSION_START_STAGE_FILE" "$SESSION_START_STAGE_FILE.sub" 2>/dev/null || true
   exit 0
 fi
 
@@ -416,6 +447,12 @@ case "$QUEUED_LIMIT" in ''|*[!0-9]*|0) QUEUED_LIMIT=20 ;; esac
 # becomes that task's endpoint: error line instead of the digest's whole
 # runtime budget.
 ENDPOINT_TIMEOUT=${FM_SESSION_START_ENDPOINT_TIMEOUT:-10}
+# How many of those reads run at once. They are independent, each bounded by its
+# own timeout, and each is mostly waiting on a process start or a backend call,
+# so running them in batches turns tasks x read time into batches x read time.
+ENDPOINT_JOBS=${FM_SESSION_START_ENDPOINT_JOBS:-8}
+case "$ENDPOINT_JOBS" in ''|*[!0-9]*) ENDPOINT_JOBS=8 ;; esac
+[ "$ENDPOINT_JOBS" -gt 0 ] 2>/dev/null || ENDPOINT_JOBS=8
 case "$ENDPOINT_TIMEOUT" in ''|*[!0-9]*) ENDPOINT_TIMEOUT=10 ;; esac
 [ "$ENDPOINT_TIMEOUT" -gt 0 ] 2>/dev/null || ENDPOINT_TIMEOUT=10
 BACKLOG_FIELDS=blocked_by,hold_kind,hold_reason
@@ -584,17 +621,41 @@ print_backlog_compact() {
   fi
 }
 
+# A file's lines to stdout, one per line: cat for a file that ends in a newline
+# without starting a process per record (a primary prints one record per task).
+print_file_lines() {  # <file>
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\n' "$line"
+  done < "$1"
+}
+
 print_status_tail() {
   local status=$1 line
+  local -a ring
+  local count=0 slot i
   printf 'status tail (last %s line(s), each capped at %s characters, wake-EVENT history, not current state; full log: %s):\n' \
     "$STATUS_TAIL" "$FM_LINE_CAP_DEFAULT" "$status"
   # A crewmate writes its own status lines, so their length is unbounded: one
   # observed line ran 865 characters. Cap each one the way the wake digest's
   # OPEN DECISIONS section does; the lede carries the state word and the key,
   # and the full log path above reaches the rest.
-  while IFS= read -r line || [ -n "$line" ]; do
-    fm_cap_line "$line"
-  done < <(tail -n "$STATUS_TAIL" "$status")
+  # The last STATUS_TAIL lines, as tail -n prints them, kept in a ring so a long
+  # log is read once with no process started.
+  ring=()
+  if [ "$STATUS_TAIL" -gt 0 ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      ring[count % STATUS_TAIL]=$line
+      count=$((count + 1))
+    done < "$status"
+    slot=0
+    [ "$count" -le "$STATUS_TAIL" ] || slot=$((count % STATUS_TAIL))
+    i=0
+    while [ "$i" -lt "$STATUS_TAIL" ] && [ "$i" -lt "$count" ]; do
+      fm_cap_line "${ring[(slot + i) % STATUS_TAIL]}"
+      i=$((i + 1))
+    done
+  fi
 }
 
 # fm_session_start_endpoint_read <backend> <target> [expected-label]: ONE
@@ -612,6 +673,59 @@ fm_session_start_endpoint_read() {  # <backend> <target> [expected-label]
     . "$1"
     fm_backend_target_exists "$2" "$3" "$4"
   ' _ "$SCRIPT_DIR/fm-backend.sh" "$backend" "$target" "$label"
+}
+
+# The endpoint verdict of one work-under-way record, printed exactly as the
+# digest shows it: the endpoint line, and for a live endpoint the worker-cwd
+# diagnostic when its worker runs outside its worktree. Run once per task, in a
+# batch of concurrent children whose output the digest replays in record order.
+session_start_endpoint_block() {  # <meta-file> <task-id>
+  local meta=$1 id=$2 window target backend endpoint_rc worker_cwd_report
+  window=$(fm_meta_get "$meta" window)
+  target=$(fm_backend_target_of_meta "$meta")
+  if [ -n "$window" ]; then
+    backend=$(fm_backend_of_meta "$meta")
+    endpoint_rc=0
+    fm_session_start_endpoint_read "$backend" "${target:-$window}" "$(fm_worker_label_of_meta "$meta")" || endpoint_rc=$?
+    # Only the timeout owner's own statuses mean the read itself failed: 124 is
+    # the bound firing and >=128 is a signal death. Every other nonzero status
+    # is the probe's own verdict that the endpoint is gone.
+    if [ "$endpoint_rc" -eq 0 ]; then
+      printf 'endpoint: alive (backend=%s window=%s)\n' "$backend" "$window"
+      # A live endpoint whose worker runs outside its recorded worktree reads
+      # healthy everywhere else, so this is the only place recovery sees it.
+      # The check is bounded and crash-isolated like the endpoint read, and only
+      # reports; the relaunch it offers is never run from here.
+      worker_cwd_report=$(FM_STATE_OVERRIDE="$STATE" fm_run_timed "$ENDPOINT_TIMEOUT" \
+        "$SCRIPT_DIR/fm-worker-cwd.sh" "$id" 2>/dev/null) || worker_cwd_report=
+      [ -z "$worker_cwd_report" ] || printf '%s\n' "$worker_cwd_report"
+    elif [ "$endpoint_rc" -eq 124 ] || [ "$endpoint_rc" -ge 128 ]; then
+      printf 'endpoint: error (backend=%s window=%s - the endpoint read died or hit its %ss bound; the digest continued past it)\n' \
+        "$backend" "$window" "$ENDPOINT_TIMEOUT"
+    else
+      printf 'endpoint: dead (backend=%s window=%s)\n' "$backend" "$window"
+    fi
+  else
+    printf 'endpoint: unknown (no window recorded)\n'
+  fi
+}
+
+# Start every task's endpoint block before the digest prints them, at most
+# ENDPOINT_JOBS at a time, each into its own file under <dir>. Batches rather
+# than a sliding window keep this portable to the stock macOS Bash.
+session_start_endpoint_prefetch() {  # <dir>
+  local dir=$1 meta id running=0
+  for meta in "$STATE"/*.meta; do
+    [ -f "$meta" ] || continue
+    id=$(basename "$meta" .meta)
+    ( session_start_endpoint_block "$meta" "$id" > "$dir/$id.out" 2>&1 ) &
+    running=$((running + 1))
+    if [ "$running" -ge "$ENDPOINT_JOBS" ]; then
+      wait
+      running=0
+    fi
+  done
+  wait
 }
 
 hash_file_sha256() {
@@ -777,7 +891,13 @@ if [ "$READ_ONLY" -eq 0 ]; then
   # Publication is side-band and best-effort, so it can never change the
   # session-start result. A context re-emit is not another session start.
   if [ "$REEMIT" -eq 0 ] && [ "$REVIEW_ONLY" -eq 0 ]; then
-    "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
+    # The publication snapshots every task, which on a large fleet is the
+    # slowest single step of a start (tens of seconds), yet nothing in this
+    # digest reads its result: it is atomic, bounded by its own
+    # FM_HOME_SUMMARY_TIMEOUT, and a failure is only ever logged. So it runs
+    # detached beside the digest instead of in front of it, with every standard
+    # stream closed so the hook that reads this digest never waits on it.
+    ( "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort >/dev/null 2>&1 </dev/null & )
   fi
   # Every network call and the potentially slow inactive-outcome startup scan
   # are launched HERE, detached and bounded, so they run concurrently with the
@@ -813,8 +933,25 @@ elif [ "$REEMIT" -eq 1 ] || [ "$REVIEW_ONLY" -eq 1 ]; then
     FM_TASKS_AXI_COMPATIBLE="$TASKS_AXI_COMPATIBLE" \
     FM_TASKS_AXI_CHECK_REASON="$TASKS_AXI_CHECK_REASON" "$SCRIPT_DIR/fm-bootstrap.sh" 2>&1)
 else
+  # The stale Herdr projection sweep runs under a hard bound of its own (its
+  # script owns the softer per-candidate budget and what each bound skips), so a
+  # stalled Herdr call costs this digest FM_HERDR_SESSION_CLEANUP_TIMEOUT
+  # seconds, never the whole runtime bound. Where it was stopped is named.
+  HERDR_CLEANUP_TIMEOUT=${FM_HERDR_SESSION_CLEANUP_TIMEOUT:-40}
+  case "$HERDR_CLEANUP_TIMEOUT" in ''|*[!0-9]*|0) HERDR_CLEANUP_TIMEOUT=40 ;; esac
   BOOT_OUT=$(
-    "$SCRIPT_DIR/fm-herdr-session-cleanup.sh" 2>&1 || true
+    substage "herdr-session-cleanup"
+    fm_run_timed "$HERDR_CLEANUP_TIMEOUT" "$SCRIPT_DIR/fm-herdr-session-cleanup.sh" 2>&1
+    cleanup_rc=$?
+    if fm_timed_out "$cleanup_rc"; then
+      cleanup_step=
+      if [ -n "${FM_SESSION_START_STAGE_FILE:-}" ] && [ "$FM_SESSION_START_STAGE_FILE" != /dev/null ]; then
+        cleanup_step=$(cat "$FM_SESSION_START_STAGE_FILE.sub" 2>/dev/null) || cleanup_step=
+      fi
+      printf 'warning: herdr session-start projection cleanup: stopped at its %ss hard bound (%s); nothing it had not already proven stale was closed, and the rest is examined at the next session start\n' \
+        "$HERDR_CLEANUP_TIMEOUT" "${cleanup_step:-no step recorded}"
+    fi
+    substage "fm-bootstrap.sh"
     FM_BOOTSTRAP_NETWORK=skip FM_TASKS_AXI_COMPATIBLE="$TASKS_AXI_COMPATIBLE" \
       FM_TASKS_AXI_CHECK_REASON="$TASKS_AXI_CHECK_REASON" \
       "$SCRIPT_DIR/fm-bootstrap.sh" 2>&1
@@ -853,6 +990,7 @@ elif [ "$REVIEW_ONLY" -eq 1 ]; then
   [ -s "$STATE/.wake-queue" ] && QLEN=$(grep -c . "$STATE/.wake-queue" 2>/dev/null || printf '0')
   printf 'skipped (review-only posture) - %s record(s) stay queued and untouched; this home drains and handles no wakes.\n' "$QLEN"
 else
+  substage "fm-branch-outcome.sh seed-tail"
   FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-branch-outcome.sh" seed-tail >/dev/null 2>&1 || true
   # Pi supervision-branch recovery, locked path only: clear leases whose
   # supervising session died, and surface outcomes the branch stored durably
@@ -867,6 +1005,7 @@ else
       printf '%s\n' "$BRANCH_REPLAY_OUT"
     fi
   fi
+  substage "fm-wake-drain.sh"
   DRAIN_OUT=$("$SCRIPT_DIR/fm-wake-drain.sh" 2>&1)
   if [ -n "$DRAIN_OUT" ]; then
     printf '%s\n' "$DRAIN_OUT"
@@ -995,40 +1134,30 @@ else
 print_backlog_compact "$DATA/backlog.md" "data/backlog.md"
 
 subsection "Work under way (state/*.meta)"
+ENDPOINT_BLOCK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/fm-session-start-endpoints.XXXXXX" 2>/dev/null) || ENDPOINT_BLOCK_DIR=
+if [ -n "$ENDPOINT_BLOCK_DIR" ]; then
+  substage "endpoint reads"
+  session_start_endpoint_prefetch "$ENDPOINT_BLOCK_DIR"
+fi
 META_FOUND=0
 for meta in "$STATE"/*.meta; do
   [ -f "$meta" ] || continue
   META_FOUND=1
-  id=$(basename "$meta" .meta)
+  id=${meta##*/}
+  id=${id%.meta}
   printf '\n--- %s ---\n' "$id"
-  cat "$meta"
+  print_file_lines "$meta"
 
-  window=$(fm_meta_get "$meta" window)
-  target=$(fm_backend_target_of_meta "$meta")
-  if [ -n "$window" ]; then
-    backend=$(fm_backend_of_meta "$meta")
-    endpoint_rc=0
-    fm_session_start_endpoint_read "$backend" "${target:-$window}" "$(fm_worker_label_of_meta "$meta")" || endpoint_rc=$?
-    # Only the timeout owner's own statuses mean the read itself failed: 124 is
-    # the bound firing and >=128 is a signal death. Every other nonzero status
-    # is the probe's own verdict that the endpoint is gone.
-    if [ "$endpoint_rc" -eq 0 ]; then
-      printf 'endpoint: alive (backend=%s window=%s)\n' "$backend" "$window"
-      # A live endpoint whose worker runs outside its recorded worktree reads
-      # healthy everywhere else, so this is the only place recovery sees it.
-      # The check is bounded and crash-isolated like the endpoint read, and only
-      # reports; the relaunch it offers is never run from here.
-      worker_cwd_report=$(FM_STATE_OVERRIDE="$STATE" fm_run_timed "$ENDPOINT_TIMEOUT" \
-        "$SCRIPT_DIR/fm-worker-cwd.sh" "$id" 2>/dev/null) || worker_cwd_report=
-      [ -z "$worker_cwd_report" ] || printf '%s\n' "$worker_cwd_report"
-    elif [ "$endpoint_rc" -eq 124 ] || [ "$endpoint_rc" -ge 128 ]; then
-      printf 'endpoint: error (backend=%s window=%s - the endpoint read died or hit its %ss bound; the digest continued past it)\n' \
-        "$backend" "$window" "$ENDPOINT_TIMEOUT"
-    else
-      printf 'endpoint: dead (backend=%s window=%s)\n' "$backend" "$window"
-    fi
+  if [ -z "$ENDPOINT_BLOCK_DIR" ]; then
+    # No scratch directory for the concurrent reads: read this one in line.
+    session_start_endpoint_block "$meta" "$id"
+  # The block was computed by the prefetch above; a block whose child died
+  # leaves no file, and reads as the same error line a hit bound does.
+  elif fm_read_file_to endpoint_block "$ENDPOINT_BLOCK_DIR/$id.out" && [ -n "$endpoint_block" ]; then
+    printf '%s\n' "$endpoint_block"
   else
-    printf 'endpoint: unknown (no window recorded)\n'
+    printf 'endpoint: error (backend=%s window=%s - the endpoint read died or hit its %ss bound; the digest continued past it)\n' \
+      "$(fm_backend_of_meta "$meta")" "$(fm_meta_get "$meta" window)" "$ENDPOINT_TIMEOUT"
   fi
 
   status="$STATE/$id.status"

@@ -105,8 +105,19 @@ fm_worker_label_new() {
 }
 
 # fm_worker_label_meta_value <meta> <key>: the last value of <key>= in a record.
+# Read with the shell's own loop: this runs once per task record on every
+# session start and every journal check, and the awk it replaces was a process
+# start each time. A line counts when the text before its first = is the key
+# (a bare key line counts too, as awk's field test always allowed).
 fm_worker_label_meta_value() {
-  awk -F= -v key="$2" '$1 == key { sub(/^[^=]*=/, ""); value = $0 } END { if (value != "") print value }' "$1" 2>/dev/null
+  local line value=''
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "$2"=*) value=${line#*=} ;;
+      "$2") value=$line ;;
+    esac
+  done 2>/dev/null < "$1"
+  [ -z "$value" ] || printf '%s\n' "$value"
 }
 
 # fm_worker_label_of_meta <meta> [task-id]: the label the record was launched

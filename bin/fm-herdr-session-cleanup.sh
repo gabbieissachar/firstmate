@@ -21,6 +21,22 @@
 # The script never closes a workspace. It removes only the matching journal,
 # and only after the exact pane is confirmed gone. Every error warns and returns
 # success so session startup continues conservatively.
+#
+# TIME BUDGET. A sweep that must examine many projections used to have no
+# bound at all, and one stalled Herdr call or one slow candidate held session
+# start for minutes. Two bounds now apply, and both only ever skip:
+#   - FM_HERDR_SESSION_CLEANUP_BUDGET (whole seconds, default 20): once that
+#     much time has passed, no further candidate is started. Each unexamined
+#     candidate keeps its tab and its journal, is counted in one closing
+#     warning, and is examined again at the next session start.
+#   - FM_HERDR_SESSION_CLEANUP_TIMEOUT (whole seconds, default 40): bin/fm-
+#     session-start.sh runs this script under that hard bound, which only
+#     matters when a single Herdr call stalls. A stopped sweep has closed
+#     nothing it had not already proven stale and revalidated, because every
+#     close is the last step of its own candidate.
+# While it runs, the script records its current step in the session-start
+# breadcrumb (FM_SESSION_START_STAGE_FILE.sub when that variable names a file),
+# so a truncated start names the sub-stage that was running.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,6 +54,31 @@ fm_backend_source herdr
 
 fm_herdr_cleanup_warn() {
   printf 'warning: herdr session-start projection cleanup: %s\n' "$*" >&2
+}
+
+# Record the current step for bin/fm-session-start.sh's truncation banner. Only
+# a real breadcrumb file is written; a standalone run leaves nothing behind.
+fm_herdr_cleanup_substage() {
+  [ -n "${FM_SESSION_START_STAGE_FILE:-}" ] && [ "$FM_SESSION_START_STAGE_FILE" != /dev/null ] || return 0
+  printf 'herdr-session-cleanup: %s\n' "$*" > "$FM_SESSION_START_STAGE_FILE.sub" 2>/dev/null || true
+}
+
+FM_HERDR_CLEANUP_STARTED=
+FM_HERDR_CLEANUP_BUDGET=20
+FM_HERDR_CLEANUP_BUDGET_SKIPPED=0
+
+fm_herdr_cleanup_budget_init() {
+  FM_HERDR_CLEANUP_BUDGET=${FM_HERDR_SESSION_CLEANUP_BUDGET:-20}
+  case "$FM_HERDR_CLEANUP_BUDGET" in ''|*[!0-9]*|0) FM_HERDR_CLEANUP_BUDGET=20 ;; esac
+  FM_HERDR_CLEANUP_BUDGET_SKIPPED=0
+  fm_epoch_seconds_to FM_HERDR_CLEANUP_STARTED
+}
+
+# True while the sweep still has budget to start another candidate.
+fm_herdr_cleanup_budget_left() {
+  local now
+  fm_epoch_seconds_to now
+  [ $((now - FM_HERDR_CLEANUP_STARTED)) -lt "$FM_HERDR_CLEANUP_BUDGET" ]
 }
 
 fm_herdr_cleanup_title_token() { # <workspace-title>
@@ -62,12 +103,46 @@ fm_herdr_cleanup_home_identity() {
   (cd "$FM_HOME" 2>/dev/null && pwd -P)
 }
 
-fm_herdr_cleanup_journal_matches() { # <title> <session> <home-real>
-  local title=$1 session=$2 home_real=$3 journal id expected journal_home
-  [ -d "$STATE" ] && [ ! -L "$STATE" ] || return 1
+# Every journal paired with its projection token, one "<token> TAB <journal>"
+# line each, read with the shell's own loop (no subshell, no exec). A workspace
+# title can only match a journal whose token it carries, so the full journal
+# validation below runs for the journals sharing a token with the title, not
+# for every journal on every workspace. A journal whose token line is missing
+# or unreadable is simply not in the index; the validation would have rejected
+# it anyway, because it requires exactly one projection_id line.
+FM_HERDR_CLEANUP_TOKEN_INDEX=
+FM_HERDR_CLEANUP_TOKEN_INDEX_BUILT=0
+fm_herdr_cleanup_token_index_build() {
+  local journal line token
+  FM_HERDR_CLEANUP_TOKEN_INDEX=
+  FM_HERDR_CLEANUP_TOKEN_INDEX_BUILT=1
+  [ -d "$STATE" ] && [ ! -L "$STATE" ] || return 0
   for journal in "$STATE"/*"$FM_BACKEND_HERDR_PRESENTATION_JOURNAL_SUFFIX"; do
     [ -f "$journal" ] && [ ! -L "$journal" ] || continue
-    id=$(basename "$journal" "$FM_BACKEND_HERDR_PRESENTATION_JOURNAL_SUFFIX")
+    token=
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        projection_id=*) token=${line#projection_id=}; break ;;
+      esac
+    done 2>/dev/null < "$journal"
+    [ -n "$token" ] || continue
+    FM_HERDR_CLEANUP_TOKEN_INDEX="$FM_HERDR_CLEANUP_TOKEN_INDEX"$'\n'"$token"$'\t'"$journal"
+  done
+}
+
+# Validates the journals the current index pairs with the title's token. The
+# caller builds the index in its own shell first (this runs in a command
+# substitution, whose assignments would not survive).
+fm_herdr_cleanup_journal_matches() { # <title> <session> <home-real>
+  local title=$1 session=$2 home_real=$3 journal id expected journal_home token line
+  [ -d "$STATE" ] && [ ! -L "$STATE" ] || return 1
+  token=$(fm_herdr_cleanup_title_token "$title") || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] && [ "${line%%$'\t'*}" = "$token" ] || continue
+    journal=${line#*$'\t'}
+    [ -f "$journal" ] && [ ! -L "$journal" ] || continue
+    id=${journal##*/}
+    id=${id%"$FM_BACKEND_HERDR_PRESENTATION_JOURNAL_SUFFIX"}
     fm_task_id_creation_valid "$id" || continue
     fm_backend_herdr_projection_journal_snapshot "$journal" "$id" || continue
     if [ "$FM_BACKEND_HERDR_JOURNAL_VERSION" = 2 ]; then
@@ -80,11 +155,13 @@ fm_herdr_cleanup_journal_matches() { # <title> <session> <home-real>
       "$id" "$FM_BACKEND_HERDR_JOURNAL_PROJECTION_ID")
     [ "$expected" = "$title" ] || continue
     printf '%s\t%s\t%s\n' "$journal" "$id" "$FM_BACKEND_HERDR_JOURNAL_PROJECTION_ID"
-  done
+  done <<EOF
+$FM_HERDR_CLEANUP_TOKEN_INDEX
+EOF
 }
 
-fm_herdr_cleanup_unique_match() { # <title> <session> <home-real>
-  local title=$1 session=$2 home_real=$3 matches count record
+fm_herdr_cleanup_unique_match() { # <title> <session> <home-real> [cached]
+  local title=$1 session=$2 home_real=$3 cached=${4:-} matches count record line
   FM_HERDR_CLEANUP_JOURNAL=
   FM_HERDR_CLEANUP_ID=
   FM_HERDR_CLEANUP_TOKEN=
@@ -92,10 +169,22 @@ fm_herdr_cleanup_unique_match() { # <title> <session> <home-real>
   FM_HERDR_CLEANUP_BOUND_WORKSPACE=
   FM_HERDR_CLEANUP_BOUND_TAB=
   FM_HERDR_CLEANUP_BOUND_PANE=
+  # Revalidation and post-close proof read the journals fresh; only the first,
+  # pre-lock lookup of a candidate may reuse the index built for this sweep.
+  if [ "$cached" != cached ] || [ "$FM_HERDR_CLEANUP_TOKEN_INDEX_BUILT" != 1 ]; then
+    fm_herdr_cleanup_token_index_build
+  fi
   matches=$(fm_herdr_cleanup_journal_matches "$title" "$session" "$home_real") || return 1
-  count=$(printf '%s\n' "$matches" | awk 'NF { n++ } END { print n+0 }')
+  count=0
+  record=
+  while IFS= read -r line; do
+    [ -n "${line//[[:space:]]/}" ] || continue
+    count=$((count + 1))
+    [ -n "$record" ] || record=$line
+  done <<EOF
+$matches
+EOF
   [ "$count" -eq 1 ] || return 1
-  record=$(printf '%s\n' "$matches" | awk 'NF { print; exit }')
   FM_HERDR_CLEANUP_JOURNAL=${record%%$'\t'*}
   record=${record#*$'\t'}
   FM_HERDR_CLEANUP_ID=${record%%$'\t'*}
@@ -204,7 +293,9 @@ fm_herdr_cleanup_one() { # <session> <workspace> <title> <home-real>
   local version bound_workspace bound_tab bound_pane presentation_lock snapshot
   local tab pane state close_status=0
   token=$(fm_herdr_cleanup_title_token "$title") || return 0
-  if ! fm_herdr_cleanup_unique_match "$title" "$session" "$home_real"; then
+  # The index lookup is only a pre-filter: revalidation below reads the journals
+  # fresh before anything is closed.
+  if ! fm_herdr_cleanup_unique_match "$title" "$session" "$home_real" cached; then
     return 0
   fi
   journal=$FM_HERDR_CLEANUP_JOURNAL
@@ -214,6 +305,16 @@ fm_herdr_cleanup_one() { # <session> <workspace> <title> <home-real>
   bound_tab=$FM_HERDR_CLEANUP_BOUND_TAB
   bound_pane=$FM_HERDR_CLEANUP_BOUND_PANE
   [ "$FM_HERDR_CLEANUP_TOKEN" = "$token" ] || return 0
+  # A task that still has its record keeps its tab: the locked check below
+  # reaches the same verdict, so skip it before any lock or Herdr call is spent.
+  if [ -e "$STATE/$id.meta" ] || [ -L "$STATE/$id.meta" ]; then
+    return 0
+  fi
+  if ! fm_herdr_cleanup_budget_left; then
+    FM_HERDR_CLEANUP_BUDGET_SKIPPED=$((FM_HERDR_CLEANUP_BUDGET_SKIPPED + 1))
+    return 0
+  fi
+  fm_herdr_cleanup_substage "checking $id in workspace $workspace"
   task_lock="$STATE/.spawn-$id.lock"
   if ! fm_lock_try_acquire "$task_lock"; then
     fm_herdr_cleanup_warn "$id skipped because its task lock is busy"
@@ -308,7 +409,9 @@ fm_herdr_session_cleanup() {
     fm_herdr_cleanup_warn 'home identity is unreadable; preserving every candidate'
     return 0
   }
+  fm_herdr_cleanup_budget_init
   session=$(fm_backend_herdr_session)
+  fm_herdr_cleanup_substage "listing workspaces in session $session"
   list=$(fm_backend_herdr_cli "$session" workspace list 2>/dev/null) || {
     fm_herdr_cleanup_warn "session '$session' workspace discovery failed; preserving every candidate"
     return 0
@@ -328,6 +431,9 @@ fm_herdr_session_cleanup() {
     [ -n "$workspace" ] && [ -n "$title" ] || continue
     fm_herdr_cleanup_one "$session" "$workspace" "$title" "$home_real"
   done <<< "$candidates"
+  if [ "$FM_HERDR_CLEANUP_BUDGET_SKIPPED" -gt 0 ]; then
+    fm_herdr_cleanup_warn "skipped $FM_HERDR_CLEANUP_BUDGET_SKIPPED stale-looking workspace(s): the ${FM_HERDR_CLEANUP_BUDGET}s cleanup budget ran out; each keeps its tab and journal and is examined again at the next session start"
+  fi
   return 0
 }
 

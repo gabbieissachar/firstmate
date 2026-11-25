@@ -783,6 +783,17 @@ report_relaunch() {  # <id> <cause> <where>
   echo "BOOTSTRAP_INFO: secondmate $1 relaunched after $2 ($3)"
 }
 
+# True when some line of the record is exactly kind=secondmate: the verdict of
+# grep -q '^kind=secondmate$', read with the shell's own loop so a sweep over a
+# fleet's records starts no process per record.
+bootstrap_meta_is_secondmate() {  # <meta-file>
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ "$line" != kind=secondmate ] || return 0
+  done 2>/dev/null < "$1"
+  return 1
+}
+
 secondmate_liveness_sweep() {
   # Idempotent secondmate liveness guarantee at session start; the watcher's
   # secondmate_liveness_tick owns the same guarantee mid-session. The detailed
@@ -804,10 +815,11 @@ secondmate_liveness_sweep() {
   fi
   for meta in "$STATE"/*.meta; do
     [ -f "$meta" ] || continue
-    grep -q '^kind=secondmate$' "$meta" 2>/dev/null || continue
+    bootstrap_meta_is_secondmate "$meta" || continue
     # Identity for the timing record is read here, in the loop, so the per-meta
     # body below keeps its single-exit-per-outcome shape.
-    id=$(basename "$meta" .meta)
+    id=${meta##*/}
+    id=${id%.meta}
     remote_host=$(fm_meta_get "$meta" remote_host)
     label=$id
     [ -z "$remote_host" ] || label="$id@$remote_host"
@@ -1427,7 +1439,8 @@ backlog_record_reconcile() {
       echo "BACKLOG_RECONCILE: unsafe worker record refused: $FM_BACKLOG_TRANSITION_ERROR"
       return 2
     fi
-    id=$(basename "$meta" .meta)
+    id=${meta##*/}
+    id=${id%.meta}
     meta_lock=$(fm_meta_lock_path "$meta") || continue
     fm_lock_try_acquire "$meta_lock" || continue
     if [ -e "$STATE/$id.backlog-close" ] || [ -L "$STATE/$id.backlog-close" ]; then

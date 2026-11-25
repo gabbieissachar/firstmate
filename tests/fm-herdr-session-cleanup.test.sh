@@ -282,6 +282,49 @@ reset_fixture; : > "$FIXTURE_DIR/race"; assert_preserved "revalidation race"
 reset_fixture; printf '%s\n' "$TAB" > "$FIXTURE_DIR/active-tab"; assert_preserved "active target"
 reset_fixture; : > "$FIXTURE_DIR/focus-refuse"; assert_preserved "focus refusal"
 
+# A task that still has its record keeps its tab, and the sweep says so before
+# it spends a lock or a Herdr call on it.
+reset_fixture; : > "$FM_STATE_OVERRIDE/$ID.meta"
+fm_herdr_session_cleanup >/dev/null 2>&1
+[ ! -s "$LOCK_LOG" ] || fail "a live task's candidate took a lock: $(cat "$LOCK_LOG")"
+[ ! -s "$CLOSE_LOG" ] || fail "a live task's candidate was closed"
+pass "a candidate whose task record exists is skipped before any lock is taken"
+
+# The time budget only ever skips. The clock is injected: the first reading
+# starts the sweep and every later one is past the budget.
+real_epoch_seconds_to=$(declare -f fm_epoch_seconds_to | sed '1s/fm_epoch_seconds_to/real_fm_epoch_seconds_to/')
+eval "$real_epoch_seconds_to"
+fm_epoch_seconds_to() {
+  local reads
+  case "${FM_TEST_CLOCK:-real}" in
+    budget-spent)
+      reads=$(cat "$FIXTURE_DIR/clock-reads" 2>/dev/null || printf 0)
+      printf '%s' $((reads + 1)) > "$FIXTURE_DIR/clock-reads"
+      if [ "$reads" -eq 0 ]; then printf -v "$1" '%s' 100; else printf -v "$1" '%s' 500; fi
+      ;;
+    *) real_fm_epoch_seconds_to "$1" ;;
+  esac
+}
+reset_fixture
+FM_TEST_CLOCK=budget-spent FM_HERDR_SESSION_CLEANUP_BUDGET=20 fm_herdr_session_cleanup >/dev/null 2>"$FIXTURE_DIR/budget.err"
+[ -f "$FM_STATE_OVERRIDE/$ID.herdr-presentation" ] || fail "an out-of-budget sweep retired a journal"
+[ ! -s "$CLOSE_LOG" ] || fail "an out-of-budget sweep closed a pane"
+[ ! -s "$LOCK_LOG" ] || fail "an out-of-budget sweep took a lock"
+grep -F 'skipped 1 stale-looking workspace(s)' "$FIXTURE_DIR/budget.err" >/dev/null \
+  || fail "the out-of-budget sweep did not name what it skipped: $(cat "$FIXTURE_DIR/budget.err")"
+grep -F '20s cleanup budget' "$FIXTURE_DIR/budget.err" >/dev/null \
+  || fail "the out-of-budget warning did not name the budget: $(cat "$FIXTURE_DIR/budget.err")"
+pass "an exhausted time budget skips the remaining candidates and keeps their tabs and journals"
+FM_HERDR_SESSION_CLEANUP_BUDGET=20 fm_herdr_session_cleanup >/dev/null 2>&1
+[ ! -e "$FM_STATE_OVERRIDE/$ID.herdr-presentation" ] || fail "the next in-budget sweep did not finish what the skipped one left"
+[ "$(wc -l < "$CLOSE_LOG" | tr -d ' ')" = 1 ] || fail "the next in-budget sweep did not close the skipped candidate exactly once"
+pass "a candidate skipped for budget is cleaned by the next sweep"
+reset_fixture
+FM_TEST_CLOCK=budget-spent FM_HERDR_SESSION_CLEANUP_BUDGET=junk fm_herdr_session_cleanup >/dev/null 2>"$FIXTURE_DIR/budget.err"
+grep -F '20s cleanup budget' "$FIXTURE_DIR/budget.err" >/dev/null \
+  || fail "a malformed budget did not fall back to the default: $(cat "$FIXTURE_DIR/budget.err")"
+pass "a malformed budget falls back to the default instead of disabling the bound"
+
 INTEGRATION_ROOT="$TMP_ROOT/bootstrap-integration"
 mkdir -p "$INTEGRATION_ROOT/home/state" "$INTEGRATION_ROOT/home/data" "$INTEGRATION_ROOT/home/config"
 cp -R "$ROOT/bin" "$INTEGRATION_ROOT/bin"
@@ -325,5 +368,52 @@ FM_HOME="$INTEGRATION_ROOT/home" FM_ROOT_OVERRIDE="$INTEGRATION_ROOT" \
   || fail "read-only session start failed"
 [ ! -s "$TRACE" ] || fail "read-only session start ran stale projection cleanup"
 pass "session start runs cleanup only after acquiring its home lock"
+
+# A cleanup that stalls is stopped at its hard bound, and session start goes on
+# to bootstrap and names the step it was in.
+cat > "$INTEGRATION_ROOT/bin/fm-lock.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' 'lock acquired'
+SH
+chmod +x "$INTEGRATION_ROOT/bin/fm-lock.sh"
+cat > "$INTEGRATION_ROOT/bin/fm-herdr-session-cleanup.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'herdr-session-cleanup: checking stalled-task in workspace w9\n' > "${FM_SESSION_START_STAGE_FILE:?}.sub"
+sleep 30
+SH
+chmod +x "$INTEGRATION_ROOT/bin/fm-herdr-session-cleanup.sh"
+cat > "$INTEGRATION_ROOT/bin/fm-bootstrap.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' 'BOOTSTRAP-RAN'
+SH
+chmod +x "$INTEGRATION_ROOT/bin/fm-bootstrap.sh"
+STALL_OUT="$INTEGRATION_ROOT/stall.out"
+FM_HOME="$INTEGRATION_ROOT/home" FM_ROOT_OVERRIDE="$INTEGRATION_ROOT" FM_HERDR_SESSION_CLEANUP_TIMEOUT=2 \
+  "$INTEGRATION_ROOT/bin/fm-session-start.sh" > "$STALL_OUT" 2>&1 \
+  || fail "session start failed instead of stopping a stalled cleanup"
+grep -F 'stopped at its 2s hard bound (herdr-session-cleanup: checking stalled-task in workspace w9)' "$STALL_OUT" >/dev/null \
+  || fail "the stopped cleanup was not named with its step: $(grep -F 'cleanup' "$STALL_OUT")"
+grep -F 'BOOTSTRAP-RAN' "$STALL_OUT" >/dev/null || fail "bootstrap did not run after the cleanup was stopped"
+pass "a stalled cleanup is stopped at its hard bound, named, and bootstrap still runs"
+
+# A start truncated by its own runtime bound names the step that was running.
+cat > "$INTEGRATION_ROOT/bin/fm-herdr-session-cleanup.sh" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+cat > "$INTEGRATION_ROOT/bin/fm-bootstrap.sh" <<'SH'
+#!/usr/bin/env bash
+sleep 30
+SH
+BANNER_OUT="$INTEGRATION_ROOT/banner.out"
+FM_HOME="$INTEGRATION_ROOT/home" FM_ROOT_OVERRIDE="$INTEGRATION_ROOT" FM_SESSION_START_TIMEOUT=15 \
+  "$INTEGRATION_ROOT/bin/fm-session-start.sh" > "$BANNER_OUT" 2>&1 \
+  || fail "a truncated session start did not exit 0"
+grep -F 'STARTUP TRUNCATED - SESSION START HIT ITS 15s RUNTIME BOUND' "$BANNER_OUT" >/dev/null \
+  || fail "the runtime bound did not produce the truncation banner: $(tail -12 "$BANNER_OUT")"
+grep -F 'It stopped during the "bootstrap" stage' "$BANNER_OUT" >/dev/null || fail "the banner did not name the stage"
+grep -F 'The step that was running: fm-bootstrap.sh' "$BANNER_OUT" >/dev/null \
+  || fail "the banner did not name the sub-stage: $(tail -12 "$BANNER_OUT")"
+pass "a truncated start names the stage and the step inside it"
 
 printf 'all fm-herdr-session-cleanup tests passed\n'
