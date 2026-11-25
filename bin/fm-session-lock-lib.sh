@@ -67,6 +67,17 @@ fm_harness_path_name() {  # <path>
 #   ps -f -p PID  UID PID PPID TTY STIME COMMAND               (full argv)
 # A genuinely dead or inaccessible pid still fails both paths, so this widens
 # nothing: it only stops a supported platform from failing on ps syntax alone.
+# The verdict of basename -- <path> without the exec: trailing slashes dropped
+# (a lone slash stays), then the last component. The ancestry walk below asks
+# for it at every hop, and each exec is a tenth of a second or more on a loaded
+# host.
+_fm_sl_basename_to() {  # <output-variable> <path>
+  local path=$2
+  while [ "${path%/}" != "$path" ] && [ -n "${path%/}" ]; do path=${path%/}; done
+  [ "$path" = / ] || path=${path##*/}
+  printf -v "$1" '%s' "$path"
+}
+
 fm_ps_comm() {  # <pid> -> executable name or path
   local pid=$1 out
   out=$(ps -o comm= -p "$pid" 2>/dev/null) && [ -n "$out" ] && { printf '%s' "$out"; return 0; }
@@ -85,7 +96,9 @@ fm_ps_args() {  # <pid> -> full command line
 
 fm_ps_ppid() {  # <pid> -> parent pid
   local pid=$1 out
-  out=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ') && [ -n "$out" ] && { printf '%s' "$out"; return 0; }
+  out=$(ps -o ppid= -p "$pid" 2>/dev/null)
+  out=${out// /}
+  [ -n "$out" ] && { printf '%s' "$out"; return 0; }
   out=$(ps -f -p "$pid" 2>/dev/null | awk 'NR == 2 { print $3; exit }')
   [ -n "$out" ] || return 1
   printf '%s' "$out"
@@ -107,8 +120,8 @@ FM_HARNESS_IS_CLAUDE=0
 fm_harness_process_matches() {  # <comm> <args>
   local comm=$1 args=$2 base argv0 name
   FM_HARNESS_IS_CLAUDE=0
-  base=$(basename -- "$comm")
-  if printf '%s' "$base" | grep -qE "$FM_HARNESS_RE"; then
+  _fm_sl_basename_to base "$comm"
+  if [[ $base =~ $FM_HARNESS_RE ]]; then
     case "$base" in *claude*) FM_HARNESS_IS_CLAUDE=1 ;; esac
     return 0
   fi

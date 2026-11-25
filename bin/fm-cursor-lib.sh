@@ -274,7 +274,11 @@ fm_cursor_process_matches() {  # <comm> <args> [argv0]
   local comm=$1 argv0=${3:-} base
   [ -n "$comm" ] || [ -n "$argv0" ] || return 1
   argv0=${argv0:-$comm}
-  base=$(basename -- "$comm")
+  if declare -F _fm_sl_basename_to >/dev/null; then
+    _fm_sl_basename_to base "$comm"
+  else
+    base=$(basename -- "$comm")
+  fi
   base=${base#-}
   case "$base" in
     cursor-agent) return 0 ;;
