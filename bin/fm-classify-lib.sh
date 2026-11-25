@@ -787,6 +787,27 @@ _fm_key_at_note_head() {  # <status-line> -> raw slug
     *) return 1 ;;
   esac
 }
+# Every distinct slug of a complete "[key=<slug>]" token stated anywhere in a
+# status log, one per line, in no particular order (empty for an unreadable log
+# or one with no token). A cheap candidate scan: it over-includes tokens that
+# are only prose. One in-shell pass, where a grep, a sed, and a sort per log cost
+# three process starts each. A malformed token is skipped and the scan resumes
+# just after its opening, the way grep resumes inside a failed match, so a
+# well-formed token nested in a malformed one is still found.
+status_log_key_tokens() {  # <status-file>
+  local text rest slug out=''
+  _fm_read_file_to text "$1" 2>/dev/null || return 0
+  rest=$text
+  while :; do
+    case "$rest" in *'[key='*) ;; *) break ;; esac
+    rest=${rest#*'[key='}
+    case "$rest" in *']'*) ;; *) break ;; esac
+    slug=${rest%%']'*}
+    case "$slug" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
+    case $'\n'"$out" in *$'\n'"$slug"$'\n'*) ;; *) out="$out$slug"$'\n' ;; esac
+  done
+  printf '%s' "$out"
+}
 # 0 when a stated key slug is well-formed: nonempty, A-Za-z0-9._- only.
 _fm_decision_slug_ok() {  # <slug>
   case "$1" in
@@ -1818,9 +1839,9 @@ FM_STATUS_SNAPSHOT_EVENT_LINE=
 FM_STATUS_SNAPSHOT_EVENT_MTIME=
 FM_STATUS_SNAPSHOT_EVENT_ENDPOINT=
 # shellcheck disable=SC2034 # Output globals are consumed by sourcing drain scripts.
-status_snapshot_latest_event() {  # <status-file> <captured-endpoint> <captured-identity>
+status_snapshot_latest_event_read() {  # <status-file> <captured-endpoint> <captured-identity>
   local f=$1 endpoint=$2 expected_ident=$3 limit=65536 start length chunk line event_endpoint
-  local before_mtime after_mtime before_size after_size before_ident after_ident skip_first=0
+  local before_mtime before_size before_ident skip_first=0
   FM_STATUS_SNAPSHOT_EVENT_LINE=
   FM_STATUS_SNAPSHOT_EVENT_MTIME=
   FM_STATUS_SNAPSHOT_EVENT_ENDPOINT=
@@ -1846,19 +1867,37 @@ status_snapshot_latest_event() {  # <status-file> <captured-endpoint> <captured-
   case "$event_endpoint" in ''|*[!0-9]*) return 1 ;; esac
   [ -n "$line" ] || return 1
 
-  # Fresh on purpose: this read exists to catch a change made since the before
-  # read, so it must never be answered from an epoch.
-  _fm_status_read_all "$f" fresh || return 1
+  FM_STATUS_SNAPSHOT_EVENT_LINE=$line
+  FM_STATUS_SNAPSHOT_EVENT_MTIME=$before_mtime
+  FM_STATUS_SNAPSHOT_EVENT_ENDPOINT=$event_endpoint
+}
+
+# 0 when <status-file> still has the identity, the endpoint size, and the mtime
+# the matching status_snapshot_latest_event_read saw, as of the stat this call
+# reads: the open epoch's record, or a fresh stat when <fresh> is given.
+# A caller that answers it from an epoch must have opened that epoch AFTER the
+# content read it confirms, or a change between the two would go unseen.
+status_snapshot_event_unchanged() {  # <status-file> <captured-endpoint> <captured-identity> <before-mtime> [fresh]
+  local f=$1 endpoint=$2 expected_ident=$3 before_mtime=$4 after_mtime after_size after_ident
+  _fm_status_read_all "$f" ${5:+fresh} || return 1
   after_mtime=$_FM_STAT_MTIME after_size=${_FM_STAT_SIZE//[[:space:]]/} after_ident=$_FM_STAT_IDENTITY
   case "$after_mtime:$after_size" in *[!0-9:]*) return 1 ;; esac
   [ "$after_mtime" = "$before_mtime" ] \
     && [ "$after_size" -eq "$endpoint" ] \
-    && [ "$after_ident" = "$expected_ident" ] \
-    || return 1
+    && [ "$after_ident" = "$expected_ident" ]
+}
 
-  FM_STATUS_SNAPSHOT_EVENT_LINE=$line
-  FM_STATUS_SNAPSHOT_EVENT_MTIME=$before_mtime
-  FM_STATUS_SNAPSHOT_EVENT_ENDPOINT=$event_endpoint
+# shellcheck disable=SC2034 # Output globals are consumed by sourcing drain scripts.
+status_snapshot_latest_event() {  # <status-file> <captured-endpoint> <captured-identity>
+  status_snapshot_latest_event_read "$1" "$2" "$3" || return 1
+  # Fresh on purpose: this read exists to catch a change made since the before
+  # read, so it must never be answered from an epoch.
+  if ! status_snapshot_event_unchanged "$1" "$2" "$3" "$FM_STATUS_SNAPSHOT_EVENT_MTIME" fresh; then
+    FM_STATUS_SNAPSHOT_EVENT_LINE=
+    FM_STATUS_SNAPSHOT_EVENT_MTIME=
+    FM_STATUS_SNAPSHOT_EVENT_ENDPOINT=
+    return 1
+  fi
 }
 
 status_presentation_cursor_offset() {  # <status-file>

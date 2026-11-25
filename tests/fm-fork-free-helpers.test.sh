@@ -616,6 +616,35 @@ SH
   pass "a status stat epoch answers per-file reads from one batched stat, and fresh reads never use it"
 }
 
+test_status_log_key_tokens_match_grep_sed_sort() {
+  local script="$TMP_ROOT/key-tokens.sh" dir="$TMP_ROOT/key-tokens"
+  mkdir -p "$dir"
+  printf 'needs-decision [key=one]: q\nresolved [key=one]: a\n' > "$dir/1.status"
+  printf 'x [key=a][key=b] [key=a.b-c_d] [key=UPPER9]\n' > "$dir/2.status"
+  printf 'bad [key=[key=nested]: still found\n' > "$dir/3.status"
+  printf '[key=a b] [key=] [key=ok\n[key=later]' > "$dir/4.status"
+  printf '' > "$dir/5.status"
+  printf 'no tokens here, only [key and key=x and [key=]\n' > "$dir/6.status"
+  printf 'crlf [key=crlf]\r\nnext [key=next]\r\n' > "$dir/7.status"
+  printf 'high \xc3\xa9 [key=caf\xc3\xa9] [key=plain]\n' > "$dir/8.status"
+  printf '[key=first]\n[key=second]\n[key=first]\n' > "$dir/9.status"
+  printf 'tab\t[key=tabbed]\there [key=x]y]\n' > "$dir/10.status"
+  printf '[key=a]]][key=b]\n[key=c\n]\n[key=d]\n' > "$dir/11.status"
+  cat > "$script" <<'SH'
+. "$1/bin/fm-classify-lib.sh"
+d=$2
+for n in 1 2 3 4 5 6 7 8 9 10 11; do
+  want=$(grep -o '\[key=[A-Za-z0-9._-]*\]' "$d/$n.status" 2>/dev/null | sed 's/^\[key=//; s/\]$//' | LC_ALL=C sort -u | sed '/^$/d')
+  got=$(status_log_key_tokens "$d/$n.status" | LC_ALL=C sort -u | sed '/^$/d')
+  [ "$want" = "$got" ] || printf 'status %s: grep pipeline %q, helper %q\n' "$n" "$want" "$got"
+done
+[ -z "$(status_log_key_tokens "$d/missing.status")" ] || printf 'a missing log produced tokens\n'
+exit 0
+SH
+  run_everywhere "status log key tokens" "$script" "$dir"
+  pass "the status log key token scan finds exactly the tokens the grep, sed, and sort pipeline found"
+}
+
 if [ -n "${FM_TEST_ONLY:-}" ]; then
   "$FM_TEST_ONLY"
 else
@@ -633,5 +662,6 @@ else
     test_status_span_and_latest_line_match_the_perl_readers \
     test_herdr_journal_and_label_readers_match_commands \
     test_driver_report_stamp_matches_awk \
-    test_status_stat_epoch_batches_reads_and_fresh_reads_bypass_it
+    test_status_stat_epoch_batches_reads_and_fresh_reads_bypass_it \
+    test_status_log_key_tokens_match_grep_sed_sort
 fi

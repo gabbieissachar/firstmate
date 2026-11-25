@@ -437,6 +437,8 @@ EOF
 print_status_outcome_backstop_section() {  # <task-and-endpoint-snapshot>
   local snapshot=$1 task endpoint ident event event_endpoint line verb key receipt store lock ready
   local output='' used=0 shown=0 omitted=0 bytes item_bytes=220 global_bytes=4000 rc=0
+  local -a p_file p_task p_endpoint p_ident p_receipt p_event p_eend p_mtime
+  local count=0 i
   [ "$ACTOR" = main ] || return 0
 
   store="$STATE/branch-outcomes.jsonl"
@@ -465,16 +467,39 @@ print_status_outcome_backstop_section() {  # <task-and-endpoint-snapshot>
   fi
 
   STATUS_OUTCOME_BACKSTOP_ACKNOWLEDGED=
-  # One batched stat answers every per-task read below (see "status stat epochs"
-  # in fm-classify-lib.sh); status_snapshot_latest_event's after-read stays fresh.
+  p_file=(); p_task=(); p_endpoint=(); p_ident=(); p_receipt=(); p_event=(); p_eend=(); p_mtime=()
+  # One batched stat answers every per-task read in the first pass (see "status
+  # stat epochs" in fm-classify-lib.sh). What confirms each newest event is still
+  # the file the pass read - one stat per task before - is one fresh batched stat
+  # now, opened after the last content read, so every task is still checked
+  # against a stat made after its own read.
   _fm_stat_epoch_begin_state "$STATE"
   while IFS=$'\t' read -r task endpoint ident; do
     [ -n "$task" ] || continue
     receipt=$(status_outcome_backstop_cursor_offset "$STATE/$task.status") || { rc=1; break; }
     [ "$receipt" -lt "$endpoint" ] || continue
-    status_snapshot_latest_event "$STATE/$task.status" "$endpoint" "$ident" || continue
-    event=$FM_STATUS_SNAPSHOT_EVENT_LINE
-    event_endpoint=$FM_STATUS_SNAPSHOT_EVENT_ENDPOINT
+    status_snapshot_latest_event_read "$STATE/$task.status" "$endpoint" "$ident" || continue
+    p_file[count]="$STATE/$task.status"
+    p_task[count]=$task
+    p_endpoint[count]=$endpoint
+    p_ident[count]=$ident
+    p_receipt[count]=$receipt
+    p_event[count]=$FM_STATUS_SNAPSHOT_EVENT_LINE
+    p_eend[count]=$FM_STATUS_SNAPSHOT_EVENT_ENDPOINT
+    p_mtime[count]=$FM_STATUS_SNAPSHOT_EVENT_MTIME
+    count=$((count + 1))
+  done <<EOF
+$snapshot
+EOF
+  if [ "$rc" -eq 0 ] && [ "$count" -gt 0 ]; then
+    _fm_stat_epoch_begin "${p_file[@]}"
+  else
+    count=0
+  fi
+  for ((i = 0; i < count; i++)); do
+    task=${p_task[i]} endpoint=${p_endpoint[i]} ident=${p_ident[i]} receipt=${p_receipt[i]}
+    event=${p_event[i]} event_endpoint=${p_eend[i]}
+    status_snapshot_event_unchanged "${p_file[i]}" "$endpoint" "$ident" "${p_mtime[i]}" || continue
     [ "$receipt" -lt "$event_endpoint" ] || continue
     status_is_captain_relevant "$event" || continue
     verb=$(status_line_verb "$event")
@@ -514,9 +539,7 @@ print_status_outcome_backstop_section() {  # <task-and-endpoint-snapshot>
 "
     used=$((used + bytes))
     shown=$((shown + 1))
-  done <<EOF
-$snapshot
-EOF
+  done
   _fm_stat_epoch_end
 
   if [ -e "$store" ] || [ -L "$store" ]; then fm_lock_release "$lock"; fi

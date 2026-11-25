@@ -2121,13 +2121,10 @@ open_task_ids() {
   '
 }
 
-# Every key token stated anywhere in a status log. A cheap candidate scan: it
-# over-includes tokens that are only prose, and status_key_closing_verb below is
-# what actually decides what the stream says about a key.
-status_log_key_tokens() {  # <status-file>
-  grep -o '\[key=[A-Za-z0-9._-]*\]' "$1" 2>/dev/null |
-    sed 's/^\[key=//; s/\]$//' | LC_ALL=C sort -u
-}
+# The candidate keys of a status log come from status_log_key_tokens
+# (fm-classify-lib.sh), which over-includes tokens that are only prose;
+# status_key_closing_verb below is what actually decides what the stream says
+# about a key.
 
 list_has_line() {  # <newline-separated-list> <value>
   case $'\n'"$1"$'\n' in
@@ -2154,7 +2151,7 @@ command_diverged() {
   resolve=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
   for f in "$STATE"/*.status; do
     [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || continue
-    origin=$(basename "$f"); origin=${origin%.status}
+    origin=${f##*/}; origin=${origin%.status}
     tokens=$(status_log_key_tokens "$f")
     [ -n "$tokens" ] || continue
     while IFS= read -r id; do
