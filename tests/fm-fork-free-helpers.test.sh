@@ -275,6 +275,333 @@ SH
   pass "status identity and size come from one stat read and match the single helpers"
 }
 
+test_file_read_helper_matches_cat_capture() {
+  local script="$TMP_ROOT/readfile.sh" alone="$TMP_ROOT/readfile-alone.sh" cases="$TMP_ROOT/readfile-cases"
+  mkdir -p "$cases/dir"
+  printf 'one\n' > "$cases/one"
+  printf 'no newline' > "$cases/nonl"
+  printf 'a\n\n\n' > "$cases/trailing"
+  printf '\n\nlead' > "$cases/leading"
+  : > "$cases/empty"
+  printf 'crlf\r\n' > "$cases/crlf"
+  printf 'ab\0cd\n' > "$cases/nul"
+  printf 'tab\there  \n' > "$cases/tabs"
+  printf -- '-dash\n' > "$cases/-dash"
+  printf 'locked\n' > "$cases/unreadable"
+  chmod 000 "$cases/unreadable"
+  cat > "$script" <<'SH'
+. "$1/bin/fm-wake-lib.sh"
+. "$1/bin/fm-classify-lib.sh"
+{
+for f in "$2"/one "$2"/nonl "$2"/trailing "$2"/leading "$2"/empty "$2"/crlf "$2"/nul "$2"/tabs "$2"/-dash \
+  "$2"/unreadable "$2"/dir "$2"/missing; do
+  want=$(LC_ALL=C command cat "$f" 2>/dev/null); wrc=$?
+  got=stale; fm_read_file_to got "$f"; grc=$?
+  [ "$wrc" = "$grc" ] && [ "$want" = "$got" ] \
+    || printf 'fm_read_file_to %s: rc %s/%s text %q/%q\n' "${f##*/}" "$wrc" "$grc" "$want" "$got"
+  got=stale; _fm_read_file_to got "$f"; grc=$?
+  [ "$wrc" = "$grc" ] && [ "$want" = "$got" ] \
+    || printf '_fm_read_file_to %s: rc %s/%s text %q/%q\n' "${f##*/}" "$wrc" "$grc" "$want" "$got"
+done
+} 2>/dev/null
+SH
+  # The classifier alone (no wake library loaded) keeps the original cat.
+  cat > "$alone" <<'SH'
+. "$1/bin/fm-classify-lib.sh"
+command -v fm_read_file_to >/dev/null 2>&1 && printf 'wake library leaked into the classifier-only shell\n'
+{
+for f in "$2"/one "$2"/trailing "$2"/nul "$2"/unreadable "$2"/missing; do
+  want=$(LC_ALL=C command cat "$f" 2>/dev/null); wrc=$?
+  got=stale; _fm_read_file_to got "$f"; grc=$?
+  [ "$wrc" = "$grc" ] && [ "$want" = "$got" ] \
+    || printf 'classifier-only _fm_read_file_to %s: rc %s/%s text %q/%q\n' "${f##*/}" "$wrc" "$grc" "$want" "$got"
+done
+} 2>/dev/null
+SH
+  run_everywhere "file read helper" "$script" "$cases"
+  run_everywhere "file read helper (classifier alone)" "$alone" "$cases"
+  chmod 600 "$cases/unreadable"
+  pass "fm_read_file_to captures a file exactly as cat did, in the wake library and the classifier alone"
+}
+
+test_lock_owner_helpers_match_readlink() {
+  local script="$TMP_ROOT/lockowner.sh" shim="$TMP_ROOT/readlink-shim" log="$TMP_ROOT/readlink.log" dir="$TMP_ROOT/lockowner"
+  mkdir -p "$shim" "$dir"
+  cat > "$shim/readlink" <<SH
+#!/bin/sh
+printf 'readlink\n' >> "$log"
+exec $(command -v readlink) "\$@"
+SH
+  chmod +x "$shim/readlink"
+  cat > "$script" <<'SH'
+. "$1/bin/fm-wake-lib.sh"
+d=$(mktemp -d "$2/run.XXXXXX") shim=$3 log=$4
+ref_points() { local a; a=$(readlink "$1" 2>/dev/null) || return 1; [ "$a" = "$2" ]; }
+ref_owner() {
+  local owner; owner=$(readlink "$1" 2>/dev/null) || return 1
+  [ -n "$owner" ] || return 1
+  case "$owner" in /*) printf '%s\n' "$owner" ;; *) printf '%s/%s\n' "$(dirname "$1")" "$owner" ;; esac
+}
+check() {  # <label> <lock> <owner-candidate>
+  local want got wrc grc
+  ref_points "$2" "$3"; wrc=$?
+  fm_lock_points_to_owner "$2" "$3"; grc=$?
+  [ "$wrc" = "$grc" ] || printf '%s: points_to_owner %s, readlink compare %s\n' "$1" "$grc" "$wrc"
+  want=$(ref_owner "$2"); wrc=$?
+  got=$(fm_lock_link_owner "$2"); grc=$?
+  [ "$wrc" = "$grc" ] && [ "$want" = "$got" ] || printf '%s: link_owner rc %s/%s text %q/%q\n' "$1" "$wrc" "$grc" "$want" "$got"
+}
+cd "$d" || exit 1
+mkdir -p "$d/state"
+lock=$d/state/.a.lock owner=$d/state/.a.lock.owner.AbC123
+mkdir "$owner"; ln -s "$owner" "$lock"
+check "live lock" "$lock" "$owner"
+mkdir "$d/state/.a.lock.owner.Other1"
+check "other owner directory" "$lock" "$d/state/.a.lock.owner.Other1"
+check "text that names no directory" "$lock" "$d/state/.a.lock.owner.Gone99"
+: > "$log"
+PATH="$shim:$PATH" fm_lock_points_to_owner "$lock" "$owner" || printf 'live lock not recognized under the shim\n'
+PATH="$shim:$PATH" fm_lock_link_owner "$lock" >/dev/null || printf 'live owner not found under the shim\n'
+[ ! -s "$log" ] || printf 'a live lock still ran readlink %s time(s)\n' "$(grep -c . "$log")"
+lock2=$d/state/.b.lock owner2=$d/state/.b.lock.owner.Zz9
+mkdir "$owner2"; ln -s "$owner2" "$lock2"; rmdir "$owner2"
+check "dangling lock" "$lock2" "$owner2"
+mkdir "$d/state/.c.lock"
+check "lock that is a plain directory" "$d/state/.c.lock" "$d/state/.c.lock.owner.X"
+check "missing lock" "$d/state/.nope.lock" "$d/state/.nope.lock.owner.X"
+foreign=$d/state/foreign; mkdir "$foreign"; ln -s "$foreign" "$d/state/.f.lock"
+check "link to a directory that is not an owner" "$d/state/.f.lock" "$foreign"
+# A relative link names the same directory: the owner helper reads it as before,
+# and the file test (not the link text) now answers points_to_owner.
+mkdir "$d/state/.r.lock.owner.Rel1"; ln -s ".r.lock.owner.Rel1" "$d/state/.r.lock"
+want=$(ref_owner "$d/state/.r.lock"); got=$(fm_lock_link_owner "$d/state/.r.lock")
+[ "$want" = "$got" ] || printf 'relative link owner %q, want %q\n' "$got" "$want"
+fm_lock_points_to_owner "$d/state/.r.lock" "$d/state/.r.lock.owner.Rel1" || printf 'relative link not recognized as its owner\n'
+SH
+  run_everywhere "lock owner helpers" "$script" "$dir" "$shim" "$log"
+  pass "lock owner helpers answer like readlink without starting it for a live lock"
+}
+
+test_backlog_path_helpers_match_perl_and_byte_validator() {
+  local script="$TMP_ROOT/backlog-paths.sh"
+  cat > "$script" <<'SH'
+. "$1/bin/fm-backlog-transition-lib.sh"
+T=$(mktemp -d "${TMPDIR:-/tmp}/canon.XXXXXX") || exit 1
+cd "$T" || exit 1
+mkdir -p d "sp ace" real/sub
+: > d/f; : > "sp ace/g y"
+ln -s d ln1; ln -s d/f ln2; ln -s nowhere ln3; ln -s real/sub ln4; ln -s ../d/f real/rel
+for c in d d/ d/f d/f/ d/missing missing/x ln1 ln1/ ln1/f ln2 ln3 ln4 ln4/.. ln4/../sub d/../d/f ./d/f d/. d/.. . .. / \
+  /tmp "" d//f "sp ace/g y" "sp ace" ln1/missing real/rel "$T/d/f" "$T/ln1" "$T/ln2" "$T/nope" "$T" /etc/hosts /etc/missing-x; do
+  want=$(LC_ALL=C perl -MCwd=realpath -e 'my $r = realpath($ARGV[0]); exit 1 unless defined $r; print $r;' "$c" 2>/dev/null); wrc=$?
+  got=$(fm_backlog_canonical_existing "$c"); grc=$?
+  [ "$want" = "$got" ] && [ "$wrc" = "$grc" ] || printf 'canonical %q: perl rc %s %q, helper rc %s %q\n' "$c" "$wrc" "$want" "$grc" "$got"
+done
+for b in $(seq 1 255); do
+  s=$(printf "\\x$(printf %02x "$b")x")
+  for nl in 0 1; do
+    old=$(fm_backlog_bytes_of_string "$s"); fm_backlog_control_bytes_valid "$nl" "$old"; orc=$?
+    fm_backlog_text_control_free "$nl" "$s"; nrc=$?
+    [ "$orc" = "$nrc" ] || printf 'control byte %d (newline allowed %s): bytes test %s, text test %s\n' "$b" "$nl" "$orc" "$nrc"
+  done
+done
+SH
+  run_everywhere "backlog path helpers" "$script"
+  pass "fm_backlog_canonical_existing and fm_backlog_text_control_free match perl realpath and the byte-value validator"
+}
+
+test_status_span_and_latest_line_match_the_perl_readers() {
+  local script="$TMP_ROOT/spans.sh" gen="$TMP_ROOT/latest-gen.pl" dir="$TMP_ROOT/spans"
+  mkdir -p "$dir"
+  cat > "$gen" <<'PL'
+# one case per line: skip start hex(text) expected_end hex(expected_line)
+srand(7);
+my @alpha = ("a","b"," ","\t","\r","\n","\n","\f","\x0b","x","\xa0","\xc3","\x85");
+for my $n (1..1500) {
+  my $text = join("", map { $alpha[int(rand(@alpha))] } 1..int(rand(14)));
+  my $skip = int(rand(2));
+  my $start = int(rand(5)) * 7;
+  open my $file, "<", \$text or die; binmode $file;
+  scalar(<$file>) if $skip;
+  my ($latest, $end);
+  while (defined(my $line = <$file>)) {
+    next unless $line =~ /[^\s]/;
+    $line =~ s/[\r\n]+\z//;
+    ($latest, $end) = ($line, $start + tell($file));
+  }
+  my $hex = unpack("H*", $text);
+  if (defined $end) { print "$skip $start ${hex}x $end ", unpack("H*", $latest), "x\n"; }
+  else { print "$skip $start ${hex}x NONE -\n"; }
+}
+PL
+  cat > "$script" <<'SH'
+. "$1/bin/fm-classify-lib.sh"
+gen=$2 d=$(mktemp -d "$3/run.XXXXXX")
+unhex() { local h=${1%x} out='' i; for ((i = 0; i < ${#h}; i += 2)); do out+="\\x${h:i:2}"; done; printf -v "$2" '%s' ''; [ -z "$out" ] || printf -v "$2" "$out"; }
+tohex() { local LC_ALL=C s=$1 out='' i c; for ((i = 0; i < ${#s}; i++)); do printf -v c '%d' "'${s:i:1}"; printf -v c '%02x' $((c & 255)); out+=$c; done; printf '%s' "$out"; }
+while read -r skip start hex end linehex; do
+  unhex "$hex" text
+  if _fm_status_latest_in_span "$text" "$start" "$skip"; then
+    got="$_FM_SPAN_LATEST_END $(tohex "$_FM_SPAN_LATEST_LINE")x"
+  else
+    got="NONE -"
+  fi
+  [ "$got" = "$end $linehex" ] || printf 'latest line skip=%s start=%s text=%s: got [%s] want [%s]\n' "$skip" "$start" "$hex" "$got" "$end $linehex"
+done < <(perl "$gen")
+# Native span reads against the perl span reader.
+f=$d/log.status
+printf 'first line\nsecond line\n\nthird, no newline' > "$f"
+size=$(LC_ALL=C wc -c < "$f" | tr -d ' ')
+for start in 0 1 5 11 12 30; do
+  for length in 1 3 11 $((size - start)); do
+    [ "$length" -ge 1 ] && [ $((start + length)) -le "$size" ] || continue
+    want=$(_fm_status_read_span "$f" "$start" "$length" | od -An -c)
+    _fm_status_span_to got "$f" "$start" "$length" "$size" || { printf 'span %s+%s refused\n' "$start" "$length"; continue; }
+    [ "$(printf '%s' "$got" | od -An -c)" = "$want" ] || printf 'span %s+%s differs from the perl reader\n' "$start" "$length"
+  done
+done
+# A span that runs past the file fails, as the perl reader does.
+_fm_status_span_to got "$f" 0 $((size + 5)) "$((size + 5))" && printf 'span past the end succeeded\n'
+# A file holding a NUL never reads natively: the read comes back short, so the
+# perl reader answers and the offsets stay byte offsets.
+printf 'ab\0cd\nxy\n' > "$d/nul.status"
+nsize=$(LC_ALL=C wc -c < "$d/nul.status" | tr -d ' ')
+want=$(_fm_status_read_span "$d/nul.status" 3 4 | od -An -c)
+_fm_status_span_to got "$d/nul.status" 3 4 "$nsize" || printf 'NUL file span refused\n'
+[ "$(printf '%s' "$got" | od -An -c)" = "$want" ] || printf 'NUL file span shifted off its byte offsets\n'
+# A symlink is refused, as O_NOFOLLOW does.
+ln -s "$f" "$d/link.status"
+_fm_status_span_to got "$d/link.status" 0 3 "$size" && printf 'symlinked status log was read\n'
+# An injected reader keeps winning.
+reader=$d/reader.sh
+printf '#!/usr/bin/env bash\nprintf INJECTED\n' > "$reader"; chmod +x "$reader"
+FM_STATUS_SPAN_READER=$reader _fm_status_span_to got "$f" 0 3 "$size"
+[ "$got" = INJECTED ] || printf 'injected span reader was bypassed: %q\n' "$got"
+SH
+  run_everywhere "status span helpers" "$script" "$gen" "$dir"
+  pass "status span reads and latest-line parsing match the perl readers byte for byte"
+}
+
+test_herdr_journal_and_label_readers_match_commands() {
+  local script="$TMP_ROOT/journal-fields.sh" dir="$TMP_ROOT/journal-fields"
+  mkdir -p "$dir"
+  printf 'version=2\ntask_id=t1\nprojection_id=AbCdEfGhIjKlMnOpQrStUv\nhome=/h\nsession=s\nlabel=a=b=c\nlabel=again\nempty=\nspaced=x y \n' > "$dir/j2"
+  printf 'version=1\ntask_id=t1\nprojection_id=AbCdEfGhIjKlMnOpQrStUv' > "$dir/j1-no-newline"
+  : > "$dir/empty"
+  printf 'worker_label=first\nworker_label=on-last\nother=1\n' > "$dir/m1.meta"
+  printf 'worker_label\nx=1\n' > "$dir/m2.meta"
+  printf 'worker_label=\nworker_label=z\n' > "$dir/m3.meta"
+  printf 'worker_label=a=b\r\n' > "$dir/m4.meta"
+  cat > "$script" <<'SH'
+. "$1/bin/fm-backend.sh"
+fm_backend_source herdr >/dev/null 2>&1
+. "$1/bin/fm-worker-label-lib.sh"
+d=$2
+{
+for j in j2 j1-no-newline empty missing; do
+  for key in version task_id projection_id label empty spaced absent home; do
+    count=$(grep -c "^${key}=" "$d/$j" 2>/dev/null || true)
+    if [ "$count" = 1 ]; then want=$(grep "^${key}=" "$d/$j" 2>/dev/null | cut -d= -f2-); wrc=0; else want=; wrc=1; fi
+    got=$(fm_backend_herdr_projection_journal_field "$d/$j" "$key"); grc=$?
+    [ "$wrc" = "$grc" ] && [ "$want" = "$got" ] || printf 'journal %s %s: rc %s/%s text %q/%q\n' "$j" "$key" "$wrc" "$grc" "$want" "$got"
+  done
+done
+for m in m1 m2 m3 m4 missing; do
+  want=$(awk -F= -v key=worker_label '$1 == key { sub(/^[^=]*=/, ""); value = $0 } END { if (value != "") print value }' "$d/$m.meta" 2>/dev/null)
+  got=$(fm_worker_label_meta_value "$d/$m.meta" worker_label)
+  [ "$want" = "$got" ] || printf 'worker label %s: awk %q, helper %q\n' "$m" "$want" "$got"
+done
+} 2>/dev/null
+SH
+  run_everywhere "journal and label readers" "$script" "$dir"
+  pass "journal field and worker-label readers match the grep, cut, and awk they replaced"
+}
+
+test_driver_report_stamp_matches_awk() {
+  local script="$TMP_ROOT/driver-stamp.sh" dir="$TMP_ROOT/driver-stamp"
+  mkdir -p "$dir"
+  printf 'working [key=captain-driven] [at=1700000000]: x\n' > "$dir/1.status"
+  printf 'working [key=captain-driven] [at=1700000000]: x\nworking [key=captain-driven] [at=1700000500]: y\nworking [at=1800000000]: z\n' > "$dir/2.status"
+  printf 'working [key=captain-driven] [at=abc] [at=1700000009]: bad then good\n' > "$dir/3.status"
+  printf 'working [key=captain-driven] [at=0]: zero\n' > "$dir/4.status"
+  printf 'working [key=captain-driven] [at=0001700000000]: leading zeros\n' > "$dir/5.status"
+  printf 'working [key=captain-driven]: no stamp\n' > "$dir/6.status"
+  printf 'working [key=captain-driven] [at=99999999999999999999]: long\n' > "$dir/7.status"
+  printf 'working [key=captain-driven] [at=12\n' > "$dir/8.status"
+  printf 'working [key=captain-driven] [at=1700000000]' > "$dir/9.status"
+  cat > "$script" <<'SH'
+. "$1/bin/fm-driver-lib.sh"
+d=$2
+for n in 1 2 3 4 5 6 7 8 9; do
+  want=$(awk '/\[key=captain-driven\]/ { if (match($0, /\[at=[0-9]+\]/)) { v = substr($0, RSTART + 4, RLENGTH - 5) + 0; if (v > m) m = v } } END { if (m > 0) printf "%d", m }' "$d/$n.status" 2>/dev/null)
+  _fm_driver_latest_report_at got "$d/$n.status" || printf 'status %s: reader failed\n' "$n"
+  [ "$want" = "$got" ] || printf 'status %s: awk %q, helper %q\n' "$n" "$want" "$got"
+done
+_fm_driver_latest_report_at got "$d/missing.status" && printf 'a missing log read as success\n'
+exit 0
+SH
+  run_everywhere "driver report stamp" "$script" "$dir"
+  pass "the captain-driven report stamp reads exactly as the awk did"
+}
+
+test_status_stat_epoch_batches_reads_and_fresh_reads_bypass_it() {
+  local script="$TMP_ROOT/epoch.sh" shim="$TMP_ROOT/epoch-stat-shim" log="$TMP_ROOT/epoch-stat.log" dir="$TMP_ROOT/epoch-files"
+  mkdir -p "$shim" "$dir"
+  cat > "$shim/stat" <<SH
+#!/bin/sh
+printf 'stat\n' >> "$log"
+exec $(command -v stat) "\$@"
+SH
+  chmod +x "$shim/stat"
+  cat > "$script" <<'SH'
+PATH="$2:$PATH"
+log=$3
+d=$(mktemp -d "$4/run.XXXXXX")
+. "$1/bin/fm-classify-lib.sh"
+printf 'one\n' > "$d/a.status"; printf 'two two\n' > "$d/b.status"; printf 'three\n' > "$d/c.status"
+files=("$d/a.status" "$d/b.status" "$d/c.status")
+declare_fresh() { _fm_status_stat_fields_fresh "$1"; printf '%s %s %s' "$_FM_STAT_IDENTITY" "$_FM_STAT_SIZE" "$_FM_STAT_MTIME"; }
+: > "$log"
+_fm_stat_epoch_begin "${files[@]}"
+for f in "${files[@]}"; do
+  _fm_status_stat_fields "$f" || printf 'epoch read of %s failed\n' "$f"
+  got="$_FM_STAT_IDENTITY $_FM_STAT_SIZE $_FM_STAT_MTIME"
+  want=$(declare_fresh "$f")
+  [ "$got" = "$want" ] || printf 'epoch answer for %s is %q, a fresh stat says %q\n' "${f##*/}" "$got" "$want"
+done
+size_a=$(_fm_status_file_size "${files[0]}")
+[ "$size_a" = 4 ] || printf 'epoch size of a.status is %q, not 4\n' "$size_a"
+if [ "$(uname -s)" != Darwin ]; then
+  : > "$log"
+  _fm_stat_epoch_begin "${files[@]}"
+  for _ in 1 2 3; do for f in "${files[@]}"; do _fm_status_stat_fields "$f"; _fm_status_file_size "$f" >/dev/null; done; done
+  calls=$(grep -c . "$log" || true)
+  [ "$calls" -eq 1 ] || printf 'an epoch over three files read through %s stat execs, not one\n' "$calls"
+fi
+# A change made after the epoch opened is invisible to the epoch and visible to a fresh read.
+_fm_stat_epoch_begin "${files[@]}"
+printf 'grown after the epoch\n' >> "${files[0]}"
+_fm_status_stat_fields "${files[0]}"; epoch_size=$_FM_STAT_SIZE
+_fm_status_stat_fields_fresh "${files[0]}"; fresh_size=$_FM_STAT_SIZE
+[ "$epoch_size" = 4 ] && [ "$fresh_size" -gt 4 ] || printf 'epoch size %q, fresh size %q after an append\n' "$epoch_size" "$fresh_size"
+# After the epoch closes every read is fresh again.
+_fm_stat_epoch_end
+_fm_status_stat_fields "${files[0]}"
+[ "$_FM_STAT_SIZE" = "$fresh_size" ] || printf 'a read after the epoch ended returned %q, not the fresh %q\n' "$_FM_STAT_SIZE" "$fresh_size"
+# A file the batch did not return falls back to a fresh stat, and a missing one fails.
+_fm_stat_epoch_begin "${files[1]}"
+_fm_status_stat_fields "${files[2]}" || printf 'a file outside the epoch was refused\n'
+_fm_status_stat_fields "$d/missing.status" && printf 'a missing file read as success\n'
+_fm_stat_epoch_end
+# Injected readers bypass epochs entirely.
+_fm_stat_epoch_begin "${files[@]}"
+[ -z "$_FM_STAT_EPOCH" ] || { FM_STATUS_IDENTITY_READER=echo _fm_stat_epoch_begin "${files[@]}"; [ -z "$_FM_STAT_EPOCH" ] || printf 'an injected reader did not bypass the epoch\n'; }
+_fm_stat_epoch_end
+SH
+  run_everywhere "status stat epoch" "$script" "$shim" "$log" "$dir"
+  pass "a status stat epoch answers per-file reads from one batched stat, and fresh reads never use it"
+}
+
 if [ -n "${FM_TEST_ONLY:-}" ]; then
   "$FM_TEST_ONLY"
 else
@@ -285,5 +612,12 @@ else
     test_recovery_marker_read_accepts_exactly_one_newline \
     test_window_to_task_matches_the_meta_pipeline \
     test_classify_stat_helpers_read_the_kernel_name_once \
-    test_status_identity_and_size_read_with_one_stat
+    test_status_identity_and_size_read_with_one_stat \
+    test_file_read_helper_matches_cat_capture \
+    test_lock_owner_helpers_match_readlink \
+    test_backlog_path_helpers_match_perl_and_byte_validator \
+    test_status_span_and_latest_line_match_the_perl_readers \
+    test_herdr_journal_and_label_readers_match_commands \
+    test_driver_report_stamp_matches_awk \
+    test_status_stat_epoch_batches_reads_and_fresh_reads_bypass_it
 fi
