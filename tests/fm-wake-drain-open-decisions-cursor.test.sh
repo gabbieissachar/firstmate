@@ -416,8 +416,8 @@ test_persisted_cursor_ends_without_a_newline_after_the_last_open_record() {
   bash -c '. "$1"; status_open_decisions_incremental "$2" >/dev/null' _ "$ROOT/bin/fm-classify-lib.sh" "$status" \
     || fail "the incremental fold failed"
   [ -f "$cursor" ] || fail "the incremental fold wrote no cursor"
-  grep -F $'one\tblocked\tfirst' "$cursor" >/dev/null && grep -F $'two\tneeds-decision\tsecond' "$cursor" >/dev/null \
-    || fail "the cursor lost an open decision"
+  grep -F $'one\tblocked\tfirst' "$cursor" >/dev/null || fail "the cursor lost the first open decision"
+  grep -F $'two\tneeds-decision\tsecond' "$cursor" >/dev/null || fail "the cursor lost the second open decision"
   last=$(tail -c 1 "$cursor" | od -An -tx1 | tr -d ' \n')
   [ "$last" != 0a ] || fail "the persisted cursor ends with a newline after its last open record"
   printf 'resolved [key=one]: done with it\n' >> "$status"
