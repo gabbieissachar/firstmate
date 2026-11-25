@@ -122,10 +122,24 @@ fm_backlog_directory_present() {
   fi
 }
 
+# True when <string> carries no ASCII control byte (0-31 and 127; newline is
+# exempt when <allow-newline> is 1). The same verdict as fm_backlog_control_bytes_valid
+# over fm_backlog_bytes_of_string, but through the shell's own pattern match in the
+# C locale, so a validation that runs on every backlog probe costs no perl and
+# no awk exec. Bytes of 128 and above are never control bytes here, exactly as
+# the byte-value test treats them.
+fm_backlog_text_control_free() {  # <allow-newline: 0|1> <string>
+  local LC_ALL=C text=$2
+  [ "$1" != 1 ] || text=${text//$'\n'/}
+  case "$text" in
+    *[[:cntrl:]]*) return 1 ;;
+  esac
+  return 0
+}
+
 fm_backlog_data_absolute() {
-  local data=$1 raw_bytes check
-  raw_bytes=$(fm_backlog_bytes_of_string "$data") || return 1
-  if ! fm_backlog_control_bytes_valid 0 "$raw_bytes"; then
+  local data=$1 check
+  if ! fm_backlog_text_control_free 0 "$data"; then
     printf 'error: data directory contains an invalid control byte\n' >&2
     return 2
   fi
@@ -423,6 +437,25 @@ fm_backlog_row_list() {  # <resolved-data-dir> [flag...]
   fi
 }
 
+# The value of the first "  <key>: value" line in a tasks-axi show output,
+# with the spaces after the colon dropped: the verdict of
+# sed -n 's/^  <key>: *//p' | head -1 without the two execs.
+_fm_backlog_row_field_to() {  # <output-variable> <text> <key>
+  local _fm_rf_line _fm_rf_value='' _fm_rf_prefix="  $3:"
+  while IFS= read -r _fm_rf_line || [ -n "$_fm_rf_line" ]; do
+    case "$_fm_rf_line" in
+      "$_fm_rf_prefix"*)
+        _fm_rf_value=${_fm_rf_line#"$_fm_rf_prefix"}
+        _fm_rf_value=${_fm_rf_value#"${_fm_rf_value%%[! ]*}"}
+        break
+        ;;
+    esac
+  done <<EOF
+$2
+EOF
+  printf -v "$1" '%s' "$_fm_rf_value"
+}
+
 fm_backlog_row_probe() {  # <data-dir> <id>
   local data authorized_data=$1 id=$2 out state held blocked hold_kind command_status source_status
   if ! data=$(fm_backlog_data_absolute "$1"); then
@@ -459,10 +492,10 @@ fm_backlog_row_probe() {  # <data-dir> <id>
     fi
     return "$command_status"
   fi
-  state=$(printf '%s\n' "$out" | sed -n 's/^  state: *//p' | head -1)
-  held=$(printf '%s\n' "$out" | sed -n 's/^  held: *//p' | head -1)
-  blocked=$(printf '%s\n' "$out" | sed -n 's/^  blocked: *//p' | head -1)
-  hold_kind=$(printf '%s\n' "$out" | sed -n 's/^  hold_kind: *//p' | head -1)
+  _fm_backlog_row_field_to state "$out" state
+  _fm_backlog_row_field_to held "$out" held
+  _fm_backlog_row_field_to blocked "$out" blocked
+  _fm_backlog_row_field_to hold_kind "$out" hold_kind
   if [ -z "$state" ]; then
     FM_BACKLOG_ROW_ERROR="tasks-axi show $id returned no state"
     return 1
@@ -652,12 +685,42 @@ fm_backlog_retain() {  # <data-dir> <id> [flag...]
   fm_backlog_mutate "$authorized_data" reopen "$id"
 }
 
-fm_backlog_canonical_existing() {
+# The fully resolved path of <path>, as Cwd::realpath prints it. A directory
+# (or a link to one) resolves with the shell's own physical cd, and so does a
+# plain file or a missing final component, through its resolved parent. Only a
+# final component that is itself a symlink to something other than a directory
+# needs perl, because the shell has no builtin that reads a link's target; that
+# case is rare, while every other probe of a backlog path used to start perl.
+fm_backlog_canonical_existing() {  # <path>
+  local path=$1 dir base resolved
+  case "$path" in
+    '') ;;
+    */) ;;
+    *)
+      if [ -d "$path" ]; then
+        (CDPATH='' cd -P -- "$path" 2>/dev/null && pwd -P) && return 0
+      elif [ ! -L "$path" ]; then
+        case "$path" in
+          */*) dir=${path%/*}; [ -n "$dir" ] || dir=/ ;;
+          *) dir=. ;;
+        esac
+        base=${path##*/}
+        case "$base" in
+          .|..) ;;
+          *)
+            resolved=$(CDPATH='' cd -P -- "$dir" 2>/dev/null && pwd -P) || return 1
+            if [ "$resolved" = / ]; then printf '/%s' "$base"; else printf '%s/%s' "$resolved" "$base"; fi
+            return 0
+            ;;
+        esac
+      fi
+      ;;
+  esac
   LC_ALL=C perl -MCwd=realpath -e '
     my $resolved = realpath($ARGV[0]);
     exit 1 unless defined $resolved;
     print $resolved;
-  ' "$1" 2>/dev/null
+  ' "$path" 2>/dev/null
 }
 
 fm_backlog_record_parent_authorized() {  # <path> <label> <root> [parent-only]
