@@ -151,12 +151,41 @@ worker_sender_label() {  # <task-id>
   fm_worker_label_of_task "${ROOT_HOME:+$ROOT_HOME/state}" "$id"
 }
 
+# The name this session registered with fm-session, when its harness session id
+# (if the harness exports one) is the id the name was registered under, so
+# FM_SESSION_NAME cannot borrow another session's name.
+registered_session_sender() {
+  local registered registered_meta registered_sid
+  registered=$(fm_session_current_name "$(fm_session_registry_dir)" 2>/dev/null || true)
+  [ -n "$registered" ] && fm_session_name_valid "$registered" || return 1
+  registered_meta=$(fm_session_meta_path "$(fm_session_registry_dir)" "$registered")
+  [ -f "$registered_meta" ] || return 1
+  registered_sid=$(fm_session_current_session_id)
+  [ -z "$registered_sid" ] || [ "$registered_sid" = "$(fm_session_meta_get "$registered_meta" session_id)" ] || return 1
+  printf '%s' "$registered"
+}
+
+# A caller whose harness session id differs from the session recorded beside
+# <home>'s lock (state/.lock-session) is not that home's leader, whatever its
+# FM_HOME says: a worker that Herdr resumed without its task environment, or a
+# plain tab opened in the home, sets FM_HOME by hand. No id or no record keeps
+# the FM_HOME answer.
+not_the_home_session() {  # <home>
+  local sid recorded
+  sid=$(fm_session_current_session_id)
+  [ -n "$sid" ] && [ -f "$1/state/.lock-session" ] && [ ! -L "$1/state/.lock-session" ] || return 1
+  recorded=$(sed -n '1p' "$1/state/.lock-session" 2>/dev/null)
+  [ -n "$recorded" ] && [ "$recorded" != "$sid" ]
+}
+
 sender_role() {
   local home marker_id meta meta_home label
   if [ -n "${FM_TASK_ID:-}" ]; then
     worker_sender_label "$FM_TASK_ID"
   elif [ -n "${FM_TASK_INBOX:-}" ]; then
     worker_sender_label "$(basename "${FM_TASK_INBOX%/}" .inbox)"
+  elif [ -n "${FM_HOME:-}" ] && not_the_home_session "$FM_HOME"; then
+    return 1
   elif [ -n "${FM_HOME:-}" ] && [ -f "$FM_HOME/.fm-secondmate-home" ]; then
     home=$(CDPATH='' cd -- "$FM_HOME" 2>/dev/null && pwd -P) || return 1
     marker_id=$(sed -n '1p' "$FM_HOME/.fm-secondmate-home")
@@ -185,7 +214,7 @@ sender_role() {
 }
 
 sender_context() {
-  local candidate role status=0 line session_ref registered registered_meta registered_sid
+  local candidate role status=0 line session_ref registered
   role=$(sender_role || true)
   if [ -n "$role" ]; then
     candidate=$(who_json "$role") || status=$?
@@ -195,17 +224,9 @@ sender_context() {
       return 0
     fi
   fi
-  registered=$(fm_session_current_name "$(fm_session_registry_dir)" 2>/dev/null || true)
-  if [ -n "$registered" ] && fm_session_name_valid "$registered"; then
-    registered_meta=$(fm_session_meta_path "$(fm_session_registry_dir)" "$registered")
-    # A harness that exports a session id must match the id the name was
-    # registered under, so FM_SESSION_NAME cannot borrow another session's name.
-    registered_sid=$(fm_session_current_session_id)
-    if [ -f "$registered_meta" ] &&
-      { [ -z "$registered_sid" ] || [ "$registered_sid" = "$(fm_session_meta_get "$registered_meta" session_id)" ]; }; then
-      printf 'session\t%s\t-\t-\t-\t-\t-\tunknown\n' "$registered"
-      return 0
-    fi
+  if registered=$(registered_session_sender); then
+    printf 'session\t%s\t-\t-\t-\t-\t-\tunknown\n' "$registered"
+    return 0
   fi
   session_ref=${CLAUDE_CODE_SESSION_ID:-$$}
   session_ref=$(printf '%s' "$session_ref" | tr -c 'A-Za-z0-9._:-' '-')
@@ -310,6 +331,35 @@ PY
   return "$rc"
 }
 
+# The plain-language line a sender relays when a leader request was recorded
+# but will not start the leader's turn by itself, from fm-who's presence.
+# Prints nothing for a listening leader.
+leader_presence_notice() {  # <fm-who-json> <role> <note-id>
+  printf '%s' "$1" | python3 -c '
+import json, sys
+role, note = sys.argv[1:3]
+try:
+    who = json.load(sys.stdin)
+except json.JSONDecodeError:
+    who = {}
+presence = who.get("presence")
+proc = who.get("process") or {}
+if presence == "listening":
+    sys.exit(0)
+if presence == "open-not-listening":
+    print("%s is open (Claude pid %s, %s) but its supervision is off, so nothing will start a turn for this request. "
+          "It is saved as note %s and %s reads it on its next turn: type anything in the %s tab to start that turn now."
+          % (role, proc.get("pid"), proc.get("status") or "state unknown", note, role, role))
+elif presence == "not-running":
+    print("%s is not running: no Claude process holds its recorded session %s. "
+          "The request is saved as note %s and is read when %s starts again."
+          % (role, who.get("session_id") or "unknown", note, role))
+else:
+    print("could not confirm that %s will see this soon. The request is saved as note %s and is read on its next turn."
+          % (role, note))
+' "$2" "$3"
+}
+
 session_wake_notice() {  # <registry> <name>
   local registry=$1 name=$2 meta pid session_id
   meta=$(fm_session_meta_path "$registry" "$name")
@@ -382,6 +432,11 @@ for row in (data.get("pending", []) + data.get("handled", [])):
           reply_override=$reply
           write_meta "$path" request_id "$id" outcome "$(meta_value "$path" outcome)" ring_status "$(meta_value "$path" ring_status)" ring_reason "$(meta_value "$path" ring_reason)" sender_kind "$(meta_value "$path" sender_kind)" sender_ref "$(meta_value "$path" sender_ref)" sender_home "$sender_home" target_kind leader target_role "$(meta_value "$path" target_role)" target_home "$target_home" target_task "$(meta_value "$path" target_task)" target_record "$(meta_value "$path" target_record)" target_note_id "$target_note"
         fi
+      fi
+      if [ "$status_value" = unread ]; then
+        local target_who
+        target_who=$(who_json "$(meta_value "$path" target_role)" 2>/dev/null || true)
+        notice=$(leader_presence_notice "$target_who" "$(meta_value "$path" target_role)" "$target_note" 2>/dev/null || true)
       fi
       ;;
     session)
@@ -532,6 +587,7 @@ send_request() {
       else
         ring_status=failed
         outcome=recorded
+        wake_notice=$(leader_presence_notice "$target_json" "$resolved_role" "$target_note_id" 2>/dev/null || true)
       fi
       ;;
     child|session)
@@ -609,7 +665,9 @@ send_request() {
       "$target_state/$target_task.replies/$request_id" \
       "$target_state/$target_task.inbox/handled/$(basename "$target_record")" "$resolved_role" || true
   fi
-  if [ "$target_kind" = session ] && [ "$outcome" = recorded ] && [ "$target_can" != true ]; then
+  if [ "$target_kind" = leader ] && [ -n "$wake_notice" ]; then
+    printf 'fm-ask: %s\n' "$wake_notice" >&2
+  elif [ "$target_kind" = session ] && [ "$outcome" = recorded ] && [ "$target_can" != true ]; then
     printf 'fm-ask: session %s is not known to be running; the request is recorded and shows up when it takes its next turn\n' \
       "$resolved_role" >&2
   elif [ "$target_kind" = session ]; then

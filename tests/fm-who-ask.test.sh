@@ -273,7 +273,84 @@ test_large_reply_survives_fm_ask_status() {
   pass "fm-ask status reads large receipts and replies through files and stdin"
 }
 
+# A leader that Herdr resumed after a reboot runs under its recorded session
+# while state/.lock still names the pre-reboot pid and no watcher runs: fm-who
+# must report it open but not listening, and fm-ask must say so and name the
+# tab, instead of a bare "recorded" a sender reads as "not running".
+test_leader_presence_and_notice() {
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  local fake cfg dead sid who out status
+  fake="$FLEET_DIR/fakecli"
+  cfg="$FLEET_DIR/claude-config"
+  mkdir -p "$fake" "$cfg"
+  cat > "$fake/claude" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-} ${2:-}" = "agents --json" ] || exit 1
+cat "${CLAUDE_CONFIG_DIR:?}/agents.json"
+EOF
+  chmod +x "$fake/claude"
+  ( exit 0 ) &
+  dead=$!
+  wait "$dead"
+  sid=1b2c3d4e-0000-4000-8000-0000000000aa
+  printf '%s\n' "$dead" > "$A_HOME/state/.lock"
+  printf '%s\n' "$sid" > "$A_HOME/state/.lock-session"
+  # Claude Code's own shape: camelCase sessionId.
+  printf '[{"pid":4242,"sessionId":"%s","kind":"interactive","status":"idle","name":"leader a"}]\n' "$sid" > "$cfg/agents.json"
+  who=$(PATH="$fake:$PATH" FM_WHO_CLAUDE_CONFIG_DIRS="$cfg" FM_MAIN_HOME="$ROOT_HOME" \
+    "$ROOT_BIN/fm-who.sh" --json leader-a 2>/dev/null)
+  assert_equals open-not-listening "$(printf '%s' "$who" | json_get presence)" \
+    "a running leader under a stale lock is open but not listening"
+  assert_equals 4242 "$(printf '%s' "$who" | json_get process pid)" "presence names the running process"
+  assert_equals "leader a" "$(printf '%s' "$who" | json_get session_name)" "a camelCase sessionId matches the recorded session"
+  assert_equals False "$(printf '%s' "$who" | json_get can_receive)" "can_receive still says nothing will start its turn"
+  out=$(PATH="$fake:$PATH" FM_WHO_CLAUDE_CONFIG_DIRS="$cfg" FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" \
+    "$ROOT_BIN/fm-ask.sh" leader-a --request-id presence-1 -- 'please read' 2>&1)
+  assert_contains "$out" "leader-a is open (Claude pid 4242, idle)" "fm-ask names the open leader"
+  assert_contains "$out" "type anything in the leader-a tab" "fm-ask says how to start its turn"
+  assert_contains "$out" "recorded presence-1 target=leader-a" "the request is still recorded"
+  printf '[]\n' > "$cfg/agents.json"
+  who=$(PATH="$fake:$PATH" FM_WHO_CLAUDE_CONFIG_DIRS="$cfg" FM_MAIN_HOME="$ROOT_HOME" \
+    "$ROOT_BIN/fm-who.sh" --json leader-a 2>/dev/null)
+  assert_equals not-running "$(printf '%s' "$who" | json_get presence)" \
+    "no process holding the recorded session means not running"
+  mkdir -p "$cfg-unreadable"
+  who=$(PATH="$fake:$PATH" FM_WHO_CLAUDE_CONFIG_DIRS="$cfg:$cfg-unreadable" FM_MAIN_HOME="$ROOT_HOME" \
+    "$ROOT_BIN/fm-who.sh" --json leader-a 2>/dev/null)
+  assert_equals unknown "$(printf '%s' "$who" | json_get presence)" \
+    "a config dir that could not be listed never reads as not running"
+  status=$(PATH="$fake:$PATH" FM_WHO_CLAUDE_CONFIG_DIRS="$cfg" FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" \
+    "$ROOT_BIN/fm-ask.sh" status presence-1 --json 2>/dev/null)
+  assert_equals unread "$(printf '%s' "$status" | json_get outcome)" "the request is still unread"
+  assert_contains "$(printf '%s' "$status" | json_get notice)" "leader-a is not running" \
+    "status explains why the request is unread"
+  pass "fm-who and fm-ask tell an open-but-unsupervised leader from a stopped one"
+}
+
+# A session whose harness session id is not the one recorded beside a home's
+# lock is not that home's leader, even with the home's FM_HOME.
+test_sender_outside_lock_session_is_not_the_leader() {
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX FM_SESSION_NAME FM_SESSION_ID
+  local note
+  printf 'aaaa-leader-session\n' > "$A_HOME/state/.lock-session"
+  CLAUDE_CODE_SESSION_ID=bbbb-other-session FM_SESSIONS_DIR="$FLEET_DIR/sessions" FM_HOME="$A_HOME" \
+    FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" leader-b --request-id ident-1 -- 'from a tab in home a' \
+    >/dev/null 2>&1 || fail "a request from a non-leader session is recorded"
+  note=$(grep -l 'request_id=ident-1' "$B_HOME"/state/inbox/*.note)
+  assert_grep 'from_ref=session-bbbb-other-session' "$note" "a non-leader session sends as itself"
+  CLAUDE_CODE_SESSION_ID=aaaa-leader-session FM_SESSIONS_DIR="$FLEET_DIR/sessions" FM_HOME="$A_HOME" \
+    FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" leader-b --request-id ident-2 -- 'from the leader' \
+    >/dev/null 2>&1 || fail "a request from the leader session is recorded"
+  note=$(grep -l 'request_id=ident-2' "$B_HOME"/state/inbox/*.note)
+  assert_grep 'from_ref=leader-a' "$note" "the lock's own session still sends as the leader"
+  pass "only the session recorded beside a home's lock speaks as that home's leader"
+}
+
 fm_test_run \
+  test_leader_presence_and_notice \
+  test_sender_outside_lock_session_is_not_the_leader \
   test_who_resolves_roles_and_near_miss \
   test_who_refuses_duplicate_labels \
   test_leader_request_reply_and_replay \

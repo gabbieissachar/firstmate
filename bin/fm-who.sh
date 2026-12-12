@@ -20,6 +20,17 @@
 # (bin/fm-adopt-lib.sh owns the test). A name that two different agents answer to
 # stays ambiguous.
 #
+# For a leader, `live` and `pid` describe the home's session lock, and
+# `can_receive` says whether the home's wake consumer is healthy, so a request
+# starts the leader's turn by itself. `presence` adds what the lock cannot see:
+# `process` is the running Claude session that holds the session id recorded
+# beside the lock (state/.lock-session), found with `claude agents --json` in
+# every Claude config dir in use, and presence is `listening`,
+# `open-not-listening` (running, but nothing will start its turn: a leader
+# resumed after a restart that has not taken a turn yet), `not-running` (no
+# Claude process holds the recorded session and the lock is not held), or
+# `unknown`.
+#
 # Exit status is 0 for one resolved role, 1 for unknown roles, and 2 for an
 # ambiguous selector. The JSON object goes to stdout and the human summary to
 # stderr so callers can consume either surface without losing the other.
@@ -48,6 +59,8 @@ FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/fm-backend.sh"
 # shellcheck source=bin/fm-session-lib.sh
 . "$SCRIPT_DIR/fm-session-lib.sh"
+# shellcheck source=bin/fm-timeout-lib.sh
+. "$SCRIPT_DIR/fm-timeout-lib.sh"
 # shellcheck source=bin/fm-adopt-lib.sh
 . "$SCRIPT_DIR/fm-adopt-lib.sh"
 
@@ -250,6 +263,49 @@ sys.stdout.write("\n")
     "$name" "${harness:-unknown}" "${pid:-unknown}" "${session_id:-unknown}" "${cwd:-unknown}" "$can" >&2
 }
 
+# Every Claude config dir in use: ~/.claude, $CLAUDE_CONFIG_DIR, and each
+# ~/.claude-<suffix> that holds a settings.json - the set
+# bin/fm-install-agent-tools.sh installs hooks into. FM_WHO_CLAUDE_CONFIG_DIRS
+# (colon-separated; tests and labs) replaces the discovery.
+claude_config_dirs() {
+  local dir seen='|'
+  if [ -n "${FM_WHO_CLAUDE_CONFIG_DIRS:-}" ]; then
+    printf '%s\n' "$FM_WHO_CLAUDE_CONFIG_DIRS" | tr ':' '\n'
+    return 0
+  fi
+  for dir in "$HOME/.claude" "${CLAUDE_CONFIG_DIR:-}" "$HOME"/.claude-*; do
+    [ -n "$dir" ] && [ -d "$dir" ] || continue
+    [ "$dir" = "$HOME/.claude" ] || [ "$dir" = "${CLAUDE_CONFIG_DIR:-}" ] || [ -f "$dir/settings.json" ] || continue
+    dir=$(real_dir "$dir") || continue
+    case "$seen" in *"|$dir|"*) continue ;; esac
+    seen="$seen$dir|"
+    printf '%s\n' "$dir"
+  done
+}
+
+# The running Claude sessions of every config dir in use, one
+# "<config-dir><TAB><claude agents --json>" line per dir. `claude agents --json`
+# lists only the sessions of the config dir it runs with, so a leader on
+# another account (CLAUDE_CONFIG_DIR=~/.claude-personal-2) is invisible to a
+# single call.
+claude_agents_lines() {
+  local dir out real_default
+  # Each listing is bounded so one hung call cannot hang a status read. A dir
+  # that gives no answer is still emitted, with an empty listing, so emit_json
+  # can tell "no session holds it" from "a dir could not be checked".
+  local CLAUDE_AGENTS_TIMEOUT=${FM_WHO_CLAUDE_AGENTS_TIMEOUT:-10}
+  real_default=$(real_dir "$HOME/.claude" 2>/dev/null || printf '%s' "$HOME/.claude")
+  while IFS= read -r dir; do
+    [ -n "$dir" ] || continue
+    if [ "$dir" = "$real_default" ]; then
+      out=$(fm_run_timed "$CLAUDE_AGENTS_TIMEOUT" env -u CLAUDE_CONFIG_DIR claude agents --json 2>/dev/null || true)
+    else
+      out=$(fm_run_timed "$CLAUDE_AGENTS_TIMEOUT" env CLAUDE_CONFIG_DIR="$dir" claude agents --json 2>/dev/null || true)
+    fi
+    printf '%s\t%s\n' "$dir" "$(printf '%s' "$out" | tr -d '\n')"
+  done < <(claude_config_dirs)
+}
+
 emit_json() {
   local status=${1-} role=${2-} kind=${3-} resolved=${4-} task_id=${5-} leader=${6-} home=${7-} state=${8-} meta=${9-} readiness=${10-} session_id=${11-} agents=${12-} record_label=${13-} herdr_label=${14-}
   local payload_file rc
@@ -284,10 +340,8 @@ if isinstance(readiness, dict):
 
 session_name = None
 matched_session_id = None
-try:
-    agents = json.loads(agents_raw) if agents_raw else None
-except json.JSONDecodeError:
-    agents = None
+process = None
+scanned = False
 
 def walk(value):
     if isinstance(value, dict):
@@ -298,16 +352,70 @@ def walk(value):
         for child in value:
             yield from walk(child)
 
-for item in walk(agents):
-    item_pid = item.get("pid") or item.get("process_id")
-    item_session = item.get("session_id") or item.get("id")
-    pid_match = pid is not None and str(item_pid) == str(pid)
-    session_match = session_id and str(item_session) == str(session_id)
-    if pid_match or session_match:
-        matched_session_id = item_session
-        session_name = (item.get("session_name") or item.get("name") or
-                        item.get("display_name") or item.get("title"))
+# One "<config-dir>\t<claude agents --json>" line per Claude config dir.
+# Claude Code prints the session id as "sessionId"; the snake_case spellings
+# are kept for older or other producers.
+rows = []
+incomplete = False
+for line in agents_raw.splitlines():
+    config_dir, _, payload = line.partition("\t")
+    try:
+        parsed = json.loads(payload)
+    except json.JSONDecodeError:
+        # A config dir that gave no usable listing: its sessions are unknown.
+        incomplete = True
+        continue
+    scanned = True
+    for item in walk(parsed):
+        if "pid" in item or "process_id" in item:
+            rows.append((config_dir, item))
+
+def item_session_of(item):
+    return item.get("sessionId") or item.get("session_id") or item.get("id")
+
+# The recorded session id is the stronger identity: a lock pid can be stale or
+# reused, a running process that still holds the recorded session cannot.
+match = None
+for config_dir, item in rows:
+    if session_id and str(item_session_of(item)) == str(session_id):
+        match = (config_dir, item)
         break
+if match is None:
+    for config_dir, item in rows:
+        if pid is not None and str(item.get("pid") or item.get("process_id")) == str(pid):
+            match = (config_dir, item)
+            break
+if match is not None:
+    config_dir, item = match
+    matched_session_id = item_session_of(item)
+    session_name = (item.get("session_name") or item.get("name") or
+                    item.get("display_name") or item.get("title"))
+    process = {
+        "pid": item.get("pid") or item.get("process_id"),
+        "session_id": matched_session_id,
+        "status": item.get("status"),
+        "config_dir": config_dir or None,
+    }
+
+# presence answers "is the leader there, and will a request start its turn":
+#   listening           the home's wake consumer is healthy (can_receive true)
+#   open-not-listening  a Claude process holds the recorded session, but nothing
+#                       will start its turn (lock stale or watcher down)
+#   not-running         every Claude config dir answered and none holds the
+#                       recorded session, and the lock is not held
+#   unknown             anything else, including a non-Claude leader and a
+#                       config dir that could not be checked
+presence = None
+if kind == "leader" and status == "ok":
+    lock_state = ((readiness or {}).get("lock") or {}).get("state") if isinstance(readiness, dict) else None
+    if can_receive is True:
+        presence = "listening"
+    elif process is not None:
+        presence = "open-not-listening"
+    elif session_id and scanned and not incomplete and lock_state in {"free", "stale"}:
+        presence = "not-running"
+    else:
+        presence = "unknown"
 
 if status == "ok":
     result = {
@@ -325,6 +433,8 @@ if status == "ok":
         "session_id": session_id or matched_session_id,
         "session_name": session_name,
         "can_receive": can_receive,
+        "presence": presence,
+        "process": process,
         "readiness": readiness,
         "identity": {
             "record_label": record_label or None,
@@ -500,8 +610,8 @@ try:
     print(json.load(sys.stdin).get("lock", {}).get("pid") or "")
 except json.JSONDecodeError:
     print("")' 2>/dev/null || true)
-if [ -n "$READY_PID" ] && command -v claude >/dev/null 2>&1; then
-  AGENTS_JSON=$(claude agents --json 2>/dev/null || true)
+if { [ -n "$READY_PID" ] || { [ "$KIND" = leader ] && [ -n "$SESSION_ID" ]; }; } && command -v claude >/dev/null 2>&1; then
+  AGENTS_JSON=$(claude_agents_lines)
 fi
 LEADER=
 if [ "$KIND" = child ]; then
@@ -524,22 +634,30 @@ elif [ -n "$META" ]; then
   RECORD_LABEL=$(fm_leader_label_of_meta "$META")
 fi
 [ -z "$META" ] || HERDR_LABEL=$(herdr_live_label "$META" 2>/dev/null || true)
-emit_json ok "$ROLE" "$KIND" "$RESOLVED" "$TASK_ID" "$LEADER" "$TARGET_HOME" "$STATE" "$META" "$READY" "$SESSION_ID" "$AGENTS_JSON" "$RECORD_LABEL" "$HERDR_LABEL"
-printf '%s' "$READY" | python3 -c 'import json, sys
+WHO_JSON=$(emit_json ok "$ROLE" "$KIND" "$RESOLVED" "$TASK_ID" "$LEADER" "$TARGET_HOME" "$STATE" "$META" "$READY" "$SESSION_ID" "$AGENTS_JSON" "$RECORD_LABEL" "$HERDR_LABEL")
+printf '%s\n' "$WHO_JSON"
+printf '%s' "$WHO_JSON" | python3 -c 'import json, sys
 kind, role, home, task_id, session_id, record_label, herdr_label = sys.argv[1:8]
 raw = sys.stdin.read()
 try:
-    ready = json.loads(raw) if raw else {}
+    who = json.loads(raw) if raw else {}
 except json.JSONDecodeError:
-    ready = {}
+    who = {}
+ready = who.get("readiness") or {}
 lock = ready.get("lock") or {}
 pid = lock.get("pid")
 identity = "match"
 if record_label and herdr_label and record_label != herdr_label:
     identity = "disagreement(record=%s herdr=%s)" % (record_label, herdr_label)
-print("fm-who: %s %s home=%s pid=%s session=%s can_receive=%s identity=%s" %
+presence = ""
+if who.get("presence"):
+    presence = " presence=%s" % who["presence"]
+    proc = who.get("process") or {}
+    if proc.get("pid"):
+        presence += " process=%s(%s)" % (proc["pid"], proc.get("status") or "unknown")
+print("fm-who: %s %s home=%s pid=%s session=%s can_receive=%s%s identity=%s" %
       (kind, role, home, pid if pid is not None else "unknown",
-       session_id or "unknown", ready.get("can_receive", "unknown"), identity))
+       session_id or "unknown", ready.get("can_receive", "unknown"), presence, identity))
 if identity.startswith("disagreement"):
     print("fm-who: running Claude session rename command: /rename %s" % record_label)
 ' "$KIND" "$RESOLVED" "$TARGET_HOME" "$TASK_ID" "$SESSION_ID" "$RECORD_LABEL" "$HERDR_LABEL" >&2

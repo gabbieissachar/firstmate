@@ -11,6 +11,13 @@ Use `fm-ask <role> -- "<request>"` to send a durable request. Use `fm-ask status
 
 Do not use Claude `SendMessage` for Firstmate roles. SendMessage addresses harness peers and does not provide the durable Firstmate inbox and recovery semantics. If a fleet role appears as a SendMessage recipient, redirect it to `fm-ask`.
 
+## Telling the person what happened
+
+A request to `big-boss` or a `leader-*` is saved as a note in that leader's inbox, and `fm-ask` prints `delivered` when the leader is listening and `recorded` otherwise.
+`fm-who <role>` says which: `presence` is `listening`, `open-not-listening` (the leader's tab runs, but nothing will start its turn, as after a restart before anyone typed in it), `not-running`, or `unknown`.
+When `fm-ask` adds a line saying the leader is open but its supervision is off, tell the person exactly that: the leader is open but idle, it reads the request on its next turn, and typing anything in that leader's tab starts the turn now.
+Say a leader is not running only when `presence` is `not-running`; `live: false` and `can_receive: false` alone do not mean that.
+
 ## Being reachable
 
 An agent session that Firstmate did not start has no inbox until it registers.
