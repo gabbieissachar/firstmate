@@ -2100,6 +2100,40 @@ test_stopfailure_arms_like_stop() {
   pass "auto-arm: StopFailure re-arms; other events stay inert"
 }
 
+# Cursor and pi-code load the tracked Claude settings and have no asyncRewake,
+# so the auto-arm entries registered on SessionStart and StopFailure would run
+# synchronously inside their session and hold it open for the declared timeout.
+# The stand-down runs before the event name is read. Each payload below would
+# arm if it were a Claude one, which the control row proves by arming on the
+# same payload carrying a Claude transcript path and no Cursor stamp.
+test_stands_down_on_cursor_and_pi_code_session_events() {
+  local dir out status event host payload
+  for event in SessionStart StopFailure; do
+    for host in cursor pi claude; do
+      dir=$(make_resumed_home "$TMP_ROOT/standdown-$host-$event")
+      : > "$dir/state/task.meta"
+      payload=$(jq -cn --arg event "$event" --arg host "$host" '
+        {hook_event_name: $event, session_id: "sess-recorded"}
+        + (if $event == "SessionStart" then {source: "resume"} else {} end)
+        + (if $host == "cursor" then {cursor_version: "2026.08.11-e8db854"} else {} end)
+        + (if $host == "pi" then {transcript_path: "/home/u/.pi/agent/sessions/s.jsonl"}
+           elif $host == "claude" then {transcript_path: "/home/u/.claude/projects/-p/s.jsonl"}
+           else {} end)')
+      out=$(run_autoarm_event "$dir" "$payload"); status=$?
+      if [ "$host" = claude ]; then
+        expect_code 2 "$status" "a Claude $event payload must arm and rewake, or the stand-down rows prove nothing"
+        [ -e "$dir/state/arm-ran" ] || fail "the Claude $event control did not arm"
+        continue
+      fi
+      expect_code 0 "$status" "$host $event payload must stand down"
+      [ -z "$out" ] || fail "$host $event stand-down printed output: $out"
+      [ ! -e "$dir/state/arm-ran" ] || fail "the hook armed on a $host $event payload"
+      [ "$(cat "$dir/state/.lock")" = 9999999 ] || fail "the hook took the lock on a $host $event payload"
+    done
+  done
+  pass "auto-arm: stands down on Cursor and pi-code SessionStart and StopFailure payloads, and arms on the Claude control"
+}
+
 test_fm_lock_status_still_works_with_shared_lib() {
   local out
   out=$(FM_HOME="$TMP_ROOT/lock-status-home" bash "$ROOT/bin/fm-lock.sh" status 2>&1)
@@ -2113,6 +2147,7 @@ test_reclaims_stale_session_lock_before_arming
 test_sessionstart_resume_arms_only_the_recorded_session
 test_sessionstart_resume_delivers_queued_wakes_in_an_idle_home
 test_stopfailure_arms_like_stop
+test_stands_down_on_cursor_and_pi_code_session_events
 test_inert_when_lock_held_by_other_harness
 test_inert_when_afk
 test_stale_lock_recovery_preserves_afk_and_need_gates
