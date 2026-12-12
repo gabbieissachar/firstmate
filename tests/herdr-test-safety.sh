@@ -17,6 +17,19 @@ HERDR_TEST_SAFETY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=/dev/null
 . "$HERDR_TEST_SAFETY_DIR/bin/fm-herdr-lab.sh"
 
+# Keep the session the live fleet runs in reachable for the lab helper.
+# Suites point HERDR_SESSION at their own lab, or call herdr_forget_inherited_pane,
+# before they provision, and either one hides the inherited fleet session.
+# This runs first, while the inherited value is still intact; bin/fm-herdr-lab.sh
+# owns what FM_HERDR_LAB_FLEET_SESSION means.
+if [ -z "${FM_HERDR_LAB_FLEET_SESSION:-}" ]; then
+  FM_HERDR_LAB_FLEET_SESSION=$(fm_herdr_lab_ambient_session 2>/dev/null) || FM_HERDR_LAB_FLEET_SESSION=
+  case "$FM_HERDR_LAB_FLEET_SESSION" in
+    '' | fm-lab-*) unset FM_HERDR_LAB_FLEET_SESSION ;;
+  esac
+fi
+export FM_HERDR_LAB_FLEET_SESSION
+
 # herdr_forget_inherited_pane: drop the Herdr PANE identity this test process
 # inherited from whatever terminal it was started in.
 #

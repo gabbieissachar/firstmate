@@ -12,8 +12,17 @@ FAKE_LOG="$TMP_ROOT/herdr.log"
 TRIPWIRES="$TMP_ROOT/tripwires"
 REAL_SLEEP=$(command -v sleep)
 mkdir -p "$FAKE_STATE"
-printf '%s\n' '/home/test/.config/herdr/herdr.sock' > "$FAKE_STATE/default-socket"
 : > "$FAKE_LOG"
+
+# The non-lab sessions the fake server reports; the lab under test is appended.
+DEFAULT_SESSION='{"default":true,"name":"default","running":true,"socket_path":"/home/test/.config/herdr/herdr.sock"}'
+STOPPED_DEFAULT='{"default":true,"name":"default","running":false,"socket_path":"/home/test/.config/herdr/herdr.sock"}'
+ESIM_SESSION='{"default":false,"name":"esim","running":true,"socket_path":"/home/test/.config/herdr/sessions/esim/herdr.sock"}'
+set_fleet() { # <non-lab session JSON>...
+  local IFS=,
+  printf '[%s]\n' "$*" > "$FAKE_STATE/fleet.json"
+}
+set_fleet "$DEFAULT_SESSION"
 
 cat > "$FAKEBIN/herdr" <<'SH'
 #!/usr/bin/env bash
@@ -30,19 +39,19 @@ for arg in "$@"; do
 done
 [ "${previous:-}" = --session ] || { echo "fake herdr: missing --session before any -- delimiter" >&2; exit 90; }
 session=$last
-default_socket=$(cat "$state/default-socket")
+fleet=$(cat "$state/fleet.json")
 lab_state=absent
 [ ! -f "$state/$session" ] || lab_state=$(cat "$state/$session")
 
 case "$1 ${2:-}" in
   "session list")
     if [ "$lab_state" = absent ] || [ "$lab_state" = deleted ]; then
-      jq -nc --arg socket "$default_socket" '{sessions:[{default:true,name:"default",running:true,socket_path:$socket}]}'
+      jq -nc --argjson fleet "$fleet" '{sessions:$fleet}'
     else
       running=false
       [ "$lab_state" = running ] && running=true
-      jq -nc --arg socket "$default_socket" --arg name "$session" --argjson running "$running" \
-        '{sessions:[{default:true,name:"default",running:true,socket_path:$socket},{default:false,name:$name,running:$running,socket_path:("/tmp/" + $name + ".sock")}]}'
+      jq -nc --argjson fleet "$fleet" --arg name "$session" --argjson running "$running" \
+        '{sessions:($fleet + [{default:false,name:$name,running:$running,socket_path:("/tmp/" + $name + ".sock")}])}'
     fi
     ;;
   "server --session")
@@ -93,6 +102,8 @@ run_with_fake() {
     FM_FAKE_HERDR_DELETE_FAIL="${FM_FAKE_HERDR_DELETE_FAIL:-}" \
     FM_FAKE_HERDR_TITLE_FAIL="${FM_FAKE_HERDR_TITLE_FAIL:-}" \
     FM_HERDR_LAB_STATE_DIR="$TRIPWIRES" \
+    HERDR_SESSION="${FAKE_HERDR_SESSION:-}" \
+    FM_HERDR_LAB_FLEET_SESSION="${FAKE_FLEET_SESSION:-}" \
     "$@"
 }
 
@@ -215,13 +226,262 @@ test_changed_default_trips_after_teardown() {
   local name="fm-lab-tripwire-change-$$" status=0
   : > "$FAKE_LOG"
   run_with_fake fm_herdr_lab_provision "$name" || fail "tripwire fixture provision failed"
-  printf '%s\n' '/changed/default.sock' > "$FAKE_STATE/default-socket"
+  set_fleet '{"default":true,"name":"default","running":true,"socket_path":"/changed/default.sock"}'
   run_with_fake fm_herdr_lab_teardown "$name" >/dev/null 2>&1 || status=$?
   expect_code 1 "$status" "changed default fleet state must fail teardown"
   assert_present "$TRIPWIRES/$name.fleet-state.json" "failed tripwire should retain evidence"
-  printf '%s\n' '/home/test/.config/herdr/herdr.sock' > "$FAKE_STATE/default-socket"
+  set_fleet "$DEFAULT_SESSION"
   rm -f "$TRIPWIRES/$name.fleet-state.json"
   pass "fm-herdr-lab: changed default fleet state is a hard failure"
+}
+
+# Every destructive call in the log must name the lab session, never the fleet.
+assert_destructive_calls_only_target() { # <lab session>
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      "session stop $1 "*|"session delete $1 "*) : ;;
+      "session stop "*|"session delete "*) fail "destructive Herdr call did not target the lab: $line" ;;
+    esac
+  done < "$FAKE_LOG"
+}
+
+tripwire_names() { # <lab session>
+  jq -c '[.sessions[].name]' "$TRIPWIRES/$1.fleet-state.json"
+}
+
+test_fleet_session_other_than_default_is_protected() {
+  local name="fm-lab-esim-fleet-$$" record
+  : > "$FAKE_LOG"
+  set_fleet "$STOPPED_DEFAULT" "$ESIM_SESSION"
+  FAKE_HERDR_SESSION=esim
+  run_with_fake fm_herdr_lab_provision "$name" \
+    || fail "provision failed while default is stopped and the fleet runs in esim"
+  record=$(cat "$TRIPWIRES/$name.fleet-state.json")
+  [ "$(printf '%s' "$record" | jq -r .fleet_session)" = esim ] \
+    || fail "the tripwire did not record esim as the fleet session: $record"
+  [ "$(tripwire_names "$name")" = '["esim"]' ] \
+    || fail "the tripwire must hold only running non-lab sessions: $record"
+
+  # Teardown reads the fleet from the record, so a changed ambient session is irrelevant.
+  FAKE_HERDR_SESSION=
+  run_with_fake fm_herdr_lab_teardown "$name" \
+    || fail "teardown did not verify the recorded fleet session"
+  assert_absent "$TRIPWIRES/$name.fleet-state.json" "verified teardown left its tripwire behind"
+  assert_destructive_calls_only_target "$name"
+  FAKE_HERDR_SESSION=
+  set_fleet "$DEFAULT_SESSION"
+  pass "fm-herdr-lab: the fleet session is protected when default is stopped"
+}
+
+test_default_and_fleet_both_running_are_recorded() {
+  local name="fm-lab-two-live-$$" status=0
+  : > "$FAKE_LOG"
+  set_fleet "$ESIM_SESSION" "$DEFAULT_SESSION"
+  FAKE_HERDR_SESSION=esim
+  run_with_fake fm_herdr_lab_provision "$name" || fail "provision failed with default and esim both running"
+  [ "$(tripwire_names "$name")" = '["default","esim"]' ] \
+    || fail "the tripwire must record both running non-lab sessions in name order: $(cat "$TRIPWIRES/$name.fleet-state.json")"
+  set_fleet "$STOPPED_DEFAULT" "$ESIM_SESSION"
+  run_with_fake fm_herdr_lab_teardown "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "a running non-fleet session that stopped during lab work must fail teardown"
+  assert_present "$TRIPWIRES/$name.fleet-state.json" "the failed tripwire should retain its evidence"
+  FAKE_HERDR_SESSION=
+  set_fleet "$DEFAULT_SESSION"
+  pass "fm-herdr-lab: every running non-lab session is held by the tripwire"
+}
+
+test_fleet_changes_trip_teardown() {
+  local name="fm-lab-fleet-change-$$" status=0 variant
+  FAKE_HERDR_SESSION=esim
+  for variant in stopped moved other-started; do
+    name="fm-lab-fleet-$variant-$$"
+    : > "$FAKE_LOG"
+    set_fleet "$STOPPED_DEFAULT" "$ESIM_SESSION"
+    run_with_fake fm_herdr_lab_provision "$name" || fail "$variant fixture provision failed"
+    case "$variant" in
+      stopped) set_fleet "$STOPPED_DEFAULT" '{"default":false,"name":"esim","running":false,"socket_path":"/home/test/.config/herdr/sessions/esim/herdr.sock"}' ;;
+      moved) set_fleet "$STOPPED_DEFAULT" '{"default":false,"name":"esim","running":true,"socket_path":"/elsewhere/herdr.sock"}' ;;
+      other-started) set_fleet "$STOPPED_DEFAULT" "$ESIM_SESSION" '{"default":false,"name":"Misc","running":true,"socket_path":"/home/test/.config/herdr/sessions/Misc/herdr.sock"}' ;;
+    esac
+    status=0
+    run_with_fake fm_herdr_lab_teardown "$name" >/dev/null 2>&1 || status=$?
+    expect_code 1 "$status" "esim $variant during lab work must fail teardown"
+    assert_present "$TRIPWIRES/$name.fleet-state.json" "the $variant tripwire failure should retain evidence"
+  done
+  FAKE_HERDR_SESSION=
+  set_fleet "$DEFAULT_SESSION"
+  pass "fm-herdr-lab: a stopped, moved, or newly joined fleet session is a hard failure"
+}
+
+test_other_labs_do_not_trip_the_fleet_snapshot() {
+  local name="fm-lab-neighbour-$$" foreign='{"default":false,"name":"fm-lab-someone-else","running":true,"socket_path":"/tmp/fm-lab-someone-else.sock"}'
+  : > "$FAKE_LOG"
+  FAKE_HERDR_SESSION=esim
+  set_fleet "$STOPPED_DEFAULT" "$ESIM_SESSION"
+  run_with_fake fm_herdr_lab_provision "$name" || fail "provision failed"
+  [ "$(tripwire_names "$name")" = '["esim"]' ] || fail "the tripwire recorded a lab session"
+  set_fleet "$STOPPED_DEFAULT" "$ESIM_SESSION" "$foreign"
+  run_with_fake fm_herdr_lab_teardown "$name" \
+    || fail "another worker's lab starting during this lab's work tripped the fleet snapshot"
+  : > "$FAKE_LOG"
+  set_fleet "$STOPPED_DEFAULT" "$ESIM_SESSION" "$foreign"
+  name="fm-lab-neighbour-b-$$"
+  run_with_fake fm_herdr_lab_provision "$name" || fail "second provision failed"
+  [ "$(tripwire_names "$name")" = '["esim"]' ] || fail "a running foreign lab was recorded in the tripwire"
+  set_fleet "$STOPPED_DEFAULT" "$ESIM_SESSION"
+  run_with_fake fm_herdr_lab_teardown "$name" \
+    || fail "another worker's lab stopping during this lab's work tripped the fleet snapshot"
+  FAKE_HERDR_SESSION=
+  set_fleet "$DEFAULT_SESSION"
+  pass "fm-herdr-lab: other fm-lab- sessions never enter the fleet snapshot"
+}
+
+test_provision_refuses_when_fleet_is_unknown_or_down() {
+  local name="fm-lab-no-fleet-$$" status=0 out
+  : > "$FAKE_LOG"
+
+  # Default stopped and nothing names another session: the fleet is 'default', and it is down.
+  set_fleet "$STOPPED_DEFAULT" "$ESIM_SESSION"
+  FAKE_HERDR_SESSION=
+  out=$(run_with_fake fm_herdr_lab_provision "$name" 2>&1) || status=$?
+  expect_code 1 "$status" "provision must refuse when the resolved fleet session is not running"
+  assert_contains "$out" "'default'" "the refusal did not name the unresolved fleet session"
+  assert_absent "$TRIPWIRES/$name.fleet-state.json" "a refused provision left a tripwire"
+  assert_absent "$FAKE_STATE/$name" "a refused provision still started the lab session"
+
+  # The ambient session names a session the server does not list.
+  status=0
+  FAKE_HERDR_SESSION=ghost
+  run_with_fake fm_herdr_lab_provision "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "provision must refuse a fleet session the server does not list"
+  assert_absent "$FAKE_STATE/$name" "provision started a lab beside an absent fleet session"
+
+  # A fleet session that is listed twice is ambiguous.
+  status=0
+  FAKE_HERDR_SESSION=esim
+  set_fleet "$ESIM_SESSION" "$ESIM_SESSION"
+  run_with_fake fm_herdr_lab_provision "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "provision must refuse an ambiguous fleet listing"
+
+  # prepare owns the same refusal.
+  status=0
+  set_fleet "$STOPPED_DEFAULT"
+  FAKE_HERDR_SESSION=
+  run_with_fake fm_herdr_lab_prepare "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "prepare must refuse a stopped fleet session"
+  assert_absent "$TRIPWIRES/$name.fleet-state.json" "a refused prepare left a tripwire"
+  assert_no_grep "server" "$FAKE_LOG" "a refused provision reached a Herdr server start"
+  FAKE_HERDR_SESSION=
+  set_fleet "$DEFAULT_SESSION"
+  pass "fm-herdr-lab: provision refuses when the fleet session is unknown, down, or ambiguous"
+}
+
+test_lab_name_equal_to_fleet_is_refused() {
+  local name="fm-lab-same-as-fleet-$$" status=0 out
+  : > "$FAKE_LOG"
+  set_fleet "$STOPPED_DEFAULT" "$ESIM_SESSION"
+
+  # Ambient names the lab and nothing says where the fleet runs.
+  FAKE_HERDR_SESSION=$name
+  FAKE_FLEET_SESSION=
+  out=$(run_with_fake fm_herdr_lab_provision "$name" 2>&1) || status=$?
+  expect_code 1 "$status" "a lab named by the ambient session must be refused as the fleet"
+  assert_contains "$out" "FM_HERDR_LAB_FLEET_SESSION" "the refusal did not say how to name the real fleet"
+
+  # An explicit fleet equal to the lab is still the lab.
+  status=0
+  FAKE_FLEET_SESSION=$name
+  run_with_fake fm_herdr_lab_provision "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "a lab equal to the explicit fleet session must be refused"
+  assert_absent "$FAKE_STATE/$name" "a refused lab still started its session"
+
+  # A fleet session that is itself a lab name is not the captain's fleet.
+  status=0
+  FAKE_HERDR_SESSION=fm-lab-other-fleet-$$
+  FAKE_FLEET_SESSION=
+  set_fleet "$STOPPED_DEFAULT" "{\"default\":false,\"name\":\"$FAKE_HERDR_SESSION\",\"running\":true,\"socket_path\":\"/tmp/other.sock\"}"
+  out=$(run_with_fake fm_herdr_lab_provision "$name" 2>&1) || status=$?
+  expect_code 1 "$status" "a lab-named fleet session must be refused"
+  assert_contains "$out" "itself a lab session" "the refusal did not say the fleet session is a lab"
+  assert_absent "$FAKE_STATE/$name" "a lab-named fleet still let a lab start"
+  FAKE_HERDR_SESSION=
+  FAKE_FLEET_SESSION=
+  set_fleet "$DEFAULT_SESSION"
+  pass "fm-herdr-lab: a lab equal to the fleet session, or a lab-named fleet, is refused"
+}
+
+# The real-Herdr suites point HERDR_SESSION at their own lab before they
+# provision, so the explicit fleet name must carry the real fleet through.
+test_explicit_fleet_survives_an_ambient_lab() {
+  local name="fm-lab-ambient-lab-$$"
+  : > "$FAKE_LOG"
+  set_fleet "$STOPPED_DEFAULT" "$ESIM_SESSION"
+  FAKE_HERDR_SESSION=$name
+  FAKE_FLEET_SESSION=esim
+  run_with_fake fm_herdr_lab_provision "$name" \
+    || fail "an explicit fleet session did not survive HERDR_SESSION naming the lab"
+  [ "$(jq -r .fleet_session "$TRIPWIRES/$name.fleet-state.json")" = esim ] \
+    || fail "the explicit fleet session was not recorded"
+  FAKE_FLEET_SESSION=
+  run_with_fake fm_herdr_lab_teardown "$name" \
+    || fail "teardown with the ambient session still naming the lab failed"
+  FAKE_HERDR_SESSION=
+  set_fleet "$DEFAULT_SESSION"
+  pass "fm-herdr-lab: FM_HERDR_LAB_FLEET_SESSION keeps the fleet reachable from a lab-pointed suite"
+}
+
+test_test_safety_captures_the_inherited_fleet() {
+  local safety="$ROOT/tests/herdr-test-safety.sh" captured
+  # shellcheck disable=SC2016 # the single-quoted script is deliberate: the child shell expands it.
+  local capture='. "$1" && printf %s "${FM_HERDR_LAB_FLEET_SESSION:-}"'
+  # shellcheck disable=SC2016 # same: the child shell expands the script.
+  local capture_after_forget='. "$1" && herdr_forget_inherited_pane && printf %s "${FM_HERDR_LAB_FLEET_SESSION:-}"'
+  captured=$(env -u FM_HERDR_LAB_FLEET_SESSION HERDR_SESSION=esim bash -c "$capture" _ "$safety")
+  assert_equals "esim" "$captured" "the inherited fleet session was not captured"
+  captured=$(env -u FM_HERDR_LAB_FLEET_SESSION -u HERDR_SESSION bash -c "$capture" _ "$safety")
+  assert_equals "default" "$captured" "an unset HERDR_SESSION did not capture the adapter's default"
+  captured=$(env -u FM_HERDR_LAB_FLEET_SESSION HERDR_SESSION=fm-lab-pointed-at-a-lab bash -c "$capture" _ "$safety")
+  assert_equals "" "$captured" "a lab-named ambient session was captured as the fleet"
+  captured=$(FM_HERDR_LAB_FLEET_SESSION=chosen HERDR_SESSION=esim bash -c "$capture" _ "$safety")
+  assert_equals "chosen" "$captured" "an explicit fleet session was overwritten"
+  captured=$(env -u FM_HERDR_LAB_FLEET_SESSION HERDR_SESSION=esim bash -c "$capture_after_forget" _ "$safety")
+  assert_equals "esim" "$captured" "forgetting the inherited pane dropped the captured fleet session"
+  pass "fm-herdr-lab: the suites' safety source captures the inherited fleet session"
+}
+
+test_recorded_fleet_equal_to_lab_blocks_destruction() {
+  local name="fm-lab-recorded-fleet-$$" status=0
+  printf '%s\n' running > "$FAKE_STATE/$name"
+  printf '%s\n' "{\"fleet_session\":\"$name\",\"sessions\":[]}" > "$TRIPWIRES/$name.fleet-state.json"
+  : > "$FAKE_LOG"
+  run_with_fake fm_herdr_lab_stop "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "stop must refuse a session recorded as the fleet"
+  status=0
+  run_with_fake fm_herdr_lab_teardown "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "teardown must refuse a session recorded as the fleet"
+  status=0
+  run_with_fake fm_herdr_lab_viewer_start "$name" >/dev/null 2>&1 || status=$?
+  expect_code 1 "$status" "viewer start must refuse a session recorded as the fleet"
+  [ "$(cat "$FAKE_STATE/$name")" = running ] || fail "a refused destruction still changed the session"
+  assert_no_grep "session stop" "$FAKE_LOG" "a refused stop still reached Herdr"
+  assert_no_grep "session delete" "$FAKE_LOG" "a refused delete still reached Herdr"
+  pass "fm-herdr-lab: a session recorded as the fleet is never stopped, deleted, or viewed"
+}
+
+test_tripwire_without_a_fleet_session_refuses_destruction() {
+  local name="fm-lab-legacy-record-$$" status=0 out
+  printf '%s\n' running > "$FAKE_STATE/$name"
+  printf '%s\n' '{"name":"default","default":true,"running":true,"socket_path":"/home/test/.config/herdr/herdr.sock"}' \
+    > "$TRIPWIRES/$name.fleet-state.json"
+  : > "$FAKE_LOG"
+  out=$(run_with_fake fm_herdr_lab_teardown "$name" 2>&1) || status=$?
+  expect_code 1 "$status" "a tripwire that names no fleet session must refuse teardown"
+  assert_contains "$out" "does not name a fleet session" "the refusal did not explain the unusable record"
+  assert_no_grep "session stop" "$FAKE_LOG" "an unverifiable tripwire still reached a stop"
+  assert_no_grep "session delete" "$FAKE_LOG" "an unverifiable tripwire still reached a delete"
+  [ "$(cat "$FAKE_STATE/$name")" = running ] || fail "an unverifiable tripwire still changed the session"
+  pass "fm-herdr-lab: a tripwire without a fleet session refuses before any destructive call"
 }
 
 test_stopped_owned_lab_can_reprovision() {
@@ -539,6 +799,16 @@ test_provision_run_and_guarded_teardown
 test_run_scopes_session_before_double_dash
 test_missing_tripwire_blocks_destruction
 test_changed_default_trips_after_teardown
+test_fleet_session_other_than_default_is_protected
+test_default_and_fleet_both_running_are_recorded
+test_fleet_changes_trip_teardown
+test_other_labs_do_not_trip_the_fleet_snapshot
+test_provision_refuses_when_fleet_is_unknown_or_down
+test_lab_name_equal_to_fleet_is_refused
+test_explicit_fleet_survives_an_ambient_lab
+test_test_safety_captures_the_inherited_fleet
+test_recorded_fleet_equal_to_lab_blocks_destruction
+test_tripwire_without_a_fleet_session_refuses_destruction
 test_stopped_owned_lab_can_reprovision
 test_failed_delete_retains_tripwire
 test_timed_out_provision_cancels_late_launch

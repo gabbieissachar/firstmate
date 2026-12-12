@@ -1000,13 +1000,17 @@ The ambient stop command has no explicit target.
 `bin/fm-herdr-lab.sh` is the sole supported lifecycle helper for isolated verification.
 The helper:
 
-- Provisions only non-default names beginning with `fm-lab-`.
+- Provisions only names beginning with `fm-lab-`, and never the default session or the fleet session.
 - Supplies an explicit `--session` Herdr option before any `--` delimiter in allowed task commands.
 - Refuses caller-supplied session flags and server/session lifecycle subcommands.
 - Performs destructive stop/delete only through its guarded lifecycle actions.
 
-Immediately before every destructive call it re-queries the named session and refuses empty, missing, literal `default`, or `default:true` identities.
-Its before/after tripwire requires the live default-session snapshot to remain byte-identical.
+Immediately before every destructive call it re-queries the named session and refuses empty, missing, literal `default`, `default:true`, or recorded-fleet identities.
+The fleet session is the one the live fleet runs in, which is not always `default`.
+It comes from the adapter's own resolver (`fm_backend_herdr_session`: `HERDR_SESSION`, or `default` when unset), or from `FM_HERDR_LAB_FLEET_SESSION` when a suite has already pointed `HERDR_SESSION` at its lab.
+Provisioning refuses when the fleet session cannot be resolved, is not running, is itself a lab session, or equals the lab name.
+Its before/after tripwire records the fleet session plus every other running non-lab session, and requires that snapshot to remain byte-identical.
+Teardown reads the fleet session back from the tripwire record, never from the ambient environment.
 
 The helper's header and `--help` own exact commands.
 Tests use thin compatibility wrappers in `tests/herdr-test-safety.sh` and never duplicate the destructive policy.
@@ -1048,5 +1052,5 @@ tests/fm-afk-inject-herdr-e2e.test.sh
 tests/fm-afk-pi-herdr-return-e2e.test.sh
 ```
 
-Real Herdr tests use the named lab helper and default-session tripwire.
+Real Herdr tests use the named lab helper and its fleet-session tripwire.
 [`verification/runtime-backends.md`](verification/runtime-backends.md#herdr) records the active version, CLI, projection, event, and lifecycle evidence without task-specific chronology.
