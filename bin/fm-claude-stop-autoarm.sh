@@ -4,8 +4,11 @@
 # Registered in tracked .claude/settings.json as a Stop command hook with
 # "asyncRewake": true and an explicit multi-hour timeout. Claude Code fires it
 # in the background on EVERY Stop of a Claude primary session, with no
-# deduplication across firings. It owns routine tokenless watcher continuity
-# for Claude primaries (main home and marked secondmate homes):
+# deduplication across firings. The same entry is registered for StopFailure
+# (a turn that ended in an API error fires no Stop) and for SessionStart, where
+# it acts only when the session recorded beside the lock is resumed (see
+# "event" below). It owns routine tokenless watcher continuity for Claude
+# primaries (main home and marked secondmate homes):
 #
 #   - Scope: only a genuine primary checkout (plain checkout or validly marked
 #     secondmate home) with AGENTS.md, bin/, and the effective state dir - the
@@ -212,6 +215,34 @@ if [ -n "$PAYLOAD" ] && command -v jq >/dev/null 2>&1; then
   printf '%s' "$PAYLOAD" | jq -e '(.transcript_path // "") | type == "string" and contains("/.pi/")' >/dev/null 2>&1 && exit 0
 fi
 
+# --- event: Stop, StopFailure, or a resumed session's SessionStart ----------
+# The tracked settings register this script on three events, all asyncRewake:
+#   Stop          every completed turn;
+#   StopFailure   a turn that ended in an API error. Claude fires no Stop for
+#                 it (measured on 2.1.345), so a rewake turn that meets an
+#                 outage would otherwise end supervision until a person types;
+#   SessionStart  a session brought back with `claude --resume` (a relaunch,
+#                 or Herdr resuming every pane after a reboot). It takes no
+#                 turn, so no Stop ever fires until something starts one.
+# SessionStart arms only on source=resume, and only for the session recorded
+# beside the lock (state/.lock-session): another session opened or resumed in
+# this home never takes the lock from here. A payload without
+# hook_event_name, or no jq, is treated as a Stop, as before.
+HOOK_EVENT=Stop
+if [ -n "$PAYLOAD" ] && command -v jq >/dev/null 2>&1; then
+  HOOK_EVENT=$(printf '%s' "$PAYLOAD" | jq -r '.hook_event_name // "Stop"' 2>/dev/null || printf 'Stop')
+fi
+case "$HOOK_EVENT" in
+  Stop|StopFailure) ;;
+  SessionStart)
+    [ "$(printf '%s' "$PAYLOAD" | jq -r '.source // ""' 2>/dev/null)" = resume ] || exit 0
+    RESUMED_SESSION=$(printf '%s' "$PAYLOAD" | jq -r '.session_id // ""' 2>/dev/null)
+    [ -n "$RESUMED_SESSION" ] || exit 0
+    [ "$(fm_session_lock_recorded_session_id "$STATE" 2>/dev/null)" = "$RESUMED_SESSION" ] || exit 0
+    ;;
+  *) exit 0 ;;
+esac
+
 # --- scope: genuine primary checkout only -----------------------------------
 fm_primary_scope_matches "$FM_ROOT" "$STATE" || exit 0
 
@@ -236,7 +267,11 @@ fi
 
 # --- need: whatever bin/fm-supervision-lib.sh counts as supervision need ------
 need_supervision() {
-  fm_supervision_needed "$STATE" "$GRACE"
+  fm_supervision_needed "$STATE" "$GRACE" && return 0
+  # A resumed session whose queue holds wakes it never read - a peer note that
+  # arrived while it was down - needs one arm to deliver them, even in a home
+  # with no work in flight.
+  [ "$HOOK_EVENT" = SessionStart ] && [ -s "$STATE/.wake-queue" ]
 }
 need_supervision || exit 0
 

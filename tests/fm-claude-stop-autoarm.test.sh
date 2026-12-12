@@ -2014,6 +2014,92 @@ test_arguments_never_arm() {
   pass "auto-arm: --help, -h, and an unknown argument arm nothing; the Stop path still arms"
 }
 
+# A session brought back with `claude --resume` takes no turn, so no Stop ever
+# fires for it; the SessionStart registration arms instead, but only on a
+# resume and only for the session recorded beside the lock.
+run_autoarm_event() {  # <dir> <payload> -> prints output, returns the hook's exit status
+  local dir=$1 payload=$2 rc=0
+  printf '%s\n' "$payload" \
+    | FM_HOME="$dir" CLAUDE_CODE_SESSION_ID=sess-recorded FM_WATCH_HANDLING_SUCCESSOR='' FM_WATCH_PREDECESSOR_ARM_PID='' "$FAKE_CLAUDE" -c '
+        printf "%s\n" "$$" > "$FM_HOME/state/expected-owner"
+        "$FM_HOME/bin/fm-claude-stop-autoarm.sh"
+      ' 2>&1 || rc=$?
+  return "$rc"
+}
+
+make_resumed_home() {  # <dir> -> a home whose lock names a dead pid under sess-recorded
+  local dir
+  dir=$(make_primary_dir "$1")
+  printf '9999999\n' > "$dir/state/.lock"
+  printf 'sess-recorded\n' > "$dir/state/.lock-session"
+  write_arm_fixture "$dir" actionable
+  printf '%s\n' "$dir"
+}
+
+test_sessionstart_resume_arms_only_the_recorded_session() {
+  local dir out status
+  dir=$(make_resumed_home "$TMP_ROOT/ss-startup")
+  : > "$dir/state/task.meta"
+  out=$(run_autoarm_event "$dir" '{"hook_event_name":"SessionStart","source":"startup","session_id":"sess-recorded"}'); status=$?
+  expect_code 0 "$status" "a fresh startup is the digest's job, never this hook's"
+  [ ! -e "$dir/state/arm-ran" ] || fail "SessionStart startup armed"
+  [ "$(cat "$dir/state/.lock")" = 9999999 ] || fail "SessionStart startup touched the lock"
+
+  dir=$(make_resumed_home "$TMP_ROOT/ss-other")
+  : > "$dir/state/task.meta"
+  out=$(run_autoarm_event "$dir" '{"hook_event_name":"SessionStart","source":"resume","session_id":"sess-other"}'); status=$?
+  expect_code 0 "$status" "resuming a session that is not the recorded leader must stay inert"
+  [ ! -e "$dir/state/arm-ran" ] || fail "a different resumed session armed"
+  [ "$(cat "$dir/state/.lock")" = 9999999 ] || fail "a different resumed session took the lock"
+
+  dir=$(make_resumed_home "$TMP_ROOT/ss-resume")
+  : > "$dir/state/task.meta"
+  out=$(run_autoarm_event "$dir" '{"hook_event_name":"SessionStart","source":"resume","session_id":"sess-recorded"}'); status=$?
+  expect_code 2 "$status" "the recorded session resumed with work in flight reclaims, arms and rewakes"
+  [ "$(cat "$dir/state/.lock")" = "$(cat "$dir/state/expected-owner")" ] || fail "resume did not reclaim the dead lock for the resumed harness"
+  [ -e "$dir/state/arm-ran" ] || fail "resume did not arm"
+  pass "auto-arm: SessionStart arms only when the recorded session is resumed"
+}
+
+test_sessionstart_resume_delivers_queued_wakes_in_an_idle_home() {
+  local dir out status
+  dir=$(make_resumed_home "$TMP_ROOT/ss-queue")
+  printf '1\tcheck\tnote 1\n' > "$dir/state/.wake-queue"
+  out=$(run_autoarm_event "$dir" '{"hook_event_name":"SessionStart","source":"resume","session_id":"sess-recorded"}'); status=$?
+  expect_code 2 "$status" "a resumed session with unread wakes and no work in flight arms once"
+  [ -e "$dir/state/arm-ran" ] || fail "queued wakes did not arm the resumed session"
+
+  dir=$(make_resumed_home "$TMP_ROOT/ss-idle")
+  out=$(run_autoarm_event "$dir" '{"hook_event_name":"SessionStart","source":"resume","session_id":"sess-recorded"}'); status=$?
+  expect_code 0 "$status" "a resumed idle home with nothing queued stays inert"
+  [ ! -e "$dir/state/arm-ran" ] || fail "an idle resumed home armed"
+  [ "$(cat "$dir/state/.lock")" = 9999999 ] || fail "an idle resumed home took the lock"
+
+  dir=$(make_resumed_home "$TMP_ROOT/stop-queue")
+  printf '1\tcheck\tnote 1\n' > "$dir/state/.wake-queue"
+  out=$(run_autoarm_event "$dir" '{"hook_event_name":"Stop","session_id":"sess-recorded"}'); status=$?
+  expect_code 0 "$status" "a Stop keeps the unchanged need gate"
+  [ ! -e "$dir/state/arm-ran" ] || fail "a Stop in an idle home armed for queued wakes"
+  pass "auto-arm: a resumed session delivers wakes that queued while it was down"
+}
+
+test_stopfailure_arms_like_stop() {
+  local dir out status
+  dir=$(make_primary_dir "$TMP_ROOT/stopfailure")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" actionable
+  out=$(run_autoarm "$dir" '{"hook_event_name":"StopFailure","session_id":"sess-autoarm"}' 2>/dev/null); status=$?
+  expect_code 2 "$status" "a turn that ended in an API error re-arms like a completed turn"
+  [ -e "$dir/state/arm-ran" ] || fail "StopFailure did not arm"
+  dir=$(make_primary_dir "$TMP_ROOT/unknown-event")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" actionable
+  out=$(run_autoarm "$dir" '{"hook_event_name":"PreCompact","session_id":"sess-autoarm"}' 2>/dev/null); status=$?
+  expect_code 0 "$status" "an event this hook is not registered for stays inert"
+  [ ! -e "$dir/state/arm-ran" ] || fail "an unregistered event armed"
+  pass "auto-arm: StopFailure re-arms; other events stay inert"
+}
+
 test_fm_lock_status_still_works_with_shared_lib() {
   local out
   out=$(FM_HOME="$TMP_ROOT/lock-status-home" bash "$ROOT/bin/fm-lock.sh" status 2>&1)
@@ -2024,6 +2110,9 @@ test_fm_lock_status_still_works_with_shared_lib() {
 test_inert_in_child_worktree
 test_inert_without_session_lock
 test_reclaims_stale_session_lock_before_arming
+test_sessionstart_resume_arms_only_the_recorded_session
+test_sessionstart_resume_delivers_queued_wakes_in_an_idle_home
+test_stopfailure_arms_like_stop
 test_inert_when_lock_held_by_other_harness
 test_inert_when_afk
 test_stale_lock_recovery_preserves_afk_and_need_gates

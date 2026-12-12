@@ -543,6 +543,23 @@ The scratch settings contained only the asynchronous Claude wake `Stop` hook wit
 After the session stayed idle for 8.5 hours, `fm-ask.sh overnight-wake-proof --request-id overnight-wake-1 -- 'Reply with exactly WAKE-PROOF.'` produced `wake_seen=1`, and the Claude pane showed `Stop hook feedback` followed by the requested `WAKE-PROOF` text.
 Claude could not run `fm-session reply` because this tool-less surface had no shell, so this proof verifies idle wake delivery but not the reply-command acknowledgement path.
 
+### `SessionStart` and `StopFailure` asyncRewake, 2026-12-11
+
+This supports registering `bin/fm-claude-stop-autoarm.sh` on `SessionStart` (resume) and `StopFailure` beside `Stop`.
+It was measured on Claude Code 2.1.345, macOS arm64, `--model haiku --setting-sources project,local`, in a scratch project on a private tmux socket with no Firstmate or user hooks loaded and no Herdr variables in the environment.
+The probe hooks logged their start and exit, slept, printed a reply request to stderr, and exited 2.
+
+| Case | Hook | Result |
+| --- | --- | --- |
+| Fresh start, `--settings` | `SessionStart` asyncRewake, 8 s, `timeout: 120` | exit 2 at +8 s; `Stop hook feedback` and the reply, then `UserPromptSubmit` and `Stop` fired |
+| Plain `claude --resume <id>`, hook in `.claude/settings.json` | same, 8 s | exit 2 at +8 s; the idle resumed session took a turn by itself |
+| Plain resume, 150 s sleep, `timeout: 120` | same | killed at the timeout; no rewake, as for `Stop` above |
+| Plain resume, 300 s sleep, `timeout: 900` | same | exit 2 at +300 s; the session, idle since the resume, took a turn |
+| Resume with `ANTHROPIC_BASE_URL=http://127.0.0.1:9` | `Stop` and `StopFailure` loggers | after about 3 minutes of retries the turn ended `API Error: Connection refused`; `StopFailure` fired and `Stop` did not |
+| Same, `StopFailure` registered with asyncRewake, 3 s | `StopFailure` | exit 2 at +3 s; Claude started a new turn (`UserPromptSubmit`) |
+
+A Firstmate primary's first turn after an API error therefore runs no `Stop` hook, and a resumed primary runs none until something starts a turn; both are covered only by these two registrations.
+
 ## Watcher continuity
 
 The cross-harness evidence combines the 2026-07-17 live pass with Claude's replacement Stop-owned path revalidated on 2026-09-21, all against isolated project and home state.

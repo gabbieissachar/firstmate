@@ -28,7 +28,7 @@ Codex and Grok keep their own protocols; see [Manual recovery and other harnesse
 | omp | `.omp/extensions/fm-primary-omp-watch.ts` |
 | OpenCode | `.opencode/plugins/fm-primary-watch-arm.js` |
 | Cursor | `.cursor/hooks.json` `stop` hook (`bin/fm-turnend-guard-cursor.sh`) |
-| Claude | `.claude/settings.json` Stop `asyncRewake` hook (`bin/fm-claude-stop-autoarm.sh`) |
+| Claude | `.claude/settings.json` `Stop`, `StopFailure`, and resumed-`SessionStart` `asyncRewake` hooks (`bin/fm-claude-stop-autoarm.sh`) |
 
 On a non-Pi primary, a home that runs the supervision host also changes what the owner runs; see [Supervision host](#supervision-host).
 
@@ -85,6 +85,11 @@ It re-arms by parking that awaited hook on `bin/fm-watch-arm.sh` and returning a
 Claude's `.claude/settings.json` Stop `asyncRewake` hook (`bin/fm-claude-stop-autoarm.sh`) owns routine tokenless re-arm.
 Do not run the hook as a manual arm from a tool turn: a short-lived tool process cannot own its park; its header and help own the invocation contract.
 The hook fires on every Stop.
+The same entry is registered on `StopFailure`, which Claude fires instead of `Stop` when a turn ends in an API error, so an outage during a rewake turn does not end supervision, and it behaves there exactly as on a Stop.
+It is also registered on `SessionStart`, where it acts only on `source=resume` for the session recorded beside the lock (`state/.lock-session`).
+A session brought back by `claude --resume`, whether a relaunch or Herdr resuming every pane after a reboot, takes no turn and so fires no Stop, so this registration re-takes its dead lock and arms without waiting for one.
+On that resume only, unread wake rows count as supervision need, so a home with no work in flight still arms once to deliver a note that arrived while the session was down.
+A fresh start, `/clear`, a compaction, or the resume of any other session in the home leaves the hook inert, and the session-start digest keeps owning those.
 On each Stop, an eligible primary with supervision need admits one home-scoped owner, which foregrounds `bin/fm-watch-arm.sh` inside the hook-owned process tree.
 If a session exits mid-cycle and leaves an orphaned Stop hook, the replacement session's first eligible Stop supersedes its claim, attaches to the running watcher through `bin/fm-watch-arm.sh`, and delivers the cycle's close.
 [`turnend-guard.md`](turnend-guard.md#auto-arm-generation-claim) owns the open-claim definition.

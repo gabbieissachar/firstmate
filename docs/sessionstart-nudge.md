@@ -244,7 +244,8 @@ Each subsection below gives one harness surface's tier, its tracked transport, a
 ### Claude
 
 Claude is a run-tier harness.
-`.claude/settings.json` registers one unmatched `SessionStart` hook, invoked through `CLAUDE_PROJECT_DIR` with a 180s timeout.
+`.claude/settings.json` registers one unmatched `SessionStart` hook for this wrapper, invoked through `CLAUDE_PROJECT_DIR` with a 180s timeout.
+The watcher auto-arm's own resume-only `SessionStart` entry sits beside it; [`watcher-continuity.md`](watcher-continuity.md#claude-stop-hook) owns it.
 The wrapper reads `source` from the hook payload.
 Native stdout context injection is supported.
 Claude caps one hook output string at 10,000 characters.
