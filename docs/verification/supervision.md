@@ -560,6 +560,52 @@ The probe hooks logged their start and exit, slept, printed a reply request to s
 
 A Firstmate primary's first turn after an API error therefore runs no `Stop` hook, and a resumed primary runs none until something starts a turn; both are covered only by these two registrations.
 
+### Idle primary re-arm live guards, 2026-12-12
+
+This supports the `SessionStart` and `StopFailure` registrations above and `fm-who`'s `presence`, against the real tracked registration and the real `claude agents --json`.
+It was measured on Claude Code 2.1.346, macOS 26.4 arm64, tmux 3.8a, `--model haiku`, each guard in a disposable lab on a private tmux server, never Herdr and never a live home.
+Each lab resumes a seeded session with a plain `claude --resume <id>`: no `FM_HOME`, no `--settings`, no `--name`, as Herdr resumes a pane after a reboot.
+The lab home carries the dead pre-reboot lock, the recorded session beside it, and an unread peer note; its hook logger records every `SessionStart`, `UserPromptSubmit`, `Stop`, and `StopFailure` payload.
+The session-start digest and the seatbelt hooks are left out of the lab so the model does only what the wake says.
+
+```text
+$ FM_CLAUDE_RESUME_LIVE_E2E=1 tests/fm-claude-resume-rearm-live-e2e.test.sh
+ok - claude 2.1.346 (Claude Code): a plain claude --resume re-took its dead lock and was woken by a queued note with nobody typing (events: SessionStart+0s UserPromptSubmit+7s)
+ok - claude 2.1.346 (Claude Code): a turn that ended in an API error fired StopFailure and no Stop, the StopFailure registration re-armed (epoch 1 to 2), and a note queued afterwards woke the session (events: SessionStart+0s UserPromptSubmit+9s StopFailure+10s UserPromptSubmit+39s)
+ok - claude 2.1.346 (Claude Code): 2 live phase(s) proved the idle-primary re-arm registrations (resume stopfailure)
+```
+
+Two negative controls show the guard fails without the registrations, through `FM_CLAUDE_RESUME_LIVE_SETTINGS`:
+
+```text
+$ FM_CLAUDE_RESUME_LIVE_E2E=1 FM_CLAUDE_RESUME_LIVE_PHASES=resume FM_CLAUDE_RESUME_LIVE_SETTINGS=<tracked settings before the SessionStart and StopFailure entries> tests/fm-claude-resume-rearm-live-e2e.test.sh
+not ok - claude 2.1.346 (Claude Code) (resume): timed out after 120s waiting for turn started by the SessionStart rewake. hook events: [SessionStart+0s]
+$ FM_CLAUDE_RESUME_LIVE_E2E=1 FM_CLAUDE_RESUME_LIVE_PHASES=stopfailure FM_CLAUDE_RESUME_LIVE_SETTINGS=<tracked settings without the StopFailure entry> tests/fm-claude-resume-rearm-live-e2e.test.sh
+not ok - claude 2.1.346 (Claude Code) (stopfailure): timed out after 60s waiting for a second auto-arm cycle after StopFailure (epoch was 1). hook events: [SessionStart+0s UserPromptSubmit+8s StopFailure+9s]
+```
+
+The first control is the incident: a resumed primary with an unread note sits idle and nothing starts its turn.
+The `StopFailure` phase sets `CLAUDE_CODE_MAX_RETRIES=1` so the refused connection ends the turn within seconds instead of after minutes of retries; the lab also gives that home a task in flight, because the `Stop` and `StopFailure` re-arm acts only while the home needs supervision.
+
+The token-free guard for the session listing `fm-who` reads starts a real interactive session under a session id it chose, submits no prompt, and runs by default wherever `claude` and `tmux` are installed:
+
+```text
+$ tests/fm-who-presence-live-e2e.test.sh
+ok - claude 2.1.346 (Claude Code): `claude agents --json` lists the running session under sessionId with pid and status
+ok - claude 2.1.346 (Claude Code): fm-who reports the running leader open-not-listening and names its process
+ok - claude 2.1.346 (Claude Code): fm-who tells a running leader from a stopped one through the real session listing
+```
+
+A `claude` wrapper that renames the key to `session_uuid` makes it fail naming the version and the keys it saw:
+
+```text
+not ok - claude 2.1.346 (Claude Code): `claude agents --json` never listed the running session <id> under "sessionId" (keys seen: ['cwd', 'id', 'kind', 'name', 'pid', 'session_uuid', 'startedAt', 'state', 'status']; ...)
+```
+
+Cursor and pi-code load the tracked Claude settings and have no `asyncRewake`, so a synchronous run of the new entries would hold their session open.
+Neither was installed on the verification host, so their stand-down on the new events is pinned portably in `tests/fm-claude-stop-autoarm.test.sh` with payloads carrying Cursor's `cursor_version` stamp and pi-code's `/.pi/` transcript path, each beside a Claude control that arms, and not observed live.
+[`turnend-guard.md`](../turnend-guard.md#harness-integrations) owns why those two discriminators are the payload's own fields.
+
 ## Watcher continuity
 
 The cross-harness evidence combines the 2026-07-17 live pass with Claude's replacement Stop-owned path revalidated on 2026-09-21, all against isolated project and home state.

@@ -553,6 +553,7 @@ It checks that a newly appended keyed decision is classified without rereading e
 - The handling successor an ended attached cycle starts with the closed arm as its predecessor and that outlives the rewake.
 - An unconfirmed successor reported in the banner without withholding the wake.
 - Host-timeout HUP/TERM/INT translation into the same durable failure handoff.
+- The `SessionStart` and `StopFailure` registrations: arming only for the recorded session on a resume, queued wakes delivered by a resumed idle home, `StopFailure` behaving as `Stop`, and the Cursor and pi-code stand-down on both events.
 
 It also covers generation-claim single-flight, stuck-claim supersession, superseded-owner silence, notice-marker refusal and retry, ownership-atomic episode reset, and the legacy upgrade shim.
 [`turnend-guard.md`](turnend-guard.md) owns those behavior contracts.
@@ -563,6 +564,10 @@ It also covers generation-claim single-flight, stuck-claim supersession, superse
 2. Receives session start through the tracked SessionStart hook.
 3. Completes two tokenless cycles.
 4. Checks the competing-live-owner negative control.
+
+`FM_CLAUDE_RESUME_LIVE_E2E=1 tests/fm-claude-resume-rearm-live-e2e.test.sh` is the opt-in guard for the two registrations that cover an idle primary.
+In a scratch primary on a private tmux server, a plain `claude --resume` with a dead lock and an unread note is woken by the `SessionStart` registration, and a turn that ends in an API error re-arms through the `StopFailure` registration.
+[`verification/supervision.md`](verification/supervision.md#idle-primary-re-arm-live-guards-2026-12-12) records the dated result and its negative controls.
 
 `tests/fm-turnend-guard.test.sh` covers the cooperative `--claude` guard, including:
 
