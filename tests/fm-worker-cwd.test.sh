@@ -155,6 +155,8 @@ new_claude_task() {
   [ "$flagmode" != flag ] || argv0='claude --dangerously-skip-permissions'
   local -a envcmd=(env -u FM_TASK_ID)
   [ "$envmode" != with ] || envcmd=(env FM_TASK_ID="$id")
+  # The single-quoted script expands in the shell that runs it, not here.
+  # shellcheck disable=SC2016
   "$REAL_TMUX" -L "$SOCKET" new-window -d -t "$SESSION:" -n "fm-$id" -c "$cwd" -- \
     "${envcmd[@]}" bash -c 'exec -a "$1" "$0" 900' "$LAB/bin/claude" "$argv0" \
     || fail "could not create window fm-$id"
