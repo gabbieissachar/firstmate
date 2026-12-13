@@ -921,6 +921,19 @@ The setup is split between the worktree and the launch line:
 - Inherited environment values are never copied into the file, because they can carry credentials.
 
 What a plain resume cannot restore is the Claude account (`CLAUDE_CONFIG_DIR`, which decides which settings and which transcripts load, and which Herdr does not replay for a pane) and the `--dangerously-skip-permissions` mode.
+So the worker reports its own resume command to Herdr:
+
+- Its `SessionStart` hook in the per-task settings runs `bin/fm-claude-resume-report.sh`, asynchronously, which waits a moment so its report is the later of the two Herdr receives and then sends `herdr pane report-agent-session` with source `herdr:claude` and the resume command `env [CLAUDE_CONFIG_DIR=<account>] claude <permission flag> --resume <id>`.
+  The account is the one the worker is running under, and the permission flag follows the home's `config/claude-permission-mode`.
+- Herdr's own restore then types that command instead of its plain one, so the worker comes back in its worktree with its conversation, its account, its permission mode, and the settings file's setup, with nothing typed by anyone.
+- Herdr refuses a command argument that contains an apostrophe, so none is ever sent, and an older Herdr that ignores the resume field keeps the plain resume, which is complete for a worker on the default account.
+  The report never delays or fails the worker; `state/<id>.claude-resume` keeps the last attempt's outcome for diagnosis.
+- `config/herdr-resume-report` holding `off` withdraws the hook from the workers a home spawns next.
+  It is a per-home setting that secondmate homes do not inherit.
+
+A worker that still comes back without its setup, because the report failed or was withdrawn, a restore typed the plain command, or the worker predates this design, is found by [`bin/fm-worker-cwd.sh`](../bin/fm-worker-cwd.sh) at session start and put back by `bin/fm-control.sh <id> relaunch --resume` ([`agent-control.md`](agent-control.md#transactional-relaunch)).
+Firstmate runs that relaunch itself, one worker at a time, only for a worker whose own session record says idle, whose composer reads empty, and which the captain neither drives nor has typed to within a day; it lists every other worker.
+The Conn organizer's own account-aware restore still types `CLAUDE_CONFIG_DIR=<account> claude --resume <id>` for a pane Herdr's command failed on, and with the tab opened in the worktree that command lands where the setup is, but it carries no permission flag, so the same check names that worker too.
 
 ## Moved panes and the session reference
 

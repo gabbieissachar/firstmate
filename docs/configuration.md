@@ -728,6 +728,7 @@ Legacy tmux metadata remains cleanup-compatible when its exact window name is `f
 The local `config/herdr-presentation-spaces` file instead opts a home out of, or explicitly in to, Herdr's default-on disposable single-task visual projection; [Presentation spaces](herdr-backend.md#presentation-spaces) owns its accepted values, default, Herdr version floor, migration, behavior, safety limits, recovery contract, and narrow locked session-start cleanup of exact restored idle-shell children.
 The setting is inherited into secondmate homes under the primary-authoritative contract owned by [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md).
 The local `config/herdr-project-groups` file opts a home in to display-only Herdr project groups; [Project groups](herdr-backend.md#project-groups) owns its values, rules, tags, inheritance, and limits.
+The local `config/herdr-resume-report` file holding `off` withdraws the resume-command report from the Claude ship and scout workers a home spawns next, and any other value or no file keeps it; [Resuming a reopened Claude worker](herdr-backend.md#resuming-a-reopened-claude-worker) owns what the report does and what covers a worker without it.
 
 ### Rex attention marks
 

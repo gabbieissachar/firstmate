@@ -16,8 +16,10 @@
 #       refuse with no tab opened and leave the lease in place, because returning
 #       it would stop or discard someone else's work
 #   (e) a failed base refresh on a clean slot returns the lease
-#   (f) a harness other than Claude, a recovery, and a scout's sibling paths keep
-#       the pane-typed `treehouse get`
+#   (f) a harness other than Claude keeps the pane-typed `treehouse get`
+#   (g) the worker's per-task settings carry the SessionStart hook that reports its
+#       own resume command to Herdr (bin/fm-claude-resume-report.sh), with the
+#       home's permission mode, and config/herdr-resume-report=off withdraws it
 set -u
 
 # shellcheck source=tests/fixtures.sh
@@ -351,6 +353,50 @@ test_other_harnesses_keep_the_pane_typed_treehouse_get() {
   pass "lease-first: a harness other than Claude keeps the pane-typed treehouse get and a project-rooted tab"
 }
 
+# The settings file the successful spawn left in the leased worktree.
+settings_hooks() { # <jq-filter>
+  jq -r "$1" "$SLOT_DIR/.claude/settings.local.json"
+}
+
+test_the_worker_reports_its_own_resume_command_to_herdr() {
+  local rec id out status hook
+  id='lease-first-hook'
+  rec=$(make_case hook "$id")
+  read_case "$rec"
+  out=$(run_spawn "$id")
+  status=$?
+  [ "$status" -eq 0 ] || fail "the spawn should succeed: $out"
+  hook=$(settings_hooks '.hooks.SessionStart[0].hooks[0].command')
+  assert_contains "$hook" "fm-claude-resume-report.sh" "the settings must carry the resume report hook"
+  assert_contains "$hook" " report '$HOME_DIR/state' '$id' bypass" "the hook must name the home's state, the task and the permission mode"
+  [ "$(settings_hooks '.hooks.SessionStart[0].hooks[0].async')" = true ] || fail "the report must run asynchronously, so it never delays the worker"
+  [ "$(settings_hooks '.hooks.SessionStart | length')" = 1 ] || fail "exactly one SessionStart entry expected"
+  pass "resume report: a Herdr Claude worker's settings carry the SessionStart hook with its permission mode"
+}
+
+test_an_auto_mode_home_reports_auto_and_the_hook_can_be_withdrawn() {
+  local rec id out status hook
+  id='lease-first-hook-auto'
+  rec=$(make_case hookauto "$id")
+  read_case "$rec"
+  printf 'auto\n' > "$HOME_DIR/config/claude-permission-mode"
+  out=$(run_spawn "$id")
+  status=$?
+  [ "$status" -eq 0 ] || fail "the spawn should succeed: $out"
+  hook=$(settings_hooks '.hooks.SessionStart[0].hooks[0].command')
+  assert_contains "$hook" "' auto" "an auto-mode home must report the auto mode"
+  id='lease-first-hook-off'
+  rec=$(make_case hookoff "$id")
+  read_case "$rec"
+  printf 'off\n' > "$HOME_DIR/config/herdr-resume-report"
+  out=$(run_spawn "$id")
+  status=$?
+  [ "$status" -eq 0 ] || fail "the spawn should succeed with the report withdrawn: $out"
+  [ "$(settings_hooks '.hooks.SessionStart // "none"')" = none ] || fail "config/herdr-resume-report=off must leave no SessionStart hook"
+  [ "$(settings_hooks '.hooks.Stop | length')" -ge 1 ] || fail "withdrawing the report must not touch the worker's other hooks"
+  pass "resume report: an auto-mode home reports auto, and config/herdr-resume-report=off withdraws the hook"
+}
+
 test_lease_is_taken_before_the_tab_and_the_tab_opens_in_the_worktree
 test_a_spawn_that_fails_before_its_record_returns_the_lease
 test_pool_full_refuses_with_its_own_message_and_opens_no_tab
@@ -358,5 +404,7 @@ test_a_slot_a_running_task_claims_keeps_its_lease_and_opens_no_tab
 test_a_slot_with_uncommitted_work_keeps_its_lease_and_opens_no_tab
 test_a_failed_base_refresh_on_a_clean_slot_returns_the_lease
 test_other_harnesses_keep_the_pane_typed_treehouse_get
+test_the_worker_reports_its_own_resume_command_to_herdr
+test_an_auto_mode_home_reports_auto_and_the_hook_can_be_withdrawn
 
 echo "# all fm-spawn-herdr-lease-first tests passed"

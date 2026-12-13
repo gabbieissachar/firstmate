@@ -6936,7 +6936,21 @@ CLAUDE_TASK_HOOKS_JSON=
       j_typed=$(json_escape "$(shell_quote "$FM_ROOT/bin/fm-captain-typed.sh") $(shell_quote "$STATE_REAL") $(shell_quote "$ID") >/dev/null 2>&1 || true")
       submit_hooks="$submit_hooks,{\"type\":\"command\",\"command\":\"$j_typed\"}"
     fi
-    hooks_json="\"hooks\":{${sendmessage_entry}\"UserPromptSubmit\":[{\"hooks\":[$submit_hooks]}],${stop_entry}\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stopfail\"}]}],\"SessionEnd\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sessionend\"}]}]}"
+    # A ship or scout worker on Herdr also reports its own resume command to Herdr
+    # when its session starts (bin/fm-claude-resume-report.sh owns the report and
+    # docs/herdr-backend.md "Resuming a reopened Claude worker" the contract), so
+    # Herdr's restore after a host restart brings it back under its own account and
+    # permission mode, which a settings file cannot carry. A raw launch command
+    # carries flags this does not know, and config/herdr-resume-report holding
+    # `off` withdraws the report, leaving Herdr's plain resume and the recovery
+    # relaunch (bin/fm-worker-cwd.sh) to cover the worker.
+    resume_report_entry=
+    if [ "$KIND" != secondmate ] && [ "$BACKEND" = herdr ] && [ "$RAW_LAUNCH" -eq 0 ] &&
+      [ "$(tr -d '[:space:]' <"$CONFIG/herdr-resume-report" 2>/dev/null || true)" != off ]; then
+      j_resume_report=$(json_escape "bash $(shell_quote "$FM_ROOT/bin/fm-claude-resume-report.sh") report $(shell_quote "$STATE_REAL") $(shell_quote "$ID") $CLAUDE_PERMISSION_MODE")
+      resume_report_entry="\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_resume_report\",\"async\":true}]}],"
+    fi
+    hooks_json="\"hooks\":{${sendmessage_entry}${resume_report_entry}\"UserPromptSubmit\":[{\"hooks\":[$submit_hooks]}],${stop_entry}\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stopfail\"}]}],\"SessionEnd\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sessionend\"}]}]}"
     if [ "$KIND" = secondmate ]; then
       session_keys='"feedbackDrafts":"off",'
       if [ "$KEEP_AI_TRAILERS" != 1 ]; then
