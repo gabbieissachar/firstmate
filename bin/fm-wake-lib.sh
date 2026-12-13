@@ -2000,8 +2000,10 @@ fm_treehouse_pool_slot() {  # <project-dir> <worktree>
 # this task's or has since been handed to another one. Firstmate therefore keeps
 # its own claim on top: one file naming the task that took the slot, written by
 # bin/fm-spawn.sh under the same project lock that allocates the slot and
-# released by bin/fm-teardown.sh when the slot goes back to the pool. Moving
-# crewmate spawns onto the durable lease is separate follow-up work. The claim
+# released by bin/fm-teardown.sh when the slot goes back to the pool. A Claude
+# ship or scout worker on Herdr does take the durable lease, first, before its
+# tab exists (bin/fm-spawn.sh's spawn_lease_worktree_first) and still keeps this
+# claim; every other crewmate spawn is the pane-driven kind. The claim
 # also works in the other direction: bin/fm-spawn.sh refuses a slot whose claim
 # names a task that is still running rather than replacing it, because a live
 # worker resumed outside its copy leaves its slot looking free to the pool

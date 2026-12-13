@@ -190,6 +190,18 @@
 #   session's exact active workspace and tab. A detected focus change restores
 #   only that exact tab id; an ambiguous pre-operation snapshot refuses the
 #   focus-sensitive presentation mutation.
+#   A Claude ship or scout worker on herdr leases its worktree first (`treehouse
+#   get --lease --lease-holder <id>`, TREEHOUSE_ROOT pinned as the pane path pins
+#   it) and opens its tab inside it, so Herdr's own restore after a host restart
+#   reopens the pane in the worktree (docs/herdr-backend.md "Resuming a reopened
+#   Claude worker"). The isolation guard, the slot's owner claim and the base
+#   refresh run before any tab exists. A pool at max_trees, a slot a running task
+#   still claims, and a slot holding uncommitted changes refuse with no tab
+#   opened, and the last two leave the lease in place because returning it would
+#   stop or discard someone else's work. Any other failure before the record
+#   exists closes the tab and returns the lease under the project lock. A
+#   relaunch, a task that already has a record or presentation journal, a
+#   secondmate, and every other harness keep the pane-typed `treehouse get`.
 #   Every single-task invocation holds one task-id-scoped lock across backend
 #   creation through metadata publication, so concurrent same-id spawns serialize
 #   even when they select different backends. A fresh spawn first takes the
@@ -1651,6 +1663,13 @@ SPAWN_TASK_SET_LOCK_HELD=0
 SPAWN_TREEHOUSE_PROJECT_LOCK=
 SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=0
 SPAWN_SLOT_CLAIMED=0
+# Lease-first Herdr placement (spawn_lease_worktree_first): 1 when this spawn
+# opens its tab inside a worktree it leased first, and 1 while that lease is
+# held by this spawn alone and may be handed back if the spawn fails before
+# its record exists.
+SPAWN_LEASE_FIRST=0
+SPAWN_LEASE_HELD=0
+SPAWN_TAB_CWD=
 SPAWN_FRESH_ENDPOINT_OPENED=0
 SPAWN_FRESH_WIRING_PENDING=0
 SPAWN_TASK_TMP_CREATED=0
@@ -1905,6 +1924,43 @@ spawn_abort_cleanup() {
       else
         echo "warning: another spawn of $ID holds its spawn lock; leaving its $HARNESS wiring, temp root, and staged launch file in place" >&2
       fi
+    fi
+  fi
+  # A lease-first Herdr spawn that fails before its task record exists hands the
+  # worktree it leased back, under the Treehouse project lock, so a failed spawn
+  # leaves the pool as it found it. The tab it opened inside that worktree is
+  # closed first (a projection's pane already was, above), because
+  # `treehouse return --force` stops every process running in the copy. A lease
+  # that was left in place on purpose (SPAWN_LEASE_HELD=0: a live worker owns the
+  # slot, or the slot holds uncommitted work) is never returned here.
+  if [ "$status" -ne 0 ] && [ "$SPAWN_LEASE_HELD" = 1 ] && [ -n "${WT:-}" ] &&
+    [ "$SPAWN_LAUNCH_SENT" = 0 ] &&
+    [ ! -e "$STATE/$ID.meta" ] && [ ! -L "$STATE/$ID.meta" ]; then
+    SPAWN_LEASE_HELD=0
+    local lease_lock_taken=0 lease_may_return=1
+    if [ "$SPAWN_TREEHOUSE_PROJECT_LOCK_HELD" != 1 ]; then
+      if [ -n "$SPAWN_TREEHOUSE_PROJECT_LOCK" ] && fm_lock_try_acquire "$SPAWN_TREEHOUSE_PROJECT_LOCK"; then
+        lease_lock_taken=1
+      else
+        lease_may_return=0
+        echo "warning: the Treehouse project lock is no longer held, so the worktree $WT stays leased to $ID; run 'treehouse return --force $WT' from $PROJ_ABS once nothing runs in it" >&2
+      fi
+    fi
+    if [ "$lease_may_return" = 1 ] && [ -n "${T:-}" ] && [ "${HERDR_PROJECTED:-0}" -ne 1 ]; then
+      if fm_backend_kill "$BACKEND" "$T" "" "$W" 2>/dev/null; then
+        SPAWN_ENDPOINT_CLOSED=1
+      else
+        lease_may_return=0
+        echo "warning: could not close window $T after the failed spawn of $ID, so the worktree $WT stays leased; close the window, then run 'treehouse return --force $WT' from $PROJ_ABS" >&2
+      fi
+    fi
+    if [ "$lease_may_return" = 1 ]; then
+      rm -f "$WT/.claude/settings.local.json" 2>/dev/null || true
+      (cd "$PROJ_ABS" && TREEHOUSE_ROOT="$(fm_pool_treehouse_root)" treehouse return --force --if-lease-holder "$ID" "$WT") >/dev/null 2>&1 ||
+        echo "warning: could not return the leased worktree $WT for $ID; run 'treehouse return --force $WT' from $PROJ_ABS" >&2
+    fi
+    if [ "$lease_lock_taken" = 1 ]; then
+      fm_lock_release "$SPAWN_TREEHOUSE_PROJECT_LOCK" || true
     fi
   fi
   # A spawn that aborts after claiming its slot but before its record survives
@@ -4613,7 +4669,9 @@ spawn_endpoint_closes_on_abort() {
 }
 
 spawn_endpoint_hint() {
-  if spawn_endpoint_closes_on_abort; then
+  if [ -z "${T:-}" ]; then
+    printf 'no window was opened for it'
+  elif spawn_endpoint_closes_on_abort; then
     printf 'window %s is closed on exit, returning any pool slot it held' "$T"
   else
     printf 'inspect window %s' "$T"
@@ -4851,6 +4909,68 @@ freshen_spawn_worktree_base() { # <worktree> <base-branch> <project> <mode>; 2 w
     echo "error: pooled worktree '$worktree' is at '${actual:-unknown}', not current '$target' ('$expected'); refusing to launch" >&2
     return 1
   fi
+}
+
+# spawn_lease_worktree_first: take a Claude ship or scout worker's worktree
+# before its Herdr tab exists, so the tab opens inside it.
+# Herdr reopens a pane after a host restart in the folder the pane was created
+# in, so a tab created in the project clone comes back there, outside the copy
+# holding the worker's work and per-task settings. The tab therefore opens in the
+# worktree, and the worktree is taken here with a durable lease (`treehouse get
+# --lease`, the pattern the T3 backend uses) because there is no pane yet to run
+# the interactive `treehouse get` in, and a slot whose only claim is a process
+# lease reads as free once that process leaves it. The pool root is pinned the way
+# the pane path pins it. Everything the pane path checks after its `treehouse get`
+# is checked here, before any tab exists: the isolation guard, the slot's owner
+# claim, and the fresh base.
+# A lease taken here is handed back by spawn_abort_cleanup when the spawn fails
+# before its record exists, except in the two cases where handing it back would
+# cost someone else's work, which therefore leave it in place and say so: a
+# running task still claims the slot (returning it stops that worker), and the
+# slot holds uncommitted changes. Sets WT.
+spawn_lease_worktree_first() {
+  local treehouse_root lease_err lease_text='' lease_status=0
+  treehouse_root=$(fm_pool_treehouse_root)
+  lease_err=$(mktemp "${TMPDIR:-/tmp}/fm-spawn-lease.XXXXXX") || {
+    echo "error: could not create a scratch file to read treehouse's answer for $ID; no window was opened" >&2
+    exit 1
+  }
+  WT=$(cd "$PROJ_ABS" && TREEHOUSE_ROOT="$treehouse_root" treehouse get --lease --lease-holder "$ID" 2>"$lease_err") || lease_status=$?
+  lease_text=$(cat "$lease_err" 2>/dev/null || true)
+  rm -f "$lease_err"
+  if [ "$lease_status" -ne 0 ]; then
+    if fm_pool_parse_refusal "$lease_text"; then
+      spawn_refuse_pool_full
+    fi
+    [ -z "$lease_text" ] || printf '%s\n' "$lease_text" >&2
+    echo "error: treehouse get --lease failed to lease a worktree for $ID from $PROJ_ABS; no window was opened" >&2
+    exit 1
+  fi
+  [ -n "$WT" ] || {
+    echo "error: treehouse get --lease did not report a worktree for $ID; no window was opened" >&2
+    exit 1
+  }
+  validate_spawn_worktree "treehouse get --lease" "$WT (leased to $ID; once inspected, release it with 'treehouse return --force $WT' from $PROJ_ABS)"
+  SPAWN_LEASE_HELD=1
+  if fm_treehouse_pool_slot "$PROJ_ABS" "$WT"; then
+    if spawn_slot_owner_is_live "$WT"; then
+      SPAWN_LEASE_HELD=0
+      echo "error: Treehouse pool slot $WT is still claimed by running task $SPAWN_SLOT_OWNER_ID${SPAWN_SLOT_OWNER_HOME:+ (home $SPAWN_SLOT_OWNER_HOME)}, whose endpoint is alive; refusing to launch task $ID into a live worker's working copy. The slot stays leased to $ID and was not returned, because returning it would stop that worker, and no window was opened. Check bin/fm-crew-state.sh $SPAWN_SLOT_OWNER_ID; if its worker runs outside that copy, bin/fm-control.sh $SPAWN_SLOT_OWNER_ID relaunch puts it back; once $SPAWN_SLOT_OWNER_ID is cleaned up, its teardown returns the slot and clears this lease, then spawn $ID again." >&2
+      exit 1
+    fi
+    if ! fm_treehouse_slot_owner_claim "$WT" "$ID" "$FM_HOME"; then
+      echo "error: could not claim Treehouse pool slot $WT for task $ID; refusing to launch a worker whose slot cannot later be proved to be its own; the lease is returned and no window was opened" >&2
+      exit 1
+    fi
+    SPAWN_SLOT_CLAIMED=1
+  fi
+  freshen_spawn_worktree_base "$WT" "$BASE_BRANCH" "$PROJ_ABS" "$MODE" || {
+    if [ "$?" -eq 2 ]; then
+      SPAWN_LEASE_HELD=0
+      echo "error: $WT stays leased to $ID and keeps the changes it holds, and no window was opened; once inspected, release it with 'treehouse return --force $WT' from $PROJ_ABS" >&2
+    fi
+    exit 1
+  }
 }
 
 herdr_projection_meta_field_exact() { # <meta> <key>
@@ -5133,6 +5253,24 @@ EOF
     WT_TARGET=$T
   fi
 else
+  # A Claude ship or scout worker on Herdr leases its worktree first and opens
+  # its tab inside it (spawn_lease_worktree_first). A task that already has a
+  # record or a presentation journal is a recovery, which keeps the tab where
+  # its recorded endpoint put it.
+  SPAWN_TAB_CWD=$PROJ_ABS
+  if [ "$BACKEND" = herdr ] && [ "$KIND" != secondmate ]; then
+    case "$HARNESS" in
+    claude*)
+      if [ ! -e "$STATE/$ID.meta" ] && [ ! -L "$STATE/$ID.meta" ] &&
+        [ ! -e "$(fm_backend_herdr_projection_journal_path "$STATE" "$ID")" ] &&
+        [ ! -L "$(fm_backend_herdr_projection_journal_path "$STATE" "$ID")" ]; then
+        SPAWN_LEASE_FIRST=1
+        spawn_lease_worktree_first
+        SPAWN_TAB_CWD=$WT
+      fi
+      ;;
+    esac
+  fi
   case "$BACKEND" in
   tmux)
     SES=$(fm_backend_tmux_container_ensure)
@@ -5303,7 +5441,7 @@ else
             HERDR_PROJECTION_ID=$(fm_backend_herdr_projection_journal_create "$STATE" "$ID") || exit 1
             HERDR_PROJECTION_LABEL=$(fm_backend_herdr_projection_workspace_label "$ID" "$HERDR_PROJECTION_ID")
             if ! FM_HOME="$HERDR_LABEL_HOME" fm_backend_herdr_projection_create_task \
-              "$PROJ_ABS" "$HERDR_PROJECTION_LABEL" "$W"; then
+              "$SPAWN_TAB_CWD" "$HERDR_PROJECTION_LABEL" "$W"; then
               if [ "${FM_BACKEND_HERDR_PROJECTION_CLEANUP_SAFE:-0}" = 1 ]; then
                 HERDR_PROJECTION_ABORT_CLEANUP=1
                 HERDR_PROJECTION_ABORT_SESSION=$FM_BACKEND_HERDR_PROJECTION_SESSION
@@ -5367,7 +5505,7 @@ else
       HERDR_SEEDED_DEFAULT_TAB_ID=${HERDR_CONTAINER_RAW#*$'\t'}
       HERDR_SES=${CONTAINER%%:*}
       HERDR_WORKSPACE_ID=${CONTAINER#*:}
-      HERDR_TASK_IDS=$(FM_HOME="$HERDR_LABEL_HOME" fm_backend_herdr_create_task "$CONTAINER" "$HERDR_TAB_LABEL" "$PROJ_ABS" "$HERDR_SEEDED_DEFAULT_TAB_ID") || exit 1
+      HERDR_TASK_IDS=$(FM_HOME="$HERDR_LABEL_HOME" fm_backend_herdr_create_task "$CONTAINER" "$HERDR_TAB_LABEL" "$SPAWN_TAB_CWD" "$HERDR_SEEDED_DEFAULT_TAB_ID") || exit 1
       read -r HERDR_TAB_ID HERDR_PANE_ID <<EOF
 $HERDR_TASK_IDS
 EOF
@@ -6166,8 +6304,9 @@ elif [ "$RELAUNCH" -eq 1 ]; then
   fi
   [ "$KIND" = secondmate ] || validate_spawn_worktree "relaunch" "$T"
 elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
-  # A t3code slot was leased and validated in its target branch above.
-  if [ "$BACKEND" != t3code ]; then
+  # A t3code slot was leased and validated in its target branch above, and a
+  # lease-first Herdr slot (spawn_lease_worktree_first) before its tab existed.
+  if [ "$BACKEND" != t3code ] && [ "$SPAWN_LEASE_FIRST" != 1 ]; then
     # Treehouse's own pool identity is keyed only by the project's remote URL
     # (repo-basename + hash of origin), never by which home is asking, so two
     # homes cloning the same project from the same origin would otherwise share
@@ -6258,7 +6397,7 @@ elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
   # under its successor.
   # Written under the Treehouse project lock held from before slot allocation
   # through metadata publication, so no other spawn or return sees a half-claim.
-  if fm_treehouse_pool_slot "$PROJ_ABS" "$WT"; then
+  if [ "$SPAWN_LEASE_FIRST" != 1 ] && fm_treehouse_pool_slot "$PROJ_ABS" "$WT"; then
     spawn_refuse_live_slot_owner "$WT"
     if ! fm_treehouse_slot_owner_claim "$WT" "$ID" "$FM_HOME"; then
       echo "error: could not claim Treehouse pool slot $WT for task $ID; refusing to launch a worker whose slot cannot later be proved to be its own; $(spawn_endpoint_hint)" >&2
@@ -6267,7 +6406,7 @@ elif [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
     SPAWN_SLOT_CLAIMED=1
   fi
 fi
-if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$BACKEND" != t3code ]; then
+if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$BACKEND" != t3code ] && [ "$SPAWN_LEASE_FIRST" != 1 ]; then
   freshen_spawn_worktree_base "$WT" "$BASE_BRANCH" "$PROJ_ABS" "$MODE" || exit 1
 fi
 

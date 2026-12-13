@@ -905,7 +905,14 @@ The portable halves are pinned by `tests/fm-backend-herdr.test.sh` (the read, ag
 
 After a host restart Herdr reopens each Claude pane itself: it starts a shell in the pane's saved folder and types its own `claude --resume <id>`, with no launch environment and no launch flags.
 Claude restores the conversation, the session name, the model, and the appended system prompt from its own transcript, but nothing else a launch line carried.
-So a Claude ship or scout worker's setup does not ride the launch line; it lives in the worker's worktree, the folder the reopened pane starts in:
+So a Claude ship or scout worker's tab opens inside its worktree, and its setup does not ride the launch line; it lives in that worktree, the folder the reopened pane starts in.
+The spawn therefore leases the worktree first, with a durable `treehouse get --lease --lease-holder <id>` and the home's pool root pinned, and only then creates the tab with the worktree as its folder.
+The isolation guard, the slot's owner claim, and the base refresh all run before any tab exists.
+A pool at its maximum, a slot a running task still claims, and a slot holding uncommitted changes refuse with no tab opened, and the last two leave the lease in place, because handing it back would stop that worker or discard those changes.
+Any other failure before the task record exists closes the tab and returns the lease, only while it still names this task.
+A relaunch, a task that already has a record or a presentation journal, a secondmate, and every other harness keep the pane-typed `treehouse get` and a tab opened in the project.
+Teardown returns the leased slot as it returns every other slot.
+The setup is split between the worktree and the launch line:
 
 - The per-task `.claude/settings.local.json` is the single carrier of the worker's `env` block (`FM_TASK_ID`, `FM_TASK_INBOX`, `GOTMPDIR`, `COMPACT_ADVISER_DISABLE`, the two `CLAUDE_CODE_*` switches, the git hook entry, `LAVISH_AXI_HOST`), its `permissions` (the inbox acknowledgement allow rule and the four task folders as `additionalDirectories`), `feedbackDrafts`, the attribution policy, `effortLevel`, the context gauge, and the busy, captain-typed, and waker hooks, with the waker naming its inbox itself.
   `bin/fm-spawn.sh`'s `write_claude_task_settings` owns the content, and the T3 backend keeps its own environment channel.
