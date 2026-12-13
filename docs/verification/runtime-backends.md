@@ -2355,6 +2355,52 @@ poll 8: {"agent_status":"working","session":".../2026-09-21T14-10-08-776Z_01a0c4
 
 The read that supplies the reference is `bin/backends/herdr.sh`'s `fm_backend_herdr_pane_agent_session_ref`, the per-harness rule is `bin/fm-control-lib.sh`'s `fm_control_relaunch_resume_flag`, and the launch argument is composed by `relaunch_resume_args` in `bin/fm-spawn.sh`; `docs/herdr-backend.md` "Agent status authority and relaunch" owns the contract. Nothing here changes `resume` as a control verb, and only a relaunch asks for it.
 
+### Resuming a reopened Claude worker
+
+A Claude ship or scout worker on Herdr opens its tab inside a worktree it leased first, carries its launch setup in that worktree's per-task settings, and reports its own resume command to Herdr from a `SessionStart` hook; [Resuming a reopened Claude worker](../herdr-backend.md#resuming-a-reopened-claude-worker) owns the design.
+Measured 2026-12-13 against Claude Code 2.1.346, Herdr 0.9.5, and Treehouse v3.1.8 on macOS (Darwin 25.4.0), with the model `haiku`, in an isolated `fm-lab-` Herdr session and a lab home, driving the real `bin/fm-spawn.sh`, `bin/fm-control.sh`, `bin/fm-worker-cwd.sh`, and `bin/fm-teardown.sh`.
+Four workers ran at once: two on the default Claude account (rs-a with the report, rs-b with `config/herdr-resume-report` off) and two on a second account (rs-c with the report, rs-d without it).
+The lab stopped its session and re-attached a viewer, which is how Herdr restores a pane after a host restart.
+
+```sh
+FM_CLAUDE_WORKER_RESUME_LIVE_E2E=1 FM_CLAUDE_WORKER_RESUME_LIVE_ACCOUNT=<second Claude config dir> \
+  tests/fm-claude-worker-resume-live-e2e.test.sh
+```
+
+Observed evidence lines (paths and ids elided):
+
+```text
+[rs-a] saved folder == worktree; treehouse slot status: leased, leased to rs-a
+[rs-b] saved folder == worktree; treehouse slot status: leased, leased to rs-b
+[rs-c] saved folder == worktree; treehouse slot status: leased, leased to rs-c
+[rs-d] saved folder == worktree; treehouse slot status: leased, leased to rs-d
+[rs-a] resume report delivered: <session> ok
+[rs-c] resume report delivered: <session> ok
+[rs-a] restored: claude --dangerously-skip-permissions --resume <session>
+[rs-b] restored: claude --resume <session>
+[rs-c] restored: claude --dangerously-skip-permissions --resume <session>
+[rs-d] NOT restored by Herdr alone; screen: No conversation found with session ID: <session>
+[rs-b] misplaced-worker check: WORKER_MISSING_SETUP: task rs-b: ... its command line carries no permission flag while this home's config says bypass ... [eligible=yes: idle, empty composer, no captain typing]
+[rs-d] misplaced-worker check: WORKER_MISSING_SETUP: task rs-d: ... [eligible=yes: idle, empty composer, no captain typing]
+relaunched rs-b harness=claude ... resumed=<session>
+relaunched rs-d harness=claude ... resumed=<session>
+[rs-a] first steer woke the resumed worker
+[rs-a] a bare inbox record woke it with nobody typing
+[rs-a] torn down; slot is available with no lease
+all fm-claude-worker-resume live checks passed
+```
+
+What this establishes:
+
+- The saved folder of each tab is its worktree, and Treehouse holds the slot leased to the task until teardown returns it.
+- With the report, Herdr's own restore typed the worker's reported command, so a worker on either account came back in its worktree with the same conversation and the permission flag, nothing typed by anyone.
+  The second account is the case a plain resume cannot restore.
+- Without the report, Herdr's plain resume brought the default-account worker back without the flag, and a worker on the second account came back as `No conversation found`, which only the Conn organizer's account-aware restore reopens (typed by hand in the lab; the organizer was not touched).
+  In both cases the misplaced-worker check named the missing setup and judged the worker eligible, `relaunch --resume` put the same conversation back under the flag and its account, and the check was then silent.
+- A resumed worker has run no turn, so its Stop-hook waiter is not armed: the first steer reaches it through the doorbell `fm-send` types, and after that turn a bare inbox record wakes it with nobody typing.
+
+The `claude`, `herdr`, and `treehouse` binaries are required and an absent one fails the guard, which spends model tokens and so stays opt-in; run it after every Claude Code or Herdr upgrade.
+
 ### Adopting a pane the agent moved to
 
 Measured on macOS arm64 against Herdr 0.9.5 (client protocol 22) in isolated `fm-lab-` sessions (`bin/fm-herdr-lab.sh`), on 2026-11-16 (the pre-change and post-change comparison) and 2026-11-17 (the registration probe and the lab suite).

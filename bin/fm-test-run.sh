@@ -415,7 +415,8 @@ family_for_basename() {
     fm-ask-ring-idle-herdr-lab-e2e.test.sh|\
     fm-backend-rex-composer-live-e2e.test.sh|\
     fm-watch-wedge-cap-live.test.sh|fm-read-repetition-live.test.sh|\
-    fm-secondmate-context-live-e2e.test.sh|fm-pool-treehouse-live-e2e.test.sh)
+    fm-secondmate-context-live-e2e.test.sh|fm-pool-treehouse-live-e2e.test.sh|\
+    fm-claude-worker-resume-live-e2e.test.sh)
       printf '%s\n' live-harness-optin
       ;;
     fm-backend-herdr.test.sh|fm-backend-tmux-smoke.test.sh|fm-backend.test.sh|\
@@ -429,6 +430,7 @@ family_for_basename() {
     fm-trace-context-spawn.test.sh|fm-spawn-worktree-settle.test.sh|\
     fm-spawn-compact-adviser-disable.test.sh|\
     fm-spawn-compact-adviser-disable-remote.test.sh|\
+    fm-spawn-herdr-lease-first.test.sh|fm-claude-resume-report.test.sh|\
     fm-project-capacity.test.sh|fm-codex-session-report.test.sh|\
     fm-teardown-endpoint-safety.test.sh)
       printf '%s\n' backend-dispatch
@@ -804,7 +806,9 @@ tests/fm-classify-decision-key.test.sh 4362
 tests/fm-claude-resume-rearm-live-e2e.test.sh 80
 tests/fm-claude-stop-autoarm-live-e2e.test.sh 73
 tests/fm-claude-stop-autoarm.test.sh 61189
+tests/fm-claude-resume-report.test.sh 7100
 tests/fm-claude-trust.test.sh 12010
+tests/fm-claude-worker-resume-live-e2e.test.sh 80
 tests/fm-cmux-claude-composer-live-e2e.test.sh 77
 tests/fm-codex-continuity-live-e2e.test.sh 108
 tests/fm-codex-hook-layer-live-e2e.test.sh 108
@@ -949,6 +953,7 @@ tests/fm-shared-captain-inheritance.test.sh 7991
 tests/fm-spawn-compact-adviser-disable-remote.test.sh 38561
 tests/fm-spawn-compact-adviser-disable.test.sh 21654
 tests/fm-spawn-dispatch-profile.test.sh 197548
+tests/fm-spawn-herdr-lease-first.test.sh 80000
 tests/fm-spawn-orca-worktree.test.sh 2400
 tests/fm-spawn-pool-base-freshen.test.sh 68652
 tests/fm-spawn-pool-full.test.sh 24643

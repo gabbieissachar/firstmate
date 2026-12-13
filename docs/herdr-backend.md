@@ -934,6 +934,7 @@ So the worker reports its own resume command to Herdr:
 A worker that still comes back without its setup, because the report failed or was withdrawn, a restore typed the plain command, or the worker predates this design, is found by [`bin/fm-worker-cwd.sh`](../bin/fm-worker-cwd.sh) at session start and put back by `bin/fm-control.sh <id> relaunch --resume` ([`agent-control.md`](agent-control.md#transactional-relaunch)).
 Firstmate runs that relaunch itself, one worker at a time, only for a worker whose own session record says idle, whose composer reads empty, and which the captain neither drives nor has typed to within a day; it lists every other worker.
 The Conn organizer's own account-aware restore still types `CLAUDE_CONFIG_DIR=<account> claude --resume <id>` for a pane Herdr's command failed on, and with the tab opened in the worktree that command lands where the setup is, but it carries no permission flag, so the same check names that worker too.
+[`verification/runtime-backends.md`](verification/runtime-backends.md#resuming-a-reopened-claude-worker) records the live measurement of the whole path, including both accounts and the fallback with the report withdrawn, and the guard that refreshes it.
 
 ## Moved panes and the session reference
 
