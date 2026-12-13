@@ -2723,8 +2723,18 @@ fi
 case "${1:-} ${2:-}" in
   'pane get')
     if [ "${3:-}" = "$(cat "$D/herdr-pane")" ]; then
-      printf '{"result":{"pane":{"pane_id":"%s","foreground_cwd":"%s"}}}\n' \
-        "${3:-}" "$(cat "$D/cwd")"
+      # A case that models the folder Herdr saves for a pane (the pane's own
+      # shell, reported as `cwd`) writes it to herdr-saved-cwd; every other case
+      # reports the foreground folder alone, as before.
+      saved=
+      [ ! -f "$D/herdr-saved-cwd" ] || saved=$(cat "$D/herdr-saved-cwd")
+      if [ -n "$saved" ]; then
+        printf '{"result":{"pane":{"pane_id":"%s","cwd":"%s","foreground_cwd":"%s"}}}\n' \
+          "${3:-}" "$saved" "$(cat "$D/cwd")"
+      else
+        printf '{"result":{"pane":{"pane_id":"%s","foreground_cwd":"%s"}}}\n' \
+          "${3:-}" "$(cat "$D/cwd")"
+      fi
     else
       # Only the pane this case says survived can be read back. Any other pane
       # id is structurally gone, which is herdr's `pane_not_found`.
@@ -2732,7 +2742,14 @@ case "${1:-} ${2:-}" in
     fi
     exit 0 ;;
   'agent get')
-    if [ -f "$D/herdr-agent-ref" ]; then
+    if [ -f "$D/herdr-lifecycle" ]; then
+      # Lifecycle cases: the agent runs from the start and ends on /exit.
+      if [ -f "$D/herdr-claude-running" ]; then
+        printf '{"result":{"agent":{"agent_status":"idle"}}}\n'
+      else
+        printf '{"error":{"code":"agent_not_found"}}\n'
+      fi
+    elif [ -f "$D/herdr-agent-ref" ]; then
       # A live agent whose status authority Herdr bound to a session reference.
       cat "$D/herdr-agent-ref"
     elif [ -f "$D/herdr-agent-registration" ]; then
@@ -2748,7 +2765,7 @@ case "${1:-} ${2:-}" in
   'pane process-info')
     # A retained registration with a shell-only pane models an exited agent
     # whose Herdr status authority still belongs to its previous session.
-    if [ -f "$D/herdr-agent-registration" ]; then
+    if [ -f "$D/herdr-agent-registration" ] || { [ -f "$D/herdr-lifecycle" ] && [ ! -f "$D/herdr-claude-running" ]; }; then
       printf '{"result":{"type":"pane_process_info","process_info":{"pane_id":"%s","shell_pid":4242,"foreground_processes":[]}}}\n' \
         "$(cat "$D/herdr-pane")"
     else
@@ -2768,9 +2785,31 @@ case "${1:-} ${2:-}" in
       ". '"*"'") staged=${payload#". '"}; staged=${staged%"'"}; [ ! -f "$staged" ] || payload=$(cat "$staged") ;;
     esac
     case "$payload" in
-      *'encode launch-brief'* | *'Firstmate operational input waiting: read'*)
+      /exit | /quit)
+        rm -f "$D/herdr-claude-running" ;;
+      *'encode launch-brief'* | *'Firstmate operational input waiting: read'* | *' --resume '*)
         printf '%s\n' "$payload" > "$D/launched-command"
-        : > "$D/herdr-agent-live" ;;
+        : > "$D/herdr-agent-live"
+        [ ! -f "$D/herdr-lifecycle" ] || : > "$D/herdr-claude-running" ;;
+    esac
+    exit 0 ;;
+  'pane read')
+    # Lifecycle cases only: a running agent shows an empty bordered composer, the
+    # shape the control plane requires before it types /exit.
+    if [ -f "$D/herdr-lifecycle" ] && [ -f "$D/herdr-claude-running" ]; then
+      printf '╭────╮\n│    │\n╰────╯\n'
+    fi
+    exit 0 ;;
+  'pane run')
+    # One line typed into the pane's own shell and submitted. Only a `cd` changes
+    # anything a case reads: it moves the foreground folder and, with no subshell
+    # in front of the pane's shell, the folder Herdr saves for the pane too.
+    payload=${4:-}
+    case "$payload" in
+      "cd -- '"*"'")
+        path=${payload#"cd -- '"}; path=${path%"'"}
+        printf '%s' "$path" > "$D/cwd"
+        [ ! -f "$D/herdr-saved-cwd" ] || printf '%s' "$path" > "$D/herdr-saved-cwd" ;;
     esac
     exit 0 ;;
   'workspace list')
@@ -2889,6 +2928,48 @@ test_resume_refuses_when_herdr_names_another_conversation() {
   assert_no_grep "pane send-text" "$dir/fake/herdr-log" "nothing may be typed into a pane whose conversation is in doubt"
   rm -f "$dir/fake/herdr-agent-ref"
   pass "fm-control relaunch --resume: refuses before stopping anything when Herdr's pane record names another conversation"
+}
+
+# Herdr reopens a pane's shell in the folder it saved for the pane - the pane's
+# own shell, reported as `cwd` - and never in the foreground process's folder
+# (docs/herdr-backend.md "Resuming a reopened Claude worker"). A worker a host
+# restart left in the project clone is therefore put back for good only if the
+# relaunch moves that saved folder too, which it does by typing the `cd` into the
+# pane's own shell before the launch line: the next restart then reopens the
+# worker in its worktree with no fresh tab.
+test_herdr_resume_relaunch_moves_the_saved_folder_into_the_worktree() {
+  local dir out rc exit_line cd_line launch_line
+  herdr_case_or_skip resume-folder rsf1 || {
+    echo "skip - herdr resume needs jq (the herdr adapter parses JSON with it)"
+    return 0
+  }
+  dir=$HERDR_CASE_DIR
+  rm -f "$dir/fake/herdr-stopped"
+  # The shape a restart leaves: the pane's own shell was reopened in its saved
+  # folder, the project clone, and a plain resume runs there.
+  : > "$dir/fake/herdr-lifecycle"
+  : > "$dir/fake/herdr-claude-running"
+  printf '%s' "$dir/proj" > "$dir/fake/cwd"
+  printf '%s' "$dir/proj" > "$dir/fake/herdr-saved-cwd"
+  write_claude_session "$dir" 4243 "$RESUME_SID"
+  out=$(run_control "$dir" rsf1 relaunch --resume); rc=$?
+  expect_code 0 "$rc" "a worker restored in the project clone is put back"$'\n'"$out"
+  assert_contains "$out" "resumed=$RESUME_SID" "the outcome should name the conversation it resumed"
+  exit_line=$(grep -nF 'pane send-text %7 /exit' "$dir/fake/herdr-log" | head -n 1 | cut -d: -f1)
+  cd_line=$(grep -nF "pane run %7 cd -- '$dir/wt'" "$dir/fake/herdr-log" | head -n 1 | cut -d: -f1)
+  # The launch arrives as a short line sourcing the staged launch file.
+  launch_line=$(grep -nF "pane send-text %7 . '" "$dir/fake/herdr-log" | head -n 1 | cut -d: -f1)
+  assert_contains "$(cat "$dir/fake/launched-command")" "--resume '$RESUME_SID'" "the replacement must resume the conversation the running agent held"
+  [ -n "$exit_line" ] || fail "the old agent was never exited"
+  [ -n "$cd_line" ] || fail "no cd into the recorded worktree was typed into the pane: $(cat "$dir/fake/herdr-log")"
+  [ -n "$launch_line" ] || fail "the resume launch was never typed: $(cat "$dir/fake/herdr-log")"
+  [ "$exit_line" -lt "$cd_line" ] && [ "$cd_line" -lt "$launch_line" ] \
+    || fail "the order must be exit ($exit_line), then cd into the worktree ($cd_line), then the launch ($launch_line)"
+  [ "$(cat "$dir/fake/herdr-saved-cwd")" = "$dir/wt" ] \
+    || fail "the folder Herdr saves for the pane is '$(cat "$dir/fake/herdr-saved-cwd")', not the worktree, so the next restart would reopen it in the project clone"
+  [ "$(cat "$dir/fake/cwd")" = "$dir/wt" ] || fail "the pane's foreground folder is not the worktree"
+  assert_not_contains "$(cat "$dir/fake/herdr-log")" "tab create" "a moved worker keeps its own tab; no fresh tab is opened"
+  pass "fm-control relaunch --resume on Herdr: a worker restored in the project clone is put back with its saved folder in the worktree, so the next restart keeps it there"
 }
 
 test_herdr_relaunch_resumes_only_the_registered_pi_session() {
@@ -3329,6 +3410,7 @@ test_resume_refuses_before_stopping_when_the_conversation_is_not_under_the_launc
 test_resume_refuses_a_worker_that_is_not_claude
 test_resume_flag_belongs_to_relaunch_only
 test_resume_refuses_when_herdr_names_another_conversation
+test_herdr_resume_relaunch_moves_the_saved_folder_into_the_worktree
 test_herdr_relaunch_resumes_only_the_registered_pi_session
 test_herdr_reclaim_adopts_a_pane_that_outlived_its_server
 test_herdr_exit_reports_already_stopped_when_the_pane_outlived_its_server

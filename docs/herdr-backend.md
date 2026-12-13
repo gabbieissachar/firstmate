@@ -936,6 +936,15 @@ Firstmate runs that relaunch itself, one worker at a time, only for a worker who
 The Conn organizer's own account-aware restore still types `CLAUDE_CONFIG_DIR=<account> claude --resume <id>` for a pane Herdr's command failed on, and with the tab opened in the worktree that command lands where the setup is, but it carries no permission flag, so the same check names that worker too.
 [`verification/runtime-backends.md`](verification/runtime-backends.md#resuming-a-reopened-claude-worker) records the live measurement of the whole path, including both accounts and the fallback with the report withdrawn, and the guard that refreshes it.
 
+Where a moved worker comes back follows from which folder Herdr saves.
+Herdr saves one folder per pane, the folder of the pane's own shell, which `herdr pane list` reports as `cwd`, and reopens the pane there; `foreground_cwd` follows whatever runs in front of that shell and is never saved.
+A `treehouse get` typed into a tab opened in the project moves only `foreground_cwd`, so a worker spawned that way runs in its worktree while its saved folder stays the project clone, and nothing looks wrong until a restart reopens it there.
+`relaunch --resume` moves the saved folder as well, because the relaunch types `cd -- <worktree>` into the pane's own shell before it launches, so a worker that a restart left in the clone comes back in its worktree after the next restart too, in the tab it already has.
+No fresh tab is needed for that, and the relaunch never opens one for a pane that still exists.
+One shape keeps its old saved folder: a worker still inside the `treehouse get` subshell its own spawn opened, whose pane has not been reopened since, because the relaunch's `cd` reaches that subshell rather than the pane's own shell.
+Such a worker shows a `cwd` different from its `foreground_cwd` while its agent runs in the worktree, and the restart that reopens it leaves it in the clone, where `relaunch --resume` moves it as above.
+[`verification/runtime-backends.md`](verification/runtime-backends.md#where-a-moved-claude-worker-comes-back) records the measurement, including that case.
+
 ## Moved panes and the session reference
 
 `herdr pane list` reports, for a pane whose agent integration has reported one, the session reference Herdr bound to it (`agent_session`).

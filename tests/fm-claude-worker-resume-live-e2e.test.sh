@@ -19,7 +19,13 @@
 #      silent;
 #   4. a steer wakes a resumed worker through the doorbell, and after that turn a
 #      bare inbox record wakes it again with nobody typing;
-#   5. teardown returns the leased slot.
+#   5. a worker a restart left in the project clone (worker E, put in that shape
+#      before the restart, which is what Herdr's restore does to a worker whose tab
+#      was first opened in the clone) comes back there, is named by the check, is put
+#      back by `relaunch --resume` with the folder Herdr saves for its pane now the
+#      worktree, and after a SECOND restart is reopened in its worktree with the same
+#      conversation, in the tab it already had;
+#   6. teardown returns the leased slot.
 # With FM_CLAUDE_WORKER_RESUME_LIVE_ACCOUNT=<second Claude config dir> it also runs
 # workers C and D under that account, which is what a plain resume cannot restore:
 # a worker whose report is withdrawn comes back as "No conversation found", and the
@@ -249,6 +255,10 @@ if [ -n "$ACCOUNT" ]; then
   spawn_worker rs-c "$ACCOUNT" on
   spawn_worker rs-d "$ACCOUNT" off
 fi
+# Worker E is displaced into the project clone below, so its restore is a plain
+# resume like a worker that never reported one; the report is turned on again
+# before it is put back, as it is on every home that has not withdrawn it.
+spawn_worker rs-e '' off
 
 # ---------------------------------------------------------------- 1. lease-first
 for id in "${WORKERS[@]}"; do
@@ -289,30 +299,66 @@ for id in "${WORKERS[@]}"; do
 done
 pass "live: reporting workers delivered their resume command to Herdr; withdrawn ones sent nothing"
 
-# ---------------------------------------------------------------- the "restart"
-evidence "=== stopping the lab Herdr session (a host restart) ==="
-env PATH="$ORIGINAL_PATH" "$LAB_HELPER" stop "$SESSION" >/dev/null || fail "could not stop the lab session"
-sleep 3
-env PATH="$ORIGINAL_PATH" "$LAB_HELPER" provision "$SESSION" >/dev/null || fail "could not re-provision the lab session"
-env PATH="$ORIGINAL_PATH" "$LAB_HELPER" viewer start "$SESSION" >/dev/null || evidence "viewer start failed (the restore may wait for a client)"
-sleep 8
-evidence "after restore, panes: $(lab pane list | jq -c '[.result.panes[] | {pane_id, cwd, agent, session: .agent_session.value}]')"
+# The two folders Herdr reports for a pane: `cwd` is the folder of the pane's own
+# shell, which is the one it saves and reopens the pane in, and `foreground_cwd` is
+# where whatever runs in front of that shell is.
+saved_folder() { pane_row "$1" | jq -r '.cwd // empty'; }
+foreground_folder() { pane_row "$1" | jq -r '.foreground_cwd // empty'; }
+real_dir() { (cd -P "$1" 2>/dev/null && pwd -P) || printf '%s' "$1"; }
+saved_folder_is() { [ "$(real_dir "$(saved_folder "$1")")" = "$(real_dir "$2")" ]; }
+no_claude() { [ -z "$(claude_pid "$1")" ]; }
 
-# A restored pane's id is stable; wait for each to hold a claude process or say why not.
-for id in "${WORKERS[@]}"; do
-  ok=0
-  for _ in $(seq 1 90); do
-    if screen "$id" | grep -q 'No conversation found'; then break; fi
-    dialogs "$id"
-    if [ -n "$(claude_pid "$id")" ]; then sleep 4; ok=1; break; fi
-    sleep 1
+# ---------------------------------------------------------------- displaced worker
+# A worker whose tab was first opened in the project clone (every worker started
+# before the lease-first design) has a saved folder that is the clone while its
+# agent runs in the worktree, and a restart reopens it in the clone. Herdr's own
+# restore leaves that worker running in the clone; worker E is put in that same
+# state here with the real exit verb, a cd typed into the pane's own shell (which
+# is what moves the folder Herdr saves) and the plain resume the restore types.
+displace_into_clone() { # <id>
+  local id=$1 out
+  out=$(fm_env "$ROOT/bin/fm-control.sh" "$id" exit 2>&1) || fail "[$id] could not exit the worker before displacing it: $out"
+  wait_until 60 no_claude "$id" || fail "[$id] Claude is still running after exit"
+  lab pane run "${W_PANE[$id]}" "cd -- '$PROJ'" >/dev/null || fail "[$id] could not type the cd into the pane's shell"
+  wait_until 20 saved_folder_is "$id" "$PROJ" || fail "[$id] the folder Herdr saves for the pane did not follow the cd: '$(saved_folder "$id")'"
+  lab pane run "${W_PANE[$id]}" "claude --resume ${W_SID[$id]}" >/dev/null || fail "[$id] could not type the plain resume"
+  wait_claude "$id" 120 || { screen "$id" | tail -n 12; fail "[$id] the displaced worker never became ready"; }
+  [ "$(session_id "$id")" = "${W_SID[$id]}" ] || fail "[$id] the displaced worker holds another conversation"
+}
+displace_into_clone rs-e
+pid=$(claude_pid rs-e)
+[ "$(real_dir "$(cwd_of_pid "$pid")")" = "$(real_dir "$PROJ")" ] || fail "[rs-e] the displaced worker does not run in the project clone: $(cwd_of_pid "$pid")"
+evidence "[rs-e] displaced: saved folder=$(saved_folder rs-e) foreground=$(foreground_folder rs-e) agent cwd=$(cwd_of_pid "$pid") (worktree ${W_WT[rs-e]})"
+
+# ---------------------------------------------------------------- the "restart"
+restart_lab() { # <label>
+  evidence "=== stopping the lab Herdr session (a host restart: $1) ==="
+  env PATH="$ORIGINAL_PATH" "$LAB_HELPER" viewer stop "$SESSION" >/dev/null 2>&1 || true
+  env PATH="$ORIGINAL_PATH" "$LAB_HELPER" stop "$SESSION" >/dev/null || fail "could not stop the lab session"
+  sleep 3
+  env PATH="$ORIGINAL_PATH" "$LAB_HELPER" provision "$SESSION" >/dev/null || fail "could not re-provision the lab session"
+  env PATH="$ORIGINAL_PATH" "$LAB_HELPER" viewer start "$SESSION" >/dev/null || evidence "viewer start failed (the restore may wait for a client)"
+  sleep 8
+  evidence "after restore, panes: $(lab pane list | jq -c '[.result.panes[] | {pane_id, cwd, foreground_cwd, agent, session: .agent_session.value}]')"
+
+  # A restored pane's id is stable; wait for each to hold a claude process or say why not.
+  local id ok
+  for id in "$@"; do
+    ok=0
+    for _ in $(seq 1 90); do
+      if screen "$id" | grep -q 'No conversation found'; then break; fi
+      dialogs "$id"
+      if [ -n "$(claude_pid "$id")" ]; then sleep 4; ok=1; break; fi
+      sleep 1
+    done
+    if [ "$ok" = 1 ]; then
+      evidence "[$id] restored: claude pid=$(claude_pid "$id") cmdline: $(cmdline_of "$id")"
+    else
+      evidence "[$id] NOT restored by Herdr alone; screen: $(screen "$id" | grep -E 'No conversation|claude|resume' | head -n 3 | tr '\n' '|')"
+    fi
   done
-  if [ "$ok" = 1 ]; then
-    evidence "[$id] restored: claude pid=$(claude_pid "$id") cmdline: $(cmdline_of "$id")"
-  else
-    evidence "[$id] NOT restored by Herdr alone; screen: $(screen "$id" | grep -E 'No conversation|claude|resume' | head -n 3 | tr '\n' '|')"
-  fi
-done
+}
+restart_lab "first" "${WORKERS[@]}"
 
 has_flag() { cmdline_of "$1" | grep -qF -- '--dangerously-skip-permissions'; }
 
@@ -333,6 +379,7 @@ pass "live: a worker that reported its resume command comes back from Herdr's ow
 # ---------------------------------------------------------------- 3. the fallback
 for id in "${WORKERS[@]}"; do
   [ "${W_REPORT[$id]}" = off ] || continue
+  [ "$id" != rs-e ] || continue # the displaced worker has its own section below
   pid=$(claude_pid "$id")
   if [ -z "$pid" ]; then
     # A plain resume under the wrong account finds no conversation: the case only the
@@ -365,6 +412,40 @@ for id in "${WORKERS[@]}"; do
 done
 pass "live: a worker whose report was withdrawn is named by the check and put back, same conversation, by the resume relaunch"
 
+# ---------------------------------------------------------------- 3b. the displaced worker
+# What the restart did to worker E is what it does to a worker whose tab was first
+# opened in the project clone: the pane comes back in its saved folder, the clone,
+# running a plain resume with none of the task's setup. The relaunch must put it
+# back AND leave the pane saved in the worktree, so the next restart does not do
+# the same again.
+id=rs-e
+pid=$(claude_pid "$id")
+[ -n "$pid" ] || fail "[$id] Herdr's own restore did not bring the displaced worker back: $(screen "$id" | tail -n 6)"
+[ "$(session_id "$id")" = "${W_SID[$id]}" ] || fail "[$id] the restored worker holds another conversation"
+[ "$(real_dir "$(cwd_of_pid "$pid")")" = "$(real_dir "$PROJ")" ] \
+  || fail "[$id] the restore did not reopen the displaced worker in the folder its pane was saved in: $(cwd_of_pid "$pid")"
+evidence "[$id] restored in the project clone: saved folder=$(saved_folder "$id") foreground=$(foreground_folder "$id") agent cwd=$(cwd_of_pid "$pid")"
+out=$(fm_env "$ROOT/bin/fm-worker-cwd.sh" "$id" 2>&1)
+evidence "[$id] misplaced-worker check: $out"
+case "$out" in
+  "WORKER_OUTSIDE_WORKTREE: task $id:"*"relaunch --resume"*"[eligible=yes"*) ;;
+  *) fail "[$id] the check did not name the worker outside its worktree and offer the resume relaunch: $out" ;;
+esac
+printf 'on\n' > "$CONFIG/herdr-resume-report"
+out=$(fm_env "$ROOT/bin/fm-control.sh" "$id" relaunch --resume 2>&1) || fail "[$id] relaunch --resume failed: $out"
+evidence "[$id] $out"
+wait_claude "$id" 120 || fail "[$id] the resumed worker never became ready"
+[ "$(session_id "$id")" = "${W_SID[$id]}" ] || fail "[$id] the resume relaunch started another conversation"
+[ "$(real_dir "$(cwd_of_pid "$(claude_pid "$id")")")" = "$(real_dir "${W_WT[$id]}")" ] \
+  || fail "[$id] the resumed worker does not run in its worktree: $(cwd_of_pid "$(claude_pid "$id")")"
+saved_folder_is "$id" "${W_WT[$id]}" \
+  || fail "[$id] the folder Herdr saves for the pane is '$(saved_folder "$id")', not the worktree '${W_WT[$id]}', so the next restart would reopen the worker in the project clone"
+[ -z "$(fm_env "$ROOT/bin/fm-worker-cwd.sh" "$id" 2>&1)" ] || fail "[$id] the check still reports the worker that was put back"
+wait_until 120 grep -qF "${W_SID[$id]} ok" "$STATE/$id.claude-resume" 2>/dev/null \
+  || fail "[$id] the resumed worker's report was not delivered: $(cat "$STATE/$id.claude-resume" 2>/dev/null || echo none)"
+evidence "[$id] put back: saved folder=$(saved_folder "$id") foreground=$(foreground_folder "$id") agent cwd=$(cwd_of_pid "$(claude_pid "$id")"); report: $(cat "$STATE/$id.claude-resume")"
+pass "live: a worker a restart left in the project clone is put back by the resume relaunch with the folder Herdr saves for its pane in the worktree"
+
 # ---------------------------------------------------------------- 4. waking
 # A resumed worker has run no turn yet, so its Stop-hook waiter is not armed: the
 # first steer reaches it through the doorbell fm-send types (the real steering
@@ -388,7 +469,30 @@ for id in "${WORKERS[@]}"; do
 done
 pass "live: a steer and then a bare inbox record wake every resumed worker, with nobody typing"
 
-# ---------------------------------------------------------------- 5. teardown returns the slot
+# ---------------------------------------------------------------- 4b. the second restart
+# The restart that matters for a moved worker: the first one put it in the clone,
+# the relaunch moved it back, and this one must reopen it in its worktree, in the
+# tab and pane it already has, with the same conversation. The workers that came
+# back in their worktree the first time must still do so.
+SECOND=(rs-a rs-b rs-e)
+[ -z "$ACCOUNT" ] || SECOND+=(rs-c)
+restart_lab "second" "${SECOND[@]}"
+for id in "${SECOND[@]}"; do
+  pid=$(claude_pid "$id")
+  [ -n "$pid" ] || fail "[$id] the second restore did not bring the worker back: $(screen "$id" | tail -n 6)"
+  [ "$(session_id "$id")" = "${W_SID[$id]}" ] || fail "[$id] the second restore holds another conversation"
+  [ "$(real_dir "$(cwd_of_pid "$pid")")" = "$(real_dir "${W_WT[$id]}")" ] \
+    || fail "[$id] the second restore reopened the worker in '$(cwd_of_pid "$pid")', not its worktree '${W_WT[$id]}'"
+  saved_folder_is "$id" "${W_WT[$id]}" || fail "[$id] the pane is saved in '$(saved_folder "$id")', not its worktree"
+  evidence "[$id] second restore: saved folder=$(saved_folder "$id") foreground=$(foreground_folder "$id") agent cwd=$(cwd_of_pid "$pid")"
+done
+# The displaced worker was put back while its report was on, so Herdr typed the
+# command it reported and the worker is back with its flag and its setup.
+has_flag rs-e || fail "[rs-e] the second restore did not bring back the permission flag: $(cmdline_of rs-e)"
+[ -z "$(fm_env "$ROOT/bin/fm-worker-cwd.sh" rs-e 2>&1)" ] || fail "[rs-e] the check reports the worker after the second restore: $(fm_env "$ROOT/bin/fm-worker-cwd.sh" rs-e 2>&1)"
+pass "live: after a second restart a worker the first restart left in the project clone comes back in its worktree, flag and conversation intact"
+
+# ---------------------------------------------------------------- 6. teardown returns the slot
 for id in "${WORKERS[@]}"; do
   wt_real=$(cd -P "${W_WT[$id]}" && pwd -P)
   out=$(fm_env "$ROOT/bin/fm-teardown.sh" "$id" --force 2>&1) || fail "[$id] teardown failed: $out"
