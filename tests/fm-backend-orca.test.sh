@@ -564,9 +564,17 @@ test_spawn_writes_orca_metadata_and_launches_harness() {
   [ -n "$staged" ] && [ -f "$staged" ] \
     || fail "spawn did not send Orca a readable staged launch command"
   launch=$(cat "$staged")
-  add_dirs="--add-dir '$(cd "$state" && pwd -P)/operational-inbox' --add-dir '$(cd "$state" && pwd -P)/$id.inbox' --add-dir '$(cd "$data" && pwd -P)/$id' --add-dir '$(cd "$ROOT" && pwd -P)/.agents/skills'"
-  assert_contains "$launch" "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --dangerously-skip-permissions $add_dirs --settings '{\"feedbackDrafts\":\"off\",\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}'" \
+  # The task folders, environment switches and policy keys ride the worktree's
+  # per-task settings file, so the launch itself is only the permission flag and
+  # what Claude keeps in its own transcript.
+  assert_contains "$launch" "claude --dangerously-skip-permissions --name " \
     "the staged launch sent through Orca did not select the Claude harness"
+  assert_not_contains "$launch" "--add-dir" "the Orca launch must not carry --add-dir"
+  assert_not_contains "$launch" "--settings" "the Orca launch must not carry inline --settings"
+  jq -e --arg a "$(cd "$state" && pwd -P)/operational-inbox" --arg b "$(cd "$state" && pwd -P)/$id.inbox" --arg c "$(cd "$data" && pwd -P)/$id" --arg d "$(cd "$ROOT" && pwd -P)/.agents/skills" \
+    '.permissions.additionalDirectories == [$a, $b, $c, $d] and .feedbackDrafts == "off" and .env.CLAUDE_CODE_SEND_FEEDBACK == "0"' \
+    "$wt/.claude/settings.local.json" >/dev/null \
+    || fail "the Orca worktree settings do not carry the task folders and launch switches: $(cat "$wt/.claude/settings.local.json" 2>&1)"
   rm -rf "/tmp/fm-$id" "$(dirname "$staged")"
   pass "fm-spawn.sh --backend orca: reuses implicit terminal, records metadata, launches harness"
 }

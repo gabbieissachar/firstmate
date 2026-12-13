@@ -2060,7 +2060,7 @@ test_batch_forwards_shared_profile_flags() {
 }
 
 test_claude_forwards_firstmate_config_dir_when_set() {
-  local rec id out status launch expected_settings
+  local rec id out status launch
   id=profile-claude-cfgdir-z17
   rec=$(make_spawn_case profile-claude-cfgdir claude "$id")
   read_case_record "$rec"
@@ -2073,8 +2073,7 @@ test_claude_forwards_firstmate_config_dir_when_set() {
   status=$?
   expect_code 0 "$status" "claude spawn with CLAUDE_CONFIG_DIR set should succeed"
   launch=$(cat "$LAUNCH_LOG")
-  expected_settings=$(claude_default_settings_arg)
-  assert_contains "$launch" "CLAUDE_CONFIG_DIR='$CASE_DIR/claude-work' env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --dangerously-skip-permissions $(claude_worker_add_dirs "$HOME_DIR" "$id")--settings $expected_settings --name 'fm-$id'" \
+  assert_contains "$launch" "CLAUDE_CONFIG_DIR='$CASE_DIR/claude-work' env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI claude --dangerously-skip-permissions --name 'fm-$id'" \
     "claude launch did not forward firstmate's CLAUDE_CONFIG_DIR to the crewmate pane"
   pass "claude forwards firstmate's CLAUDE_CONFIG_DIR so the crewmate uses the same credential store"
 }
@@ -2173,6 +2172,92 @@ assert_attribution_policy_absent() {  # <launch-command> <what>
     || fail "$what launch settings JSON still disables Claude attribution: $settings"
 }
 
+# A ship or scout worker's attribution-off policy rides its worktree settings
+# file, not its launch line: a plain `claude --resume` after a host restart has
+# no launch line, so the file is the one carrier that survives it.
+assert_worktree_attribution_policy() {  # <worktree> <what>
+  local settings=$1/.claude/settings.local.json
+  [ -f "$settings" ] || fail "$2 has no per-task settings file at $settings"
+  jq -e '.feedbackDrafts == "off" and .attribution == {"commit":"","pr":"","sessionUrl":false}' "$settings" >/dev/null \
+    || fail "$2 worktree settings do not disable Claude attribution: $(cat "$settings")"
+}
+
+assert_worktree_attribution_policy_absent() {  # <worktree> <what>
+  local settings=$1/.claude/settings.local.json
+  [ -f "$settings" ] || fail "$2 has no per-task settings file at $settings"
+  jq -e '.feedbackDrafts == "off" and (has("attribution") | not)' "$settings" >/dev/null \
+    || fail "$2 worktree settings still disable Claude attribution: $(cat "$settings")"
+}
+
+# A host restart reopens a worker with a bare `claude --resume <id>` in the
+# pane's saved folder, which has no launch line: the worker's own worktree
+# settings must carry everything the launch used to (docs/herdr-backend.md
+# "Resuming a reopened Claude worker"). The launch itself keeps only what
+# Claude restores from its own transcript plus the effort and permission flags.
+test_claude_task_settings_file_carries_the_launch_setup() {
+  local rec id out status launch settings state_real data_real root_real
+  id=profile-claude-settings-z30
+  rec=$(make_spawn_case profile-claude-settings claude "$id")
+  read_case_record "$rec"
+
+  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --effort high)
+  status=$?
+  expect_code 0 "$status" "claude spawn should succeed"$'\n'"$out"
+  launch=$(cat "$LAUNCH_LOG")
+  assert_not_contains "$launch" '--settings' "a ship worker's launch must not carry inline --settings"
+  assert_not_contains "$launch" '--add-dir' "a ship worker's launch must not carry --add-dir"
+  assert_not_contains "$launch" 'CLAUDE_CODE_SEND_FEEDBACK' "the CLAUDE_CODE switches ride the settings env, not the launch"
+  assert_contains "$launch" "--effort 'high'" "the effort flag stays on the fresh launch"
+  assert_contains "$launch" '--dangerously-skip-permissions' "the permission flag stays on the fresh launch"
+  settings=$WT_DIR/.claude/settings.local.json
+  [ -f "$settings" ] || fail "spawn wrote no per-task settings file"
+  state_real=$(cd "$HOME_DIR/state" && pwd -P)
+  data_real=$(cd "$HOME_DIR/data" && pwd -P)
+  root_real=$(cd "$ROOT" && pwd -P)
+
+  jq -e --arg id "$id" --arg inbox "$state_real/$id.inbox" --arg tmp "/tmp/fm-$id/gotmp" --arg hooks "$state_real/$id.git-hooks" '
+    .env.FM_TASK_ID == $id and .env.FM_TASK_INBOX == $inbox and .env.GOTMPDIR == $tmp
+    and .env.COMPACT_ADVISER_DISABLE == "1"
+    and .env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION == "false" and .env.CLAUDE_CODE_SEND_FEEDBACK == "0"
+    and .env.GIT_CONFIG_COUNT == "1" and .env.GIT_CONFIG_KEY_0 == "core.hooksPath" and .env.GIT_CONFIG_VALUE_0 == $hooks' \
+    "$settings" >/dev/null || fail "settings env does not carry the launch environment: $(jq -c .env "$settings")"
+  jq -e --arg a "$state_real/operational-inbox" --arg b "$state_real/$id.inbox" --arg c "$data_real/$id" --arg d "$root_real/.agents/skills" \
+    '.permissions.additionalDirectories == [$a, $b, $c, $d]' "$settings" >/dev/null \
+    || fail "settings do not grant the four task-channel folders: $(jq -c .permissions "$settings")"
+  jq -e '.permissions.allow | length == 1 and (.[0] | test("^Bash\\(.*/fm-task-inbox-ack.sh \\*\\)$"))' "$settings" >/dev/null \
+    || fail "settings lost the inbox acknowledgement allow rule: $(jq -c .permissions "$settings")"
+  jq -e '.permissions | has("defaultMode") | not' "$settings" >/dev/null \
+    || fail "bypass worker settings must not write a defaultMode (Claude does not honor bypassPermissions there)"
+  jq -e '.feedbackDrafts == "off" and .attribution == {"commit":"","pr":"","sessionUrl":false} and .effortLevel == "high"' "$settings" >/dev/null \
+    || fail "settings lost the session keys: $(jq -c 'del(.env,.permissions,.hooks,.statusLine)' "$settings")"
+  jq -e --arg inbox "$state_real/$id.inbox" '
+    (.hooks.Stop[0].hooks | map(select(.asyncRewake == true)) | length == 1)
+    and (.hooks.Stop[0].hooks | map(select(.asyncRewake == true))[0].command | startswith("FM_TASK_INBOX=\u0027" + $inbox + "\u0027 bash "))
+    and (.hooks.PreToolUse[0].matcher == "SendMessage") and (.hooks.UserPromptSubmit | length == 1) and (.statusLine.type == "command")' \
+    "$settings" >/dev/null || fail "settings hooks do not match the per-task wiring with the inbox baked into the waker: $(jq -c .hooks "$settings")"
+  pass "a claude ship worker's settings file carries the launch environment, folders, policy keys, and an inbox-aware waker"
+}
+
+test_claude_task_settings_follow_the_permission_and_effort_config() {
+  local rec id out status settings
+  id=profile-claude-settings-auto-z31
+  rec=$(make_spawn_case profile-claude-settings-auto claude "$id")
+  read_case_record "$rec"
+  printf 'auto\n' > "$HOME_DIR/config/claude-permission-mode"
+  : > "$HOME_DIR/config/keep-ai-trailers"
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --scout --effort max)
+  status=$?
+  expect_code 0 "$status" "claude scout spawn under auto should succeed"$'\n'"$out"
+  settings=$WT_DIR/.claude/settings.local.json
+  jq -e '.permissions.defaultMode == "auto"' "$settings" >/dev/null \
+    || fail "an auto home's settings must carry defaultMode auto: $(jq -c .permissions "$settings")"
+  jq -e '(has("effortLevel") | not) and (has("attribution") | not) and .env.GIT_CONFIG_COUNT == null' "$settings" >/dev/null \
+    || fail "max effort is flag-only and keep-ai-trailers drops attribution and the git hook entry: $(jq -c 'del(.hooks,.permissions,.statusLine)' "$settings")"
+  assert_contains "$(cat "$LAUNCH_LOG")" '--permission-mode auto' "the fresh launch keeps the permission flag"
+  assert_contains "$(cat "$LAUNCH_LOG")" "--effort 'max'" "the fresh launch keeps the max effort flag"
+  pass "settings carry defaultMode auto only for an auto home, effortLevel only for the persistable levels, and skip the trailer entries when kept"
+}
+
 test_claude_task_launch_carries_control_channel_authority() {
   local rec id out status launch
   id=profile-claude-control-channel-z21
@@ -2234,8 +2319,8 @@ test_claude_long_launch_is_delivered_intact() {
   pass "fm-spawn: a Claude launch longer than 1024 bytes is delivered intact through the staging path"
 }
 
-test_claude_crewmate_launch_carries_the_attribution_policy() {
-  local rec id out status launch
+test_claude_crewmate_settings_carry_the_attribution_policy() {
+  local rec id out status
   id=profile-claude-attribution-z22
   rec=$(make_spawn_case profile-claude-attribution claude "$id")
   read_case_record "$rec"
@@ -2243,10 +2328,9 @@ test_claude_crewmate_launch_carries_the_attribution_policy() {
   out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
   status=$?
   expect_code 0 "$status" "claude crewmate spawn should succeed"$'\n'"$out"
-  launch=$(cat "$LAUNCH_LOG")
-  assert_attribution_policy "$launch" "claude crewmate"
+  assert_worktree_attribution_policy "$WT_DIR" "claude crewmate"
   [ -d "$HOME_DIR/state/$id.git-hooks" ] || fail "default config did not install the AI trailer hooks"
-  pass "a claude crewmate launch carries the attribution-off policy in its own settings"
+  pass "a claude crewmate carries the attribution-off policy in its worktree settings"
 }
 
 test_keep_ai_trailers_omits_attribution_settings_and_strip_hooks() {
@@ -2260,7 +2344,7 @@ test_keep_ai_trailers_omits_attribution_settings_and_strip_hooks() {
   status=$?
   expect_code 0 "$status" "claude spawn with keep-ai-trailers should succeed"$'\n'"$out"
   launch=$(cat "$LAUNCH_LOG")
-  assert_attribution_policy_absent "$launch" "opted-in claude"
+  assert_worktree_attribution_policy_absent "$WT_DIR" "opted-in claude"
   assert_not_contains "$launch" 'fm-git-strip-ai-trailers.sh' \
     "opted-in launch still overrides the repository hooksPath"
   [ ! -e "$HOME_DIR/state/$id.git-hooks" ] \
@@ -2290,7 +2374,7 @@ test_keep_ai_trailers_reaches_secondmate_crew_launches() {
   status=$?
   expect_code 0 "$status" "secondmate crew spawn should succeed"$'\n'"$out"
   launch=$(cat "$LAUNCH_LOG")
-  assert_attribution_policy_absent "$launch" "secondmate crew claude"
+  assert_worktree_attribution_policy_absent "$WT_DIR" "secondmate crew claude"
   assert_not_contains "$launch" 'fm-git-strip-ai-trailers.sh' \
     "secondmate crew launch still overrides the repository hooksPath"
   [ ! -e "$HOME_DIR/state/$crew_id.git-hooks" ] \
@@ -2669,13 +2753,6 @@ test_shell_quote() {
   printf "'"
 }
 
-claude_default_settings_arg() {
-  local guard_command settings_json
-  guard_command=$(printf '%s' "$(test_shell_quote "$ROOT/bin/fm-sendmessage-guard.sh") --claude" | sed 's/\\/\\\\/g; s/"/\\"/g')
-  settings_json="{\"feedbackDrafts\":\"off\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"SendMessage\",\"hooks\":[{\"type\":\"command\",\"command\":\"$guard_command\"}]}]},\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}"
-  test_shell_quote "$settings_json"
-}
-
 launch_brief_arg() {  # <launch>
   local command
   command=$(fm_test_launch_command "$1")
@@ -2685,26 +2762,13 @@ launch_brief_arg() {  # <launch>
   )
 }
 
-# The --add-dir segment every Claude worker launch now carries between the
-# permission flag and --settings, real-path resolved the way the spawn's
-# claude_add_dirs_flag resolves it. Prints a trailing space so callers can
-# drop it straight into an expected command.
-claude_worker_add_dirs() {  # <home> <id>
-  local state_real data_real root_real
-  state_real=$(cd "$1/state" && pwd -P)
-  data_real=$(cd "$1/data" && pwd -P)
-  root_real=$(cd "$ROOT" && pwd -P)
-  printf '%s ' "--add-dir '$state_real/operational-inbox' --add-dir '$state_real/$2.inbox' --add-dir '$data_real/$2' --add-dir '$root_real/.agents/skills'"
-}
-
 claude_expected_launch() {  # <launch> <home> <id> <permission-flag>
-  local doorbell quoted settings_arg
+  local doorbell quoted
   doorbell=$(launch_brief_arg "$1")
   [ "$(printf '%s' "$doorbell" | "$ROOT/bin/fm-operational-input.sh" doorbell-kind)" = launch-brief ] \
     || doorbell="not a launch-brief doorbell"
   quoted="'$(printf '%s' "$doorbell" | sed "s/'/'\\\\''/g")'"
-  settings_arg=$(claude_default_settings_arg)
-  printf '%s' "export COMPACT_ADVISER_DISABLE=1; $(task_inbox_export "$2" "$3")$(fm_test_launch_git_prefix "$1")env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude $4 $(claude_worker_add_dirs "$2" "$3")--settings $settings_arg --name 'fm-$3' $CLAUDE_CONTROL_CHANNEL_FLAG $quoted"
+  printf '%s' "export COMPACT_ADVISER_DISABLE=1; $(task_inbox_export "$2" "$3")$(fm_test_launch_git_prefix "$1")env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI claude $4 --name 'fm-$3' $CLAUDE_CONTROL_CHANNEL_FLAG $quoted"
 }
 
 test_claude_permission_mode_absent_defaults_to_bypass() {
@@ -3055,7 +3119,9 @@ test_non_claude_harness_ignores_config_dir
 test_claude_task_launch_carries_control_channel_authority
 test_claude_secondmate_launch_omits_task_control_channel_authority
 test_claude_long_launch_is_delivered_intact
-test_claude_crewmate_launch_carries_the_attribution_policy
+test_claude_crewmate_settings_carry_the_attribution_policy
+test_claude_task_settings_file_carries_the_launch_setup
+test_claude_task_settings_follow_the_permission_and_effort_config
 test_keep_ai_trailers_omits_attribution_settings_and_strip_hooks
 test_keep_ai_trailers_reaches_secondmate_crew_launches
 test_claude_secondmate_launch_carries_the_attribution_policy

@@ -2790,12 +2790,22 @@ launch_template() {
   # not only through the CLAUDE.md import), hide the secondmate-omitted skills,
   # and append the generated AGENTS.override.md as the system prompt instead;
   # otherwise all three are empty and the secondmate loads the full contract.
+  # A ship or scout worker's launch carries only what Claude keeps in its own
+  # transcript across a plain `claude --resume` (the name, the appended system
+  # prompt, the model) plus the effort and permission flags. Everything else the
+  # launch used to carry - the environment values, the inline --settings JSON,
+  # the --add-dir task folders - lives in the worktree's per-task
+  # .claude/settings.local.json (write_claude_task_settings below), because a
+  # host restart makes Herdr reopen the worker with a bare `claude --resume
+  # <id>` in the pane's saved folder, which has no launch line to replay. A
+  # secondmate keeps the flag-carried launch: its settings file lives under
+  # state/ and its home is its own working folder.
   claude)
-    printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude __CLAUDEPERMFLAG__ __CLAUDEADDDIRS__--settings __CLAUDESETTINGS__ --name __CLAUDENAME__ '
     if [ "$kind" = secondmate ]; then
+      printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude __CLAUDEPERMFLAG__ __CLAUDEADDDIRS__--settings __CLAUDESETTINGS__ --name __CLAUDENAME__ '
       printf '%s' '__CLAUDESMCONTEXT__'
-    fi
-    if [ "$kind" != secondmate ]; then
+    else
+      printf '%s' 'claude __CLAUDEPERMFLAG__ --name __CLAUDENAME__ '
       printf '%s' "--append-system-prompt '$(spawn_claude_task_channel_statement)' "
     fi
     # Claude Code strips invisible characters, U+2063 included, from the
@@ -3801,6 +3811,82 @@ json_escape() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+# write_claude_task_settings: write a Claude ship or scout worker's per-task
+# $WT/.claude/settings.local.json, the single carrier of everything its launch
+# line used to carry besides the name, appended system prompt, model, and the
+# effort and permission flags (launch_template). After a host restart Herdr
+# reopens the worker with a bare `claude --resume <id>` in the pane's saved
+# folder, so the worker's own worktree must hold the setup that resume reads:
+#   env          FM_TASK_ID, FM_TASK_INBOX, GOTMPDIR, COMPACT_ADVISER_DISABLE, the
+#                two CLAUDE_CODE_* switches, the git hook entry (when installed),
+#                and LAVISH_AXI_HOST (when configured). Every value is a
+#                Firstmate-owned path or constant; an inherited environment value
+#                is never copied in, because it can carry a credential.
+#   permissions  the inbox ack allow rule, the task-channel folders as
+#                additionalDirectories (what --add-dir granted), and
+#                defaultMode only as `auto`: a worktree file's bypassPermissions
+#                is not honored by Claude (the resumed session asks for every
+#                command, measured), so a bypass worker's flag stays on the fresh
+#                launch line and a plain resume falls back to the account default.
+#   keys         feedbackDrafts off, the attribution-off policy unless
+#                config/keep-ai-trailers, and effortLevel for the four levels
+#                Claude persists (a plain resume otherwise falls back to the
+#                model default; max is flag-only and cannot be restored).
+#   hooks        the busy, captain-typed, gauge, and inbox-waker hooks the wiring
+#                block built, with the waker naming its inbox itself.
+# The git hook entry sets GIT_CONFIG_COUNT=1, so GIT_CONFIG_* entries a pane
+# inherited do not apply to the worker; docs/t3code-backend.md owns the same
+# documented limit for the T3 environment channel.
+write_claude_task_settings() {
+  local pair d dirs dirs_json='' env_json='' perms_json='' keys_json='' sep
+  local -a pairs=()
+  _cts_pair() { printf '"%s":"%s"' "$1" "$(json_escape "$2")"; }
+  pairs+=("$(_cts_pair FM_TASK_ID "$ID")" "$(_cts_pair FM_TASK_INBOX "$STATE_REAL/$ID.inbox")"
+    "$(_cts_pair GOTMPDIR "$TASK_TMP/gotmp")" "$(_cts_pair COMPACT_ADVISER_DISABLE 1)"
+    "$(_cts_pair CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION false)" "$(_cts_pair CLAUDE_CODE_SEND_FEEDBACK 0)")
+  if [ "$GIT_HOOKS_INSTALLED" = 1 ]; then
+    pairs+=("$(_cts_pair GIT_CONFIG_COUNT 1)" "$(_cts_pair GIT_CONFIG_KEY_0 core.hooksPath)" "$(_cts_pair GIT_CONFIG_VALUE_0 "$GIT_HOOKS_DIR")")
+  fi
+  if [ "$LAVISH_AXI_HOST_CONFIG_PRESENT" = 1 ]; then
+    pairs+=("$(_cts_pair LAVISH_AXI_HOST "$LAVISH_AXI_HOST")")
+  fi
+  sep=
+  for d in "${pairs[@]}"; do
+    env_json="$env_json$sep$d"
+    sep=,
+  done
+  dirs=$(claude_task_dirs "$KIND" "$STATE" "$DATA" "$FM_ROOT" "$ID") || return 1
+  sep=
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    dirs_json="$dirs_json$sep\"$(json_escape "$d")\""
+    sep=,
+  done <<EOF
+$dirs
+EOF
+  perms_json="\"additionalDirectories\":[$dirs_json]"
+  if [ -n "$CLAUDE_TASK_ACK_RULE" ]; then
+    perms_json="\"allow\":[\"$(json_escape "$CLAUDE_TASK_ACK_RULE")\"],$perms_json"
+  fi
+  if [ "$RAW_LAUNCH" -eq 0 ] && [ "$CLAUDE_PERMISSION_MODE" = auto ]; then
+    perms_json="$perms_json,\"defaultMode\":\"auto\""
+  fi
+  keys_json='"feedbackDrafts":"off",'
+  if [ "$KEEP_AI_TRAILERS" != 1 ]; then
+    keys_json="$keys_json\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false},"
+  fi
+  if [ "$RAW_LAUNCH" -eq 0 ]; then
+    case "$EFFORT" in
+    low | medium | high | xhigh) keys_json="$keys_json\"effortLevel\":\"$EFFORT\"," ;;
+    esac
+  fi
+  mkdir -p "$WT/.claude" || return 1
+  printf '{"env":{%s},"permissions":{%s},%s%s%s}\n' \
+    "$env_json" "$perms_json" "$keys_json" "$CLAUDE_TASK_STATUSLINE_JSON" "$CLAUDE_TASK_HOOKS_JSON" \
+    >"$WT/.claude/settings.local.json" || return 1
+  exclude_path '.claude/settings.local.json'
+}
+
 # rovo confines every file-tool operation (open_files, create_file, grep, ...)
 # to its worktree by default; toolPermissions.allowedExternalPaths
 # (~/.rovo/config.yml) is the only lift, and it must be granted at launch
@@ -3856,27 +3942,40 @@ rovo_config_override_flag() {
 # directory that does not exist at launch would leave the channel created
 # later outside the grant. The grant never covers the whole state/ (watcher
 # internals live there) or anything wider.
-claude_add_dirs_flag() {  # <kind> <state-dir> <data-dir> <code-root> <task-id>
+#
+# claude_task_dirs prints those directories one per line, and is the one owner
+# of which they are: a secondmate's launch turns them into --add-dir flags
+# (claude_add_dirs_flag), a ship or scout worker's per-task settings file lists
+# them under permissions.additionalDirectories, so the grant survives a plain
+# resume that carries no flags.
+claude_task_dirs() {  # <kind> <state-dir> <data-dir> <code-root> <task-id>
   local kind=$1 state_dir=$2 data_dir=$3 code_root=$4 id=$5
-  local state_real data_real root_real out='' d
-  local dirs=()
+  local state_real data_real root_real
   state_real=$(cd "$state_dir" && pwd -P) || return 1
   case "$kind" in
   secondmate)
     mkdir -p "$state_real/$id.inbox/handled" || return 1
-    dirs=("$state_real/$id.inbox")
+    printf '%s\n' "$state_real/$id.inbox"
     ;;
   *)
     data_real=$(cd "$data_dir" && pwd -P) || return 1
     root_real=$(cd "$code_root" && pwd -P) || return 1
     [ -d "$root_real/.agents/skills" ] || return 1
     mkdir -p "$state_real/operational-inbox" "$state_real/$id.inbox/handled" "$data_real/$id" || return 1
-    dirs=("$state_real/operational-inbox" "$state_real/$id.inbox" "$data_real/$id" "$root_real/.agents/skills")
+    printf '%s\n' "$state_real/operational-inbox" "$state_real/$id.inbox" "$data_real/$id" "$root_real/.agents/skills"
     ;;
   esac
-  for d in "${dirs[@]}"; do
+}
+
+claude_add_dirs_flag() {  # <kind> <state-dir> <data-dir> <code-root> <task-id>
+  local out='' d dirs
+  dirs=$(claude_task_dirs "$@") || return 1
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
     out="$out--add-dir $(shell_quote "$d") "
-  done
+  done <<EOF
+$dirs
+EOF
   printf '%s' "$out"
 }
 
@@ -6511,6 +6610,10 @@ if [ "$KIND" = secondmate ]; then
   fi
 fi
 BUSY_GEN=
+CLAUDE_TASK_SETTINGS_PENDING=0
+CLAUDE_TASK_ACK_RULE=
+CLAUDE_TASK_STATUSLINE_JSON=
+CLAUDE_TASK_HOOKS_JSON=
   case "$WIRING_HARNESS" in
   codex*)
     if fm_busy_codex_semantic_source; then
@@ -6589,6 +6692,11 @@ BUSY_GEN=
     j_gauge_stop=$(json_escape "$gauge_cmd stop $(shell_quote "$STATE_REAL") 2>/dev/null || true")
     gauge_stop_hook="{\"type\":\"command\",\"command\":\"$j_gauge_stop\",\"async\":true}"
     inbox_wake_cmd="bash $(shell_quote "$FM_ROOT/bin/fm-task-inbox-wake.sh")"
+    # A ship or scout worker's waker names its inbox itself, so it still finds it
+    # in a session that was resumed by a bare `claude --resume` and never got the
+    # launch environment; the settings env block carries the same path for the
+    # worker's own shell commands (write_claude_task_settings).
+    [ "$KIND" = secondmate ] || inbox_wake_cmd="FM_TASK_INBOX=$(shell_quote "$STATE_REAL/$ID.inbox") $inbox_wake_cmd"
     j_inbox_wake=$(json_escape "$inbox_wake_cmd")
     inbox_wake_hook="{\"type\":\"command\",\"command\":\"$j_inbox_wake\",\"asyncRewake\":true,\"timeout\":28800}"
     # The command that acknowledges an inbox record is the validating wrapper
@@ -6649,10 +6757,19 @@ BUSY_GEN=
         session_keys='"feedbackDrafts":"off","attribution":{"commit":"","pr":"","sessionUrl":false},'
       fi
       printf '{%s%s%s%s%s}\n' "$session_keys" "$CLAUDE_SM_SETTINGS" "$permissions_json" "$statusline_json" "$hooks_json" >"$STATE_REAL/$ID.claude-settings.json"
-    else
+    elif [ "$BACKEND" = t3code ]; then
+      # T3 owns the provider command and its environment channel
+      # (spawn_t3code_env_install), so its file stays the hooks alone.
       mkdir -p "$WT/.claude"
       printf '{%s%s%s}\n' "$permissions_json" "$statusline_json" "$hooks_json" >"$WT/.claude/settings.local.json"
       exclude_path '.claude/settings.local.json'
+    else
+      # Written once, by write_claude_task_settings, after the git hook entry
+      # below is decided: the file also carries the launch environment.
+      CLAUDE_TASK_ACK_RULE=$inbox_ack_rule
+      CLAUDE_TASK_STATUSLINE_JSON=$statusline_json
+      CLAUDE_TASK_HOOKS_JSON=$hooks_json
+      CLAUDE_TASK_SETTINGS_PENDING=1
     fi
     ;;
   devin)
@@ -7302,6 +7419,15 @@ elif [ "$KEEP_AI_TRAILERS" = 0 ]; then
     exit 1
   }
   GIT_HOOKS_INSTALLED=1
+fi
+
+# A Claude ship or scout worker's per-task settings file, now that the git hook
+# entry it carries is decided (write_claude_task_settings owns the content).
+if [ "$CLAUDE_TASK_SETTINGS_PENDING" = 1 ]; then
+  write_claude_task_settings || {
+    echo "error: could not write the per-task Claude settings for $ID into $WT/.claude/settings.local.json" >&2
+    exit 1
+  }
 fi
 
 # Delivery posture recorded in meta so fm-teardown's safety check and the

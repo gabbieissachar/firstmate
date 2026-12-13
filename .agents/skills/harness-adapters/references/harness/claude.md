@@ -93,6 +93,7 @@ Put either in user settings or the untracked `.claude/settings.local.json`, neve
 
 [`../../../../../docs/verification/supervision.md`](../../../../../docs/verification/supervision.md#turn-end-guard) records the current primary and Stop auto-arm live evidence.
 This differs from the worker hook, which only touches a task marker through `.claude/settings.local.json`.
+For a ship or scout worker that file is also the single carrier of the launch setup (environment values, task folders, policy keys, the waker's inbox path); [`../../../../../docs/herdr-backend.md`](../../../../../docs/herdr-backend.md#resuming-a-reopened-claude-worker) owns why.
 A Claude secondmate's busy hooks are not that file: `bin/fm-spawn.sh` passes the parent home's `state/<id>.claude-settings.json` through `--settings` and does not edit the mate home's `settings.local.json`.
 
 Primary `.claude/settings.json` registers `../../../bin/fm-turnend-guard.sh --claude` and `../../../bin/fm-claude-stop-autoarm.sh` with `asyncRewake: true` and `timeout: 28800`.

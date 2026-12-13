@@ -650,7 +650,8 @@ SH
 # fm_fake_claude_outside_read_gate <fakebin>
 # Drops a claude stub that models the 2.1.257 outside-read gate instead of
 # answering like a generic exit-0 tool: it resolves its own cwd and every
-# --add-dir argument to real paths, then fails with "would prompt" unless each
+# --add-dir argument (and the additionalDirectories of the cwd's
+# .claude/settings.local.json) to real paths, then fails with "would prompt" unless each
 # required Firstmate channel path lies within one of them - the launch record
 # its own doorbell argument names, plus every path listed one per line in the
 # file FM_FAKE_CLAUDE_REQUIREMENTS names (absent file or unset var: doorbell
@@ -677,6 +678,17 @@ $r"
     i=$((i + 1))
   fi
 done
+# A ship or scout worker's folders arrive as permissions.additionalDirectories
+# in its worktree settings file, which Claude reads from the launch cwd.
+settings="$cwd/.claude/settings.local.json"
+if [ -f "$settings" ] && command -v jq >/dev/null 2>&1; then
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    r=$(cd "$d" 2>/dev/null && pwd -P) || r=$d
+    allowed="$allowed
+$r"
+  done < <(jq -r '.permissions.additionalDirectories[]?' "$settings" 2>/dev/null)
+fi
 resolve_target() {  # <path> -> real path even when the leaf does not exist yet
   local p=$1
   if [ -d "$p" ]; then

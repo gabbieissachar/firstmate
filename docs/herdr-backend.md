@@ -26,6 +26,7 @@ Herdr provides the terminal session while Treehouse continues to provide task wo
 | What task metadata records for a Herdr endpoint | [Endpoint metadata](#endpoint-metadata) |
 | How text and keys reach a worker and how delivery is confirmed | [Current transport behavior](#current-transport-behavior) and [Composer and injection safety](#composer-and-injection-safety) |
 | What happens after a Herdr server restart and how liveness is judged | [Restart and liveness behavior](#restart-and-liveness-behavior) |
+| What a reopened Claude worker keeps after a restart and where its setup lives | [Resuming a reopened Claude worker](#resuming-a-reopened-claude-worker) |
 | How a Codex worker pane gets its session id into `herdr pane list` | [Codex session reporting](#codex-session-reporting) |
 | Keeping Firstmate from starting a server a service manager owns | [Externally managed servers](#externally-managed-servers) |
 | How blocked transitions arrive and what happens without protocol 16 | [Push events and polling fallback](#push-events-and-polling-fallback) |
@@ -899,6 +900,20 @@ A relaunch that changes harness AWAY from Pi is not repaired by this and keeps t
 The session file may not exist any more: Pi creates it at exactly that path, so the identity survives either way.
 The read grants no send, close, or lifecycle authority of its own - it is a read of Herdr's record.
 The portable halves are pinned by `tests/fm-backend-herdr.test.sh` (the read, against a canned CLI) and `tests/fm-control.test.sh` (the per-adapter rule), and `tests/fm-control-herdr-smoke.test.sh` exercises the relaunch path against the real binary; the versioned live measurement, including the reproduction and the resume that lifts it, is [`verification/runtime-backends.md`](verification/runtime-backends.md) "Pane status authority across a relaunch".
+
+## Resuming a reopened Claude worker
+
+After a host restart Herdr reopens each Claude pane itself: it starts a shell in the pane's saved folder and types its own `claude --resume <id>`, with no launch environment and no launch flags.
+Claude restores the conversation, the session name, the model, and the appended system prompt from its own transcript, but nothing else a launch line carried.
+So a Claude ship or scout worker's setup does not ride the launch line; it lives in the worker's worktree, the folder the reopened pane starts in:
+
+- The per-task `.claude/settings.local.json` is the single carrier of the worker's `env` block (`FM_TASK_ID`, `FM_TASK_INBOX`, `GOTMPDIR`, `COMPACT_ADVISER_DISABLE`, the two `CLAUDE_CODE_*` switches, the git hook entry, `LAVISH_AXI_HOST`), its `permissions` (the inbox acknowledgement allow rule and the four task folders as `additionalDirectories`), `feedbackDrafts`, the attribution policy, `effortLevel`, the context gauge, and the busy, captain-typed, and waker hooks, with the waker naming its inbox itself.
+  `bin/fm-spawn.sh`'s `write_claude_task_settings` owns the content, and the T3 backend keeps its own environment channel.
+- The launch line keeps only the name, the appended system prompt, the model, and the effort and permission flags.
+- Only the four persistable effort levels reach `effortLevel` (`max` is flag-only), and `defaultMode` is written only as `auto`, because Claude ignores `bypassPermissions` there: the resumed session then asks for every command.
+- Inherited environment values are never copied into the file, because they can carry credentials.
+
+What a plain resume cannot restore is the Claude account (`CLAUDE_CONFIG_DIR`, which decides which settings and which transcripts load, and which Herdr does not replay for a pane) and the `--dangerously-skip-permissions` mode.
 
 ## Moved panes and the session reference
 
