@@ -20,6 +20,15 @@
 # Claude sender that goes idle is woken the same way when the answer lands.
 # A registered plain session sends under its registered name, an unregistered
 # one as session-<id>; a peer request is never the captain's approval.
+#
+# A leader or worker that is a Claude session in a Herdr tab and that nothing
+# will wake by itself (a leader open after a restart, a worker reopened without
+# its task setup, or any live worker) gets ONE wake-up line typed into its tab,
+# but only after bin/fm-ring-idle-lib.sh proves it idle; a busy target, one with
+# text in its input line, or one that cannot be proven idle gets nothing typed
+# and the request waits in its durable inbox, as before. `ring_status` in the
+# ledger and in --json says which: reached, skipped-busy, skipped-pending,
+# skipped-unproven, or failed.
 set -euo pipefail
 
 SCRIPT_PATH=${BASH_SOURCE[0]}
@@ -44,6 +53,8 @@ FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/fm-task-inbox-lib.sh"
 # shellcheck source=bin/fm-session-lib.sh
 . "$SCRIPT_DIR/fm-session-lib.sh"
+# shellcheck source=bin/fm-ring-idle-lib.sh
+. "$SCRIPT_DIR/fm-ring-idle-lib.sh"
 
 die() { printf 'fm-ask: %s\n' "$*" >&2; exit 1; }
 
@@ -331,33 +342,49 @@ PY
   return "$rc"
 }
 
-# The plain-language line a sender relays when a leader request was recorded
-# but will not start the leader's turn by itself, from fm-who's presence.
-# Prints nothing for a listening leader.
-leader_presence_notice() {  # <fm-who-json> <role> <note-id>
+# The plain-language line a sender relays when a leader or worker request was
+# recorded but will not start the target's turn by itself, from fm-who's
+# presence; <ring-reason> says why no wake-up line was typed, when one was
+# considered. Prints nothing for a listening target, or for a worker whose
+# presence could not be told (a harness other than Claude, an unreadable
+# environment), which is no news.
+peer_presence_notice() {  # <fm-who-json> <role> <note-or-record> [<ring-reason>]
   printf '%s' "$1" | python3 -c '
 import json, sys
 role, note = sys.argv[1:3]
+reason = sys.argv[3] if len(sys.argv) > 3 else ""
 try:
     who = json.load(sys.stdin)
 except json.JSONDecodeError:
     who = {}
 presence = who.get("presence")
 proc = who.get("process") or {}
-if presence == "listening":
+worker = who.get("kind") == "child"
+if presence == "listening" or (worker and presence not in ("open-not-listening", "not-running")):
     sys.exit(0)
-if presence == "open-not-listening":
-    print("%s is open (Claude pid %s, %s) but its supervision is off, so nothing will start a turn for this request. "
-          "It is saved as note %s and %s reads it on its next turn: type anything in the %s tab to start that turn now."
-          % (role, proc.get("pid"), proc.get("status") or "state unknown", note, role, role))
+if presence == "open-not-listening" and worker:
+    text = ("%s is open (Claude pid %s, %s) but runs without its task setup (it was reopened after a restart), "
+            "so nothing will start a turn for this request. It is saved in its steering inbox as %s and %s reads it "
+            "on its next turn: type anything in the %s tab to start that turn now."
+            % (role, proc.get("pid"), proc.get("status") or "state unknown", note, role, role))
+elif presence == "open-not-listening":
+    text = ("%s is open (Claude pid %s, %s) but its supervision is off, so nothing will start a turn for this request. "
+            "It is saved as note %s and %s reads it on its next turn: type anything in the %s tab to start that turn now."
+            % (role, proc.get("pid"), proc.get("status") or "state unknown", note, role, role))
+elif presence == "not-running" and worker:
+    text = ("%s is not running: no agent runs in its tab. The request is saved in its steering inbox as %s "
+            "and is read when %s starts again." % (role, note, role))
 elif presence == "not-running":
-    print("%s is not running: no Claude process holds its recorded session %s. "
-          "The request is saved as note %s and is read when %s starts again."
-          % (role, who.get("session_id") or "unknown", note, role))
+    text = ("%s is not running: no Claude process holds its recorded session %s. "
+            "The request is saved as note %s and is read when %s starts again."
+            % (role, who.get("session_id") or "unknown", note, role))
 else:
-    print("could not confirm that %s will see this soon. The request is saved as note %s and is read on its next turn."
-          % (role, note))
-' "$2" "$3"
+    text = ("could not confirm that %s will see this soon. The request is saved as note %s and is read on its next turn."
+            % (role, note))
+if reason:
+    text += " Nothing was typed into its tab: %s." % reason
+print(text)
+' "$2" "$3" "${4:-}"
 }
 
 session_wake_notice() {  # <registry> <name>
@@ -436,7 +463,7 @@ for row in (data.get("pending", []) + data.get("handled", [])):
       if [ "$status_value" = unread ]; then
         local target_who
         target_who=$(who_json "$(meta_value "$path" target_role)" 2>/dev/null || true)
-        notice=$(leader_presence_notice "$target_who" "$(meta_value "$path" target_role)" "$target_note" 2>/dev/null || true)
+        notice=$(peer_presence_notice "$target_who" "$(meta_value "$path" target_role)" "$target_note" 2>/dev/null || true)
       fi
       ;;
     session)
@@ -534,12 +561,18 @@ cmd_wait() {
   done
 }
 
+# What the sender relays when the target was idle and one wake-up line was typed
+# into its tab (bin/fm-ring-idle-lib.sh).
+ring_typed_notice() {  # <role>
+  printf '%s was idle, so one wake-up line was typed into its tab; it reads this request on that turn.' "$1"
+}
+
 send_request() {
   local target_role=$1 request_id=$2 wait_seconds=$3 json_mode=$4 body=$5
   local target_json target_line target_kind resolved_role target_home target_state target_task target_leader target_meta target_can
   local target_session_id='' wake_armed_before=0
   local sender_line sender_kind sender_ref sender_home sender_state sender_task sender_leader _sender_meta _sender_can
-  local ledger path existing outcome=delivered target_note_id='' target_record='' ring_rc=0 ring_status=not-applicable wake_notice=''
+  local ledger path existing outcome=delivered target_note_id='' target_record='' ring_rc=0 ring_status=not-applicable wake_notice='' ring_record='' typed=0
   local target_copy_id target_copy_note_id='' sender_copy_id copy_rc=0 copy_json='' ring_reason=''
   local -a note_args copy_args
 
@@ -587,7 +620,21 @@ send_request() {
       else
         ring_status=failed
         outcome=recorded
-        wake_notice=$(leader_presence_notice "$target_json" "$resolved_role" "$target_note_id" 2>/dev/null || true)
+        # Nothing will start this leader's turn by itself. When it runs in a
+        # Herdr tab and is proven idle, one wake-up line is typed into the tab
+        # (bin/fm-ring-idle-lib.sh owns the proof); otherwise nothing is typed.
+        ring_record=$(fm_ring_idle_leader_record "$target_meta" "$target_home")
+        if [ "$note_rc" -eq 0 ] && [ -n "$ring_record" ]; then
+          fm_ring_idle_wake leader "$target_json" "$ring_record" || ring_rc=$?
+          [ "$FM_RING_IDLE_STATUS" = not-applicable ] || ring_status=$FM_RING_IDLE_STATUS
+          ring_reason=$FM_RING_IDLE_REASON
+          if [ "$ring_rc" -eq 0 ]; then
+            outcome=delivered
+            wake_notice=$(ring_typed_notice "$resolved_role")
+          fi
+        fi
+        [ -n "$wake_notice" ] \
+          || wake_notice=$(peer_presence_notice "$target_json" "$resolved_role" "$target_note_id" "$ring_reason" 2>/dev/null || true)
       fi
       ;;
     child|session)
@@ -602,18 +649,39 @@ send_request() {
       target_record=$(fm_task_inbox_write "$target_state" "$target_task" "$request_body") || die "could not write target task inbox"
       if [ "$target_kind" = child ] && [ "$target_can" = true ] \
         && [ -n "$target_meta" ] && [ -f "$target_meta" ]; then
-        fm_task_inbox_ring "$(fm_backend_of_meta "$target_meta")" \
-          "$(fm_backend_target_of_meta "$target_meta")" "$target_record" "$target_task" || ring_rc=$?
-        ring_status=$(fm_task_inbox_ring_verdict "$ring_rc")
-        if fm_task_inbox_wake_armed "$target_state" "$target_task" "$target_record"; then
-          ring_status=rewake-armed
+        if fm_ring_idle_applies "$target_meta"; then
+          # A Claude worker in a Herdr tab: the doorbell is typed only when the
+          # worker is proven idle (bin/fm-ring-idle-lib.sh), so a worker that is
+          # busy, being typed into or reopened without its setup gets the
+          # durable record and whatever hooks it has, never a blind keystroke.
+          fm_ring_idle_wake child "$target_json" "$target_meta" "$target_record" || ring_rc=$?
+          ring_status=$FM_RING_IDLE_STATUS
+          ring_reason=$FM_RING_IDLE_REASON
+          typed=0
+          [ "$ring_rc" -ne 0 ] || typed=1
+          if fm_task_inbox_wake_armed "$target_state" "$target_task" "$target_record"; then
+            ring_status=rewake-armed
+          fi
+          if [ "$typed" -eq 1 ]; then
+            wake_notice=$(ring_typed_notice "$resolved_role")
+          else
+            wake_notice=$(peer_presence_notice "$target_json" "$resolved_role" "${target_record##*/}" "$ring_reason" 2>/dev/null || true)
+          fi
+        else
+          fm_task_inbox_ring "$(fm_backend_of_meta "$target_meta")" \
+            "$(fm_backend_target_of_meta "$target_meta")" "$target_record" "$target_task" || ring_rc=$?
+          ring_status=$(fm_task_inbox_ring_verdict "$ring_rc")
+          if fm_task_inbox_wake_armed "$target_state" "$target_task" "$target_record"; then
+            ring_status=rewake-armed
+          fi
+          ring_status=$(fm_task_inbox_public_ring_verdict "$ring_status")
+          ring_reason=${FM_TASK_INBOX_RING_REASON:-}
         fi
-        ring_status=$(fm_task_inbox_public_ring_verdict "$ring_status")
         case "$ring_status" in
-          reached|rewake-armed) ;;
+          reached|rewake-armed) ring_reason='' ;;
           *)
-            ring_reason=${FM_TASK_INBOX_RING_REASON:-}
-            [ -z "$ring_reason" ] || printf 'fm-ask: the doorbell to %s did not land (%s); the request is recorded and the watcher will re-ring it\n' \
+            # A presence notice already says why nothing was typed.
+            [ -z "$ring_reason" ] || [ -n "$wake_notice" ] || printf 'fm-ask: the doorbell to %s did not land (%s); the request is recorded and the watcher will re-ring it\n' \
               "$resolved_role" "$ring_reason" >&2
             ;;
         esac
@@ -665,7 +733,7 @@ send_request() {
       "$target_state/$target_task.replies/$request_id" \
       "$target_state/$target_task.inbox/handled/$(basename "$target_record")" "$resolved_role" || true
   fi
-  if [ "$target_kind" = leader ] && [ -n "$wake_notice" ]; then
+  if { [ "$target_kind" = leader ] || [ "$target_kind" = child ]; } && [ -n "$wake_notice" ]; then
     printf 'fm-ask: %s\n' "$wake_notice" >&2
   elif [ "$target_kind" = session ] && [ "$outcome" = recorded ] && [ "$target_can" != true ]; then
     printf 'fm-ask: session %s is not known to be running; the request is recorded and shows up when it takes its next turn\n' \

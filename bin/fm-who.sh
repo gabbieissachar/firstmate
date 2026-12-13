@@ -31,6 +31,13 @@
 # Claude process holds the recorded session and the lock is not held), or
 # `unknown`.
 #
+# For a worker, `process` is the Claude session found by the agent pid in its
+# endpoint, and `task_setup` says whether that process carries the worker's task
+# environment (FM_TASK_INBOX, by name only, never a value). A worker that runs
+# without it, the shape Herdr leaves after reopening a plain `claude --resume`,
+# reads `open-not-listening` like a resumed leader; one that carries it reads
+# `listening`; a worker whose process or environment cannot be read is `unknown`.
+#
 # Exit status is 0 for one resolved role, 1 for unknown roles, and 2 for an
 # ambiguous selector. The JSON object goes to stdout and the human summary to
 # stderr so callers can consume either surface without losing the other.
@@ -59,8 +66,6 @@ FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/fm-backend.sh"
 # shellcheck source=bin/fm-session-lib.sh
 . "$SCRIPT_DIR/fm-session-lib.sh"
-# shellcheck source=bin/fm-timeout-lib.sh
-. "$SCRIPT_DIR/fm-timeout-lib.sh"
 # shellcheck source=bin/fm-adopt-lib.sh
 . "$SCRIPT_DIR/fm-adopt-lib.sh"
 
@@ -289,37 +294,40 @@ claude_config_dirs() {
 # another account (CLAUDE_CONFIG_DIR=~/.claude-personal-2) is invisible to a
 # single call.
 claude_agents_lines() {
-  local dir out real_default
+  local dir
   # Each listing is bounded so one hung call cannot hang a status read. A dir
   # that gives no answer is still emitted, with an empty listing, so emit_json
   # can tell "no session holds it" from "a dir could not be checked".
-  local CLAUDE_AGENTS_TIMEOUT=${FM_WHO_CLAUDE_AGENTS_TIMEOUT:-10}
-  real_default=$(real_dir "$HOME/.claude" 2>/dev/null || printf '%s' "$HOME/.claude")
   while IFS= read -r dir; do
     [ -n "$dir" ] || continue
-    if [ "$dir" = "$real_default" ]; then
-      out=$(fm_run_timed "$CLAUDE_AGENTS_TIMEOUT" env -u CLAUDE_CONFIG_DIR claude agents --json 2>/dev/null || true)
-    else
-      out=$(fm_run_timed "$CLAUDE_AGENTS_TIMEOUT" env CLAUDE_CONFIG_DIR="$dir" claude agents --json 2>/dev/null || true)
-    fi
-    printf '%s\t%s\n' "$dir" "$(printf '%s' "$out" | tr -d '\n')"
+    printf '%s\t%s\n' "$dir" "$(fm_session_claude_agents_json "$dir" "${FM_WHO_CLAUDE_AGENTS_TIMEOUT:-10}")"
   done < <(claude_config_dirs)
 }
 
+# Whether the listing lines carry the session (or, without one, the pid) this
+# lookup is about.
+agents_hold_target() {  # <agents-lines> <session-id> <pid>
+  if [ -n "$2" ]; then
+    printf '%s' "$1" | grep -qF -- "$2"
+  else
+    printf '%s' "$1" | grep -Eq "\"pid\" *: *$3([^0-9]|\$)"
+  fi
+}
+
 emit_json() {
-  local status=${1-} role=${2-} kind=${3-} resolved=${4-} task_id=${5-} leader=${6-} home=${7-} state=${8-} meta=${9-} readiness=${10-} session_id=${11-} agents=${12-} record_label=${13-} herdr_label=${14-}
+  local status=${1-} role=${2-} kind=${3-} resolved=${4-} task_id=${5-} leader=${6-} home=${7-} state=${8-} meta=${9-} readiness=${10-} session_id=${11-} agents=${12-} record_label=${13-} herdr_label=${14-} task_setup=${15-}
   local payload_file rc
   payload_file=$(mktemp "${TMPDIR:-/tmp}/fm-who-payload.XXXXXX") || return 1
   if ! printf '%s\0%s' "$readiness" "$agents" > "$payload_file"; then
     rm -f "$payload_file"
     return 1
   fi
-  if python3 - "$status" "$role" "$kind" "$resolved" "$task_id" "$leader" "$home" "$state" "$meta" "$session_id" "$record_label" "$herdr_label" "$payload_file" <<'PY'
+  if python3 - "$status" "$role" "$kind" "$resolved" "$task_id" "$leader" "$home" "$state" "$meta" "$session_id" "$record_label" "$herdr_label" "$payload_file" "$task_setup" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-status, role, kind, resolved, task_id, leader, home, state, meta, session_id, record_label, herdr_label, payload_path = sys.argv[1:14]
+status, role, kind, resolved, task_id, leader, home, state, meta, session_id, record_label, herdr_label, payload_path, task_setup = sys.argv[1:15]
 ready_raw, agents_raw = Path(payload_path).read_bytes().split(b"\0", 1)
 ready_raw = ready_raw.decode("utf-8", errors="replace")
 agents_raw = agents_raw.decode("utf-8", errors="replace")
@@ -416,6 +424,20 @@ if kind == "leader" and status == "ok":
         presence = "not-running"
     else:
         presence = "unknown"
+elif kind == "child" and status == "ok":
+    # A worker's turn starts by itself only when it runs with its task setup
+    # (FM_TASK_INBOX in its environment, and with it the per-task hooks): a
+    # worker Herdr reopened with a plain `claude --resume` runs without it, so a
+    # steering record waits for someone to type in its tab.
+    agent_state = readiness.get("agent_state") if isinstance(readiness, dict) else None
+    if agent_state in {"dead", "missing"}:
+        presence = "not-running"
+    elif process is not None and task_setup == "true":
+        presence = "listening"
+    elif process is not None and task_setup == "false":
+        presence = "open-not-listening"
+    else:
+        presence = "unknown"
 
 if status == "ok":
     result = {
@@ -435,6 +457,7 @@ if status == "ok":
         "can_receive": can_receive,
         "presence": presence,
         "process": process,
+        "task_setup": {"true": True, "false": False}.get(task_setup) if kind == "child" else None,
         "readiness": readiness,
         "identity": {
             "record_label": record_label or None,
@@ -611,7 +634,17 @@ try:
 except json.JSONDecodeError:
     print("")' 2>/dev/null || true)
 if { [ -n "$READY_PID" ] || { [ "$KIND" = leader ] && [ -n "$SESSION_ID" ]; }; } && command -v claude >/dev/null 2>&1; then
+  agents_started=$SECONDS
   AGENTS_JSON=$(claude_agents_lines)
+  # The listing is a snapshot of Claude's own session files while the sessions
+  # rewrite them: a live lab run once read a running worker's process as absent
+  # for one call and present for the next. A miss is therefore asked once more
+  # before it can read as "no such process", unless the first pass was already
+  # slow, so a hung listing is never paid for twice.
+  if ! agents_hold_target "$AGENTS_JSON" "$SESSION_ID" "$READY_PID" && [ $((SECONDS - agents_started)) -le 3 ]; then
+    sleep 1
+    AGENTS_JSON=$(claude_agents_lines)
+  fi
 fi
 LEADER=
 if [ "$KIND" = child ]; then
@@ -634,7 +667,18 @@ elif [ -n "$META" ]; then
   RECORD_LABEL=$(fm_leader_label_of_meta "$META")
 fi
 [ -z "$META" ] || HERDR_LABEL=$(herdr_live_label "$META" 2>/dev/null || true)
-WHO_JSON=$(emit_json ok "$ROLE" "$KIND" "$RESOLVED" "$TASK_ID" "$LEADER" "$TARGET_HOME" "$STATE" "$META" "$READY" "$SESSION_ID" "$AGENTS_JSON" "$RECORD_LABEL" "$HERDR_LABEL")
+TASK_SETUP=unknown
+if [ "$KIND" = child ] && [ -n "${CHILD_PID:-}" ]; then
+  # Sourced here, not at the top: bin/fm-agent-process-lib.sh pulls in the
+  # session-lock library, whose fm_session_pid_alive would replace the registry
+  # library's for the plain-session lookup above.
+  declare -F fm_agent_process_task_setup >/dev/null 2>&1 || {
+    # shellcheck source=bin/fm-agent-process-lib.sh
+    . "$SCRIPT_DIR/fm-agent-process-lib.sh"
+  }
+  TASK_SETUP=$(fm_agent_process_task_setup "$CHILD_PID")
+fi
+WHO_JSON=$(emit_json ok "$ROLE" "$KIND" "$RESOLVED" "$TASK_ID" "$LEADER" "$TARGET_HOME" "$STATE" "$META" "$READY" "$SESSION_ID" "$AGENTS_JSON" "$RECORD_LABEL" "$HERDR_LABEL" "$TASK_SETUP")
 printf '%s\n' "$WHO_JSON"
 printf '%s' "$WHO_JSON" | python3 -c 'import json, sys
 kind, role, home, task_id, session_id, record_label, herdr_label = sys.argv[1:8]

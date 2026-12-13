@@ -118,6 +118,30 @@ fm_session_pid_alive() {  # <pid>
   kill -0 "$1" 2>/dev/null
 }
 
+# The running Claude Code sessions of ONE config dir, as `claude agents --json`
+# prints them, folded onto one line; empty when the call fails or outlasts
+# <seconds> (default 10). The listing covers only the config dir the command
+# runs with, so a caller that must see every account asks once per dir. This is
+# the one place the listing is invoked: bin/fm-who.sh scans every dir with it,
+# and bin/fm-ring-idle-lib.sh re-reads the one dir that holds its target just
+# before typing. Each row carries pid, sessionId, kind and status (`idle` or
+# `busy` for an interactive session); tests/fm-who-presence-live-e2e.test.sh
+# pins that shape against the installed Claude.
+fm_session_claude_agents_json() {  # <config-dir> [<seconds>]
+  local dir=$1 limit=${2:-10} real_default out
+  if ! declare -F fm_run_timed >/dev/null 2>&1; then
+    # shellcheck source=bin/fm-timeout-lib.sh
+    . "$(dirname "${BASH_SOURCE[0]}")/fm-timeout-lib.sh"
+  fi
+  real_default=$(CDPATH='' cd -P -- "$HOME/.claude" 2>/dev/null && pwd -P) || real_default=$HOME/.claude
+  if [ "$dir" = "$real_default" ]; then
+    out=$(fm_run_timed "$limit" env -u CLAUDE_CONFIG_DIR claude agents --json 2>/dev/null || true)
+  else
+    out=$(fm_run_timed "$limit" env CLAUDE_CONFIG_DIR="$dir" claude agents --json 2>/dev/null || true)
+  fi
+  printf '%s' "$out" | tr -d '\n'
+}
+
 # The harness process this shell runs under: Claude Code names it in
 # CLAUDE_PID; otherwise the nearest ancestor whose command is a known harness.
 fm_session_harness_pid() {

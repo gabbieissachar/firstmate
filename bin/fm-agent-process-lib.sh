@@ -126,3 +126,35 @@ fm_agent_process_classify() {  # <name> <argv0> <args> [pid] -> agent|shell|othe
     printf 'other'
   fi
 }
+
+# fm_agent_process_task_setup: whether the harness process <pid> was launched
+# with its task setup, as one word: true, false, or unknown.
+#
+# A worker fm-spawn starts carries FM_TASK_INBOX in its environment (the
+# steering doorbell, the Stop-hook waiter and fm-ask all resolve the inbox
+# through it). A worker Herdr reopened after a restart with a plain
+# `claude --resume` does not (data/herdr-resume-worker-env/report.md section 2),
+# and nothing else tells the two apart: the endpoint, the agent and the
+# conversation all read healthy. The answer rests on the NAME alone, read from
+# /proc/<pid>/environ or, on macOS, `ps -Eww`; no value is ever read out,
+# stored or printed.
+#
+# It is `unknown`, never `false`, when the kernel shows no environment at all:
+# another user's process, or an Apple platform binary on macOS. A real
+# environment always names PATH or HOME, so those names prove the read worked.
+fm_agent_process_task_setup() {  # <pid> -> true|false|unknown
+  local pid=${1:-} names
+  case "$pid" in ''|*[!0-9]*) printf 'unknown'; return 0 ;; esac
+  if [ -r "/proc/$pid/environ" ]; then
+    names=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')
+  else
+    names=$(ps -Eww -o command= -p "$pid" 2>/dev/null | tr ' ' '\n' | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')
+  fi
+  if printf '%s\n' "$names" | grep -qx 'FM_TASK_INBOX'; then
+    printf 'true'
+  elif printf '%s\n' "$names" | grep -qx -e PATH -e HOME; then
+    printf 'false'
+  else
+    printf 'unknown'
+  fi
+}

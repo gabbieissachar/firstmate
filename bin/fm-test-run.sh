@@ -412,6 +412,7 @@ family_for_basename() {
     fm-calm-claude-mod-plugin.test.sh|fm-calm-claude-mod-live-e2e.test.sh|\
     fm-calm-pi-queue-retention-live-e2e.test.sh|\
     fm-herdr-submit-confirm-live-e2e.test.sh|\
+    fm-ask-ring-idle-herdr-lab-e2e.test.sh|\
     fm-backend-rex-composer-live-e2e.test.sh|\
     fm-watch-wedge-cap-live.test.sh|fm-read-repetition-live.test.sh|\
     fm-secondmate-context-live-e2e.test.sh|fm-pool-treehouse-live-e2e.test.sh)
@@ -761,6 +762,7 @@ tests/fm-agy-primary-live-e2e.test.sh 75
 tests/fm-agy-primary.test.sh 45000
 tests/fm-agy-signals-live-e2e.test.sh 53
 tests/fm-approval-failover.test.sh 5410
+tests/fm-ask-ring-idle-herdr-lab-e2e.test.sh 80
 tests/fm-ask-user-authority.test.sh 171
 tests/fm-backend-cmux-smoke.test.sh 34
 tests/fm-backend-cmux.test.sh 3754
@@ -913,6 +915,7 @@ tests/fm-remote-secondmate-relaunch.test.sh 879
 tests/fm-remote-secondmate-trace-context.test.sh 74870
 tests/fm-remote-transport-lanes.test.sh 66089
 tests/fm-review-only.test.sh 14000
+tests/fm-ring-idle.test.sh 111203
 tests/fm-rollover.test.sh 313179
 tests/fm-rollover-crew.test.sh 159469
 tests/fm-rovo-harness.test.sh 15691

@@ -386,7 +386,7 @@ EOF
 # leading `: ` is the POSIX shell no-op, so a doorbell typed into a bare shell
 # runs nothing. A non-printable fallback name fails without output so terminal
 # controls never reach the pane's line discipline.
-fm_task_inbox_doorbell_line() {  # <record-path>
+fm_task_inbox_doorbell_line() {  # <record-path> [named]
   local dir=${1%/*} abs name LC_ALL=C
   abs=$(cd "$dir" 2>/dev/null && pwd) || abs=$dir
   abs=${abs%/handled}
@@ -397,13 +397,23 @@ fm_task_inbox_doorbell_line() {  # <record-path>
   # A session fm-control adopted was not launched by fm-spawn, so it has no
   # $FM_TASK_INBOX to resolve (bin/fm-adopt-lib.sh leaves this marker in the
   # inbox). Its line names the directory itself, quoted so a path with a space
-  # or a quote still reads as one word.
-  if [ -e "$abs/.doorbell-path" ]; then
+  # or a quote still reads as one word. The second argument `named` asks for
+  # the same form without the marker: a worker Herdr reopened without its task
+  # setup has the same empty variable (bin/fm-ring-idle-lib.sh).
+  if [ "${2:-}" = named ] || [ -e "$abs/.doorbell-path" ]; then
     case "$abs" in *[![:print:]]*) return 1 ;; esac
     printf ": Firstmate instruction waiting: read, act on and mv each '%s'/*.msg to handled/." "${abs//\'/\'\\\'\'}"
     return 0
   fi
   printf '%s' ": Firstmate instruction waiting: read, act on and mv each \"\$FM_TASK_INBOX\"/*.msg to handled/."
+}
+
+# The doorbell line with no path at all, for a pane too narrow for the
+# path-bearing form to stay on one row: it sends the worker to the steering
+# inbox its brief names. It keeps the leading `: Firstmate instruction waiting:`
+# that a worker's brief and bin/fm-captain-typed.sh recognise as Firstmate's.
+fm_task_inbox_pointer_doorbell_line() {
+  printf '%s' ': Firstmate instruction waiting: see the steering inbox named in your brief.'
 }
 
 # The acknowledgement a worker runs, as one exact command: the validating

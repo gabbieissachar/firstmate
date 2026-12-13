@@ -1050,6 +1050,8 @@ tests/fm-codex-session-report-live-e2e.test.sh
 tests/fm-herdr-attached-viewer-live-e2e.test.sh
 tests/fm-afk-inject-herdr-e2e.test.sh
 tests/fm-afk-pi-herdr-return-e2e.test.sh
+tests/fm-ring-idle.test.sh
+tests/fm-ask-ring-idle-herdr-lab-e2e.test.sh
 ```
 
 Real Herdr tests use the named lab helper and its fleet-session tripwire.

@@ -3910,3 +3910,64 @@ ok - an idle Claude session is woken by an fm-ask request and its idle sender by
 
 Claude 2.1.318 also woke an interactive session in a scratch tmux pane the same way: the session was idle at its prompt, `fm-ask` left a request, and a "Stop hook feedback" turn answered it about 5 seconds later with nothing typed.
 Typing into that pane while its waiter was armed was answered normally.
+
+## fm-ask wake-up line
+
+`bin/fm-ask.sh` types one wake-up line into an idle Claude target's Herdr tab, through `bin/fm-ring-idle-lib.sh`, when nothing else will start the target's turn: a leader that is open-not-listening, and a worker that is alive.
+The proof rests on four vendor surfaces, so the opt-in live guard checks them end to end against real Claude Code in an isolated `fm-lab-` Herdr session and fails naming both versions.
+
+Measured 2026-12-13 against Herdr 0.9.5 and Claude Code 2.1.346 on macOS:
+
+- `herdr pane list` reports `agent: claude`, `agent_status: idle` and `agent_session.value` equal to the id passed as `claude --session-id <uuid>` (source `herdr:claude`), so the tab is found by session id and the pane id a record names is never trusted.
+- `claude agents --json` lists the same session as `{pid, sessionId, kind: "interactive", status: "idle"}`, and `status` reads `busy` for the whole of a turn.
+  That is Claude's own record of the session, and it is the one idle reading that does not move with the pane's rendering.
+- `herdr pane process-info --pane <id>` lists the Claude process among the foreground processes with `argv0: claude` and the version string as the kernel name, next to the MCP helper processes the session starts.
+  The pid the listing gives for the session is one of the verified agent pids of that pane.
+- `herdr pane layout --pane <id>` gives `.result.layout.panes[].rect.width`: 120 for a fresh lab pane whose shell reports `tput cols` 119, and 60 for a pane after a right split whose shell reports 57.
+  The rect is one to three columns wider than the terminal the program sees, so the one-row capacity is the rect width less a margin of 10.
+  Herdr's `pane get` carries only `viewport_rows`.
+- The account's policy runs every session in auto mode, so the footer reads `auto mode on` and not `bypass permissions on` even for `--dangerously-skip-permissions`; the guard waits on Claude's and Herdr's idle readings and an empty input line, never on a footer string.
+
+The decision is pinned without a harness by `tests/fm-ring-idle.test.sh` (stub Herdr and stub Claude listing, real library, adapter, classifier and submit core), which drives each idle reading apart and requires the others to leave the verdict unchanged:
+
+```sh
+bash tests/fm-ring-idle.test.sh
+```
+
+```text
+ok - Claude's listing, Herdr's status and the busy footer each refuse on their own
+ok - state/<id>.busy-state is not consulted
+ok - text in the input line and an open dialog get nothing typed
+ok - an unproven tab, process or session gets nothing typed
+ok - the typed line is the widest candidate that fits one row, and never an empty variable
+```
+
+Live guard, 2026-12-13 (about 2 minutes 10 seconds, six Haiku sessions, one of them given a long turn that is interrupted):
+
+```sh
+FM_ASK_RING_IDLE_LIVE=1 tests/fm-ask-ring-idle-herdr-lab-e2e.test.sh
+```
+
+```text
+ok - claude 2.1.346 (Claude Code) on herdr 0.9.5: a worker's request wakes an idle open leader found by session id (its record named a pane that does not exist)
+ok - claude 2.1.346 (Claude Code) on herdr 0.9.5: a leader's request wakes an idle worker
+ok - claude 2.1.346 (Claude Code) on herdr 0.9.5: a worker's request wakes an idle worker
+ok - claude 2.1.346 (Claude Code) on herdr 0.9.5: a worker that runs without its task setup reads open-not-listening and is woken by a line with no empty variable
+ok - claude 2.1.346 (Claude Code) on herdr 0.9.5: a worker in the middle of a turn gets the record and nothing typed
+ok - claude 2.1.346 (Claude Code) on herdr 0.9.5: text in a worker's input line is left exactly as it was, and nothing is typed
+```
+
+Negative controls, each run against the live guard with one reading removed from the library and then restored:
+
+- With Claude's busy status, Herdr's working status and the busy-footer reading all removed, the first four cases still pass and the busy-worker case fails: a wake-up line was typed into a worker that `claude agents --json` listed as busy, so its request no longer reads `recorded`.
+- With only the input-line reading removed, the text-in-the-input case fails on its ledger assertion: the shared verified submit still refuses to type over the text (the status becomes `failed`, not `skipped-pending`), so the typed text survives either way and the guard names which layer refused.
+
+A first version of the guard waited for the woken target to move its record to `handled/`.
+That failed in two of five runs because a woken Haiku session reads the peer-request header and goes looking for a reply path instead of filing the record, which is the model's behaviour and not the wake-up line's.
+The guard now asserts what the line is responsible for: the line sits in the tab as a submitted prompt and the target, idle a moment before, started a turn.
+
+One run read a running worker's process as absent from a single `claude agents --json` call and present in the next.
+It could not be reproduced in 76 listings taken while three sessions took turns, so the cause is unknown.
+`bin/fm-who.sh` now asks the listing a second time before a missing process or session reads as absent, and `tests/fm-ring-idle.test.sh` pins that; a miss that stays a miss costs one extra listing.
+
+Not verified: a Claude config dir other than the default one (the listing is read per dir, as `tests/fm-who-presence-live-e2e.test.sh` covers for presence); a worker that Herdr itself reopened after a server restart (the guard starts the reopened worker without `FM_TASK_INBOX` instead, which is the one property the decision reads); the tmux backend and every harness but Claude, which keep `bin/fm-task-inbox-lib.sh`'s ring.
