@@ -2361,6 +2361,7 @@ A Claude ship or scout worker on Herdr opens its tab inside a worktree it leased
 Measured 2026-12-13 against Claude Code 2.1.346, Herdr 0.9.5, and Treehouse v3.1.8 on macOS (Darwin 25.4.0), with the model `haiku`, in an isolated `fm-lab-` Herdr session and a lab home, driving the real `bin/fm-spawn.sh`, `bin/fm-control.sh`, `bin/fm-worker-cwd.sh`, and `bin/fm-teardown.sh`.
 Four workers ran at once: two on the default Claude account (rs-a with the report, rs-b with `config/herdr-resume-report` off) and two on a second account (rs-c with the report, rs-d without it).
 The lab stopped its session and re-attached a viewer, which is how Herdr restores a pane after a host restart.
+The run passed in Herdr's default presentation projection (each worker in its own disposable workspace under the home's workspace) and again in the flat layout (`FM_CLAUDE_WORKER_RESUME_LIVE_LAYOUT=flat`).
 
 ```sh
 FM_CLAUDE_WORKER_RESUME_LIVE_E2E=1 FM_CLAUDE_WORKER_RESUME_LIVE_ACCOUNT=<second Claude config dir> \
@@ -2384,8 +2385,8 @@ Observed evidence lines (paths and ids elided):
 [rs-d] misplaced-worker check: WORKER_MISSING_SETUP: task rs-d: ... [eligible=yes: idle, empty composer, no captain typing]
 relaunched rs-b harness=claude ... resumed=<session>
 relaunched rs-d harness=claude ... resumed=<session>
-[rs-a] first steer woke the resumed worker
-[rs-a] a bare inbox record woke it with nobody typing
+[rs-a] first steer woke the resumed worker and was acknowledged
+[rs-a] a bare inbox record woke it with nobody typing and was acknowledged
 [rs-a] torn down; slot is available with no lease
 all fm-claude-worker-resume live checks passed
 ```
@@ -2398,6 +2399,7 @@ What this establishes:
 - Without the report, Herdr's plain resume brought the default-account worker back without the flag, and a worker on the second account came back as `No conversation found`, which only the Conn organizer's account-aware restore reopens (typed by hand in the lab; the organizer was not touched).
   In both cases the misplaced-worker check named the missing setup and judged the worker eligible, `relaunch --resume` put the same conversation back under the flag and its account, and the check was then silent.
 - A resumed worker has run no turn, so its Stop-hook waiter is not armed: the first steer reaches it through the doorbell `fm-send` types, and after that turn a bare inbox record wakes it with nobody typing.
+  A wake is judged by the worker moving the record into `handled/`, the acknowledgement a steer asks for, because what a small model does with the text beyond that varies between runs.
 
 The `claude`, `herdr`, and `treehouse` binaries are required and an absent one fails the guard, which spends model tokens and so stays opt-in; run it after every Claude Code or Herdr upgrade.
 

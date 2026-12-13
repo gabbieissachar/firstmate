@@ -29,6 +29,10 @@
 #
 #   FM_CLAUDE_WORKER_RESUME_LIVE_E2E=1 tests/fm-claude-worker-resume-live-e2e.test.sh
 #
+# FM_CLAUDE_WORKER_RESUME_LIVE_LAYOUT picks how Herdr places each worker: projection
+# (the default, Herdr's default-on disposable single-task workspace under the home's
+# workspace) or flat. Projection is the layout a fleet runs in, and the guard fails
+# if it was asked for and the spawn fell back to flat.
 # FM_CLAUDE_WORKER_RESUME_LIVE_MODEL (default haiku) picks the workers' model. Every
 # Herdr call goes through bin/fm-herdr-lab.sh, including the ones the real scripts
 # under test make, by way of a PATH shim that routes them there.
@@ -45,6 +49,8 @@ fm_live_gate opt-in FM_CLAUDE_WORKER_RESUME_LIVE_E2E claude herdr jq treehouse g
 LAB_HELPER=${HERDR_LAB_HELPER:-$ROOT/bin/fm-herdr-lab.sh}
 MODEL=${FM_CLAUDE_WORKER_RESUME_LIVE_MODEL:-haiku}
 ACCOUNT=${FM_CLAUDE_WORKER_RESUME_LIVE_ACCOUNT:-}
+LAYOUT=${FM_CLAUDE_WORKER_RESUME_LIVE_LAYOUT:-projection}
+case "$LAYOUT" in projection | flat) ;; *) fail "FM_CLAUDE_WORKER_RESUME_LIVE_LAYOUT must be projection or flat" ;; esac
 CLAUDE_VERSION=$(claude --version 2>/dev/null | head -n 1)
 HERDR_VERSION=$(herdr --version 2>/dev/null | head -n 1)
 ORIGINAL_PATH=$PATH
@@ -130,7 +136,7 @@ printf 'lab\n' > "$PROJ/README.md"
 "${GIT[@]}" -C "$PROJ" add README.md
 "${GIT[@]}" -C "$PROJ" commit -q -m init
 printf 'claude\n' > "$CONFIG/crew-harness"
-printf 'off\n' > "$CONFIG/herdr-presentation-spaces"
+[ "$LAYOUT" != flat ] || printf 'off\n' > "$CONFIG/herdr-presentation-spaces"
 touch "$STATE/.last-watcher-beat"
 
 # Run a real script of this checkout against the lab home, in the lab session.
@@ -220,12 +226,22 @@ spawn_worker() { # <id> <account-or-empty> <report: on|off>
   W_PANE[$id]=$(sed -n 's/^herdr_pane_id=//p' "$STATE/$id.meta" | tail -n 1)
   [ -d "${W_WT[$id]}" ] && [ -n "${W_PANE[$id]}" ] || fail "spawn of $id recorded no worktree or pane: $out"
   WORKERS+=("$id")
+  if [ "$LAYOUT" = projection ]; then
+    [ -s "$STATE/$id.herdr-presentation" ] || fail "[$id] projection was asked for but the spawn fell back to the flat layout: $out"
+  fi
   evidence "[$id] spawned: pane=${W_PANE[$id]} worktree=${W_WT[$id]} account=${2:-default} report=$3"
 }
 
 # Everything below needs the lab session.
 "$LAB_HELPER" provision "$SESSION" || fail "could not provision the isolated Herdr lab"
-evidence "claude=$CLAUDE_VERSION herdr=$HERDR_VERSION model=$MODEL session=$SESSION lab=$LAB account=${ACCOUNT:-none}"
+evidence "claude=$CLAUDE_VERSION herdr=$HERDR_VERSION model=$MODEL session=$SESSION lab=$LAB account=${ACCOUNT:-none} layout=$LAYOUT"
+if [ "$LAYOUT" = projection ]; then
+  # A projected worker is placed under the home's own workspace, which a launcher
+  # outside Herdr finds by label, so the lab has to hold exactly one.
+  PARENT_LABEL=$(FM_HOME="$HOME_DIR" PATH="$SHIMBIN:$ORIGINAL_PATH" bash -c '. "$1/bin/fm-backend.sh"; fm_backend_source herdr; fm_backend_herdr_workspace_label' _ "$ROOT")
+  [ -n "$PARENT_LABEL" ] || fail "could not resolve the home's Herdr workspace label"
+  lab workspace create --cwd "$LAB" --label "$PARENT_LABEL" --no-focus >/dev/null || fail "could not create the parent workspace '$PARENT_LABEL'"
+fi
 
 spawn_worker rs-a '' on
 spawn_worker rs-b '' off
@@ -353,20 +369,22 @@ pass "live: a worker whose report was withdrawn is named by the check and put ba
 # A resumed worker has run no turn yet, so its Stop-hook waiter is not armed: the
 # first steer reaches it through the doorbell fm-send types (the real steering
 # path), and once that first turn ends the re-armed waiter wakes it from a bare
-# inbox record with nobody typing at all.
+# inbox record with nobody typing at all. A wake is a turn the worker started for
+# the record and finished by moving it into handled/, which is the acknowledgement
+# a steer asks for; what a small model then does with the text is not the subject.
+handled_count() { find "$STATE/$1.inbox/handled" -maxdepth 1 -name '*.msg' 2>/dev/null | wc -l | tr -d ' '; }
+handled_at_least() { [ "$(handled_count "$1")" -ge "$2" ]; }
 for id in "${WORKERS[@]}"; do
-  woke1="$DATA/$id/woken-1.txt"
-  woke2="$DATA/$id/woken-2.txt"
-  out=$(fm_env "$ROOT/bin/fm-send.sh" "$id" "Write the single word WOKEN into the file $woke1 with the Bash tool, then acknowledge this record with the exact command the notice printed." 2>&1) \
+  out=$(fm_env "$ROOT/bin/fm-send.sh" "$id" "Reply with the single word WOKEN, then acknowledge this record with the exact command the notice printed." 2>&1) \
     || fail "[$id] fm-send failed: $out"
-  wait_until 240 test -s "$woke1" || { screen "$id" | tail -n 12; fail "[$id] a steer did not wake the resumed worker"; }
-  evidence "[$id] first steer woke the resumed worker (turns=$(turns_done "$id"))"
+  wait_until 480 handled_at_least "$id" 1 || { screen "$id" | tail -n 12; fail "[$id] a steer did not wake the resumed worker"; }
+  evidence "[$id] first steer woke the resumed worker and was acknowledged (turns=$(turns_done "$id"))"
   wait_until 60 composer_empty "$id" || true
   FM_STATE="$STATE" bash -c '. "$1/bin/fm-task-inbox-lib.sh"; fm_task_inbox_write "$2" "$3" "$4" >/dev/null' _ "$ROOT" "$STATE" "$id" \
-    "Write the single word WOKEN-AGAIN into the file $woke2 with the Bash tool, then acknowledge this record with the exact command the notice printed." \
+    "Reply with the single word WOKEN-AGAIN, then acknowledge this record with the exact command the notice printed." \
     || fail "[$id] could not write the inbox record"
-  wait_until 240 test -s "$woke2" || { screen "$id" | tail -n 12; fail "[$id] a bare inbox record did not wake the resumed worker's re-armed waiter"; }
-  evidence "[$id] a bare inbox record woke it with nobody typing (turns=$(turns_done "$id"))"
+  wait_until 480 handled_at_least "$id" 2 || { screen "$id" | tail -n 12; fail "[$id] a bare inbox record did not wake the resumed worker's re-armed waiter"; }
+  evidence "[$id] a bare inbox record woke it with nobody typing and was acknowledged (turns=$(turns_done "$id"))"
 done
 pass "live: a steer and then a bare inbox record wake every resumed worker, with nobody typing"
 
