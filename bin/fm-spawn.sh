@@ -64,7 +64,11 @@
 #   first in the private launch-brief overlay, including the exact task-owned
 #   steering inbox. This never rewrites a project's instruction files or a
 #   secondmate's charter.
-#        fm-spawn.sh <task-id> --relaunch [--harness <name>] [--model <name>] [--effort <level>]
+#        fm-spawn.sh <task-id> --relaunch [--harness <name>] [--model <name>] [--effort <level>] [--resume-session <claude-session-id>]
+#   --resume-session (Claude ship or scout only) launches the replacement as
+#   `claude --resume <id>` with the task's full launch setup and no launch-brief
+#   record, so the worker keeps its own conversation; bin/fm-control.sh relaunch
+#   --resume owns reading and proving the id before the old agent stops.
 #   --relaunch launches a replacement agent for an EXISTING task into that
 #   task's own recorded worktree, reusing its recorded endpoint when that
 #   endpoint still exists, instead of creating either from scratch. It is
@@ -1050,6 +1054,8 @@ UPSTREAM_CONSENT=
 UPSTREAM_CONSENT_SET=0
 TRACEPARENT_SET=0
 RELAUNCH=0
+RESUME_SESSION=
+RESUME_SESSION_SET=0
 # Opt-in only: exact-resume presentation-order lock waits instead of refusing.
 # Absent/unset keeps upstream refuse-on-contention. See header.
 HERDR_RESUME_LOCK_WAIT=0
@@ -1103,6 +1109,10 @@ for a in "$@"; do
     traceparent)
       TRACEPARENT_ARG=$a
       TRACEPARENT_SET=1
+      ;;
+    resume-session)
+      RESUME_SESSION=$a
+      RESUME_SESSION_SET=1
       ;;
     *)
       echo "error: internal parser state for --$want_value" >&2
@@ -1168,6 +1178,11 @@ for a in "$@"; do
     UPSTREAM_CONSENT=${a#--upstream-consent=}
     UPSTREAM_CONSENT_SET=1
     ;;
+  --resume-session) want_value=resume-session ;;
+  --resume-session=*)
+    RESUME_SESSION=${a#--resume-session=}
+    RESUME_SESSION_SET=1
+    ;;
   --traceparent) want_value=traceparent ;;
   --traceparent=*)
     TRACEPARENT_ARG=${a#--traceparent=}
@@ -1212,6 +1227,22 @@ done
   echo "error: --traceparent requires a non-empty value" >&2
   exit 1
 }
+if [ "$RESUME_SESSION_SET" -eq 1 ]; then
+  [ "$RELAUNCH" -eq 1 ] || {
+    echo "error: --resume-session applies only to --relaunch, which is how bin/fm-control.sh <id> relaunch --resume puts a Claude worker back into its own conversation" >&2
+    exit 1
+  }
+  case "$RESUME_SESSION" in
+  '' | *[!0-9A-Fa-f-]* | -*)
+    echo "error: --resume-session must be a Claude session id (hexadecimal digits and dashes)" >&2
+    exit 1
+    ;;
+  esac
+  [ "${#RESUME_SESSION}" -ge 8 ] && [ "${#RESUME_SESSION}" -le 64 ] || {
+    echo "error: --resume-session must be a Claude session id (8 to 64 characters)" >&2
+    exit 1
+  }
+fi
 # A parent-delivered carrier replaces this home's own resolution, so it is
 # refused unless it is a secondmate spawn carrying a strictly valid W3C value.
 # Nothing else may reach the pane's TRACEPARENT export.
@@ -2869,7 +2900,14 @@ launch_template() {
     # record-backed doorbell: the full envelope is published into the receiving
     # home's state/operational-inbox before launch and only a printable doorbell
     # naming it is passed. A record that cannot be published stops the spawn.
-    printf '%s' '__MODELFLAG____EFFORTFLAG____BRIEFDOORBELL__'
+    # A resume relaunch (fm-control relaunch --resume) puts the worker back into
+    # its own conversation: the transcript already holds the brief, so there is
+    # no doorbell, and no launch-brief record is published for it.
+    if [ -n "${RESUME_SESSION:-}" ] && [ "$kind" != secondmate ]; then
+      printf '%s' '__MODELFLAG____EFFORTFLAG__--resume __CLAUDERESUME__'
+    else
+      printf '%s' '__MODELFLAG____EFFORTFLAG____BRIEFDOORBELL__'
+    fi
     ;;
   # --disable hooks (equivalent to -c features.hooks=false) requests that codex
   # turn its whole lifecycle-hook layer off for CREWMATE and SCOUT launches only.
@@ -3264,6 +3302,15 @@ fi
 if [ "$KIND" = secondmate ] && [ "$HARNESS" = rovo ]; then
   echo "error: rovo is a verified crewmate/scout adapter only and cannot run a secondmate; it has no primary supervision protocol. Select a harness verified for secondmates." >&2
   exit 1
+fi
+
+# A resume relaunch continues a Claude ship or scout worker's own conversation;
+# no other harness, kind, or raw launch command has that form.
+if [ "$RESUME_SESSION_SET" -eq 1 ]; then
+  if [ "$KIND" = secondmate ] || [ "$RAW_LAUNCH" -ne 0 ] || [ "$HARNESS" != claude ]; then
+    echo "error: --resume-session continues a Claude ship or scout worker's own conversation; task $ID runs ${HARNESS:-a raw launch command} as a $KIND, which has no such resume" >&2
+    exit 1
+  fi
 fi
 
 # Command Code's idle placeholder reads empty only with a Command Code pane
@@ -7873,6 +7920,7 @@ if [ "$RELAUNCH" -eq 1 ]; then
 fi
 LAUNCH=${LAUNCH//__PIRESUME__/$RESUME_ARGS}
 LAUNCH=${LAUNCH//__CLAUDEPERMFLAG__/$CLAUDE_PERM_FLAG}
+LAUNCH=${LAUNCH//__CLAUDERESUME__/$(shell_quote "$RESUME_SESSION")}
 LAUNCH=${LAUNCH//__CLAUDESMCONTEXT__/$CLAUDE_SM_CONTEXT}
 LAUNCH=${LAUNCH//__CODEXSMSKILLS__/$CODEX_SM_SKILLS}
 CLAUDE_SESSION_NAME=$HERDR_TAB_LABEL

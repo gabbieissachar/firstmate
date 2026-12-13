@@ -7,6 +7,7 @@
 #        fm-control.sh <task-id> relaunch [--harness <name>] [--model <name>]
 #                                         [--effort <level>]
 #                                         (--note <text> | --note-file <path>)
+#        fm-control.sh <task-id> relaunch --resume
 #        fm-control.sh <task-id> adopt (--session <name> | --pane <pane-id>)
 #                                      [--pane <pane-id>]
 #
@@ -101,6 +102,24 @@
 #              inherits the local copy but none of the conversation; a
 #              secondmate reconciles its own home's records at startup, so its
 #              standing charter is never rewritten.
+#              --resume is the other shape, for a Claude ship or scout worker
+#              that kept its conversation but lost its launch setup (a Herdr
+#              restart that reopened it with a bare `claude --resume`, in the
+#              wrong folder, with no task environment): the replacement is
+#              launched as `claude --resume <id>` with the task's full launch
+#              setup in its own worktree and account, so it keeps its
+#              conversation and needs no progress note. The session id is read
+#              from the running agent before anything is stopped - Claude's own
+#              sessions/<pid>.json record, and the Herdr pane's session
+#              reference where there is one - and the resume refuses, changing
+#              nothing, when the two disagree, when no single running Claude
+#              process can be proven, when the conversation is not present under
+#              the account the replacement would launch under, or when the
+#              harness is not Claude (docs/herdr-backend.md "Resuming a reopened
+#              Claude worker" owns the design). --harness, --model and --effort
+#              keep the recorded profile, and --note is refused: the
+#              conversation is kept, so anything the worker should hear is an
+#              ordinary bin/fm-send.sh steer once it is back.
 #              Records a durable checkpoint and that note, exits the old agent,
 #              then delegates the launch to its single owner,
 #              bin/fm-spawn.sh --relaunch. A failure before publication keeps
@@ -244,6 +263,8 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 . "$SCRIPT_DIR/fm-exclude-tools-lib.sh"
 # shellcheck source=bin/fm-adopt-lib.sh
 . "$SCRIPT_DIR/fm-adopt-lib.sh"
+# shellcheck source=bin/fm-claude-session-lib.sh
+. "$SCRIPT_DIR/fm-claude-session-lib.sh"
 
 POLL=${FM_CONTROL_POLL:-0.5}
 SETTLE_WAIT=${FM_CONTROL_SETTLE_WAIT:-5}
@@ -293,7 +314,7 @@ shift 2
 if ! fm_control_verb_allowed "$VERB"; then
   {
     if [ "$VERB" = resume ]; then
-      echo "error: 'resume' is not a control verb: resuming an exited agent is not deterministic across the verified adapters (codex and grok need a session id printed at exit, opencode continues the most recent session for the cwd, and claude, pi, pi-signed, and kimi have no verified pane-resume contract). Use 'relaunch', which carries the brief plus a progress note into a fresh agent on any adapter."
+      echo "error: 'resume' is not a control verb: resuming an exited agent is not deterministic across the verified adapters (codex and grok need a session id printed at exit, opencode continues the most recent session for the cwd, and claude, pi, pi-signed, and kimi have no verified pane-resume contract). Use 'relaunch', which carries the brief plus a progress note into a fresh agent on any adapter, or 'relaunch --resume' to put a Claude ship or scout worker back into its own conversation."
     else
       echo "error: '$VERB' is not a control verb"
     fi
@@ -311,6 +332,8 @@ MODEL_SET=0
 EFFORT_SET=0
 NOTE=
 NOTE_SET=0
+RESUME=0
+RESUME_SESSION=
 ADOPT_PANE=
 ADOPT_SESSION=
 ADOPT_PANE_SET=0
@@ -344,6 +367,7 @@ for control_arg in "$@"; do
     --model=*) NEW_MODEL=${control_arg#--model=}; MODEL_SET=1 ;;
     --effort) control_want_value=effort ;;
     --effort=*) NEW_EFFORT=${control_arg#--effort=}; EFFORT_SET=1 ;;
+    --resume) RESUME=1 ;;
     --note) control_want_value=note ;;
     --note=*) NOTE=${control_arg#--note=}; NOTE_SET=1 ;;
     --pane) control_want_value=pane ;;
@@ -365,8 +389,8 @@ if [ -n "$control_want_value" ]; then
 fi
 
 if [ "$VERB" != relaunch ]; then
-  [ "$HARNESS_SET" = 0 ] && [ "$MODEL_SET" = 0 ] && [ "$EFFORT_SET" = 0 ] && [ "$NOTE_SET" = 0 ] \
-    || die "--harness, --model, --effort, and --note apply to 'relaunch' only"
+  [ "$HARNESS_SET" = 0 ] && [ "$MODEL_SET" = 0 ] && [ "$EFFORT_SET" = 0 ] && [ "$NOTE_SET" = 0 ] && [ "$RESUME" = 0 ] \
+    || die "--harness, --model, --effort, --note, and --resume apply to 'relaunch' only"
 fi
 if [ "$VERB" != adopt ]; then
   [ "$ADOPT_PANE_SET" = 0 ] && [ "$ADOPT_SESSION_SET" = 0 ] \
@@ -1251,6 +1275,48 @@ record_note() {
   esac
 }
 
+# resolve_resume_session: the Claude conversation a --resume relaunch puts the
+# worker back into, proved before anything is stopped. The running agent's own
+# record names it (Claude's sessions/<pid>.json for the verified harness process in
+# the endpoint's foreground), the Herdr pane's session reference must agree when it
+# has one (a claude run inside the pane can take the reference over, so Herdr's
+# record alone is never trusted), and the conversation must exist under the
+# account the replacement launches under, or its `claude --resume` would find
+# nothing. Sets RESUME_SESSION, or refuses naming what could not be proved.
+resolve_resume_session() {
+  local launch_root pid pids id ids='' count=0 pane_ref pane_agent pane_session
+  [ "$TARGET_HARNESS" = claude ] && [ "$PRIOR_HARNESS" = claude ] \
+    || die "--resume continues a Claude conversation, but task $ID runs $PRIOR_HARNESS and would relaunch on $TARGET_HARNESS; relaunch with --note instead"
+  case "$BACKEND" in
+    tmux|herdr) ;;
+    *) die "--resume reads the running agent's own process, which only the tmux and herdr backends expose; task $ID runs on $BACKEND" ;;
+  esac
+  launch_root=$(fm_claude_launch_root "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}") \
+    || die "could not resolve the account the replacement for $ID would launch under; fix this home's Claude worker account pin, then retry"
+  pids=$(fm_backend_agent_pids "$BACKEND" "$T" 2>/dev/null || true)
+  for pid in $pids; do
+    id=$(fm_claude_session_of_pid "$pid" "$launch_root" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "$HOME/.claude") || continue
+    case $'\n'"$ids" in
+      *$'\n'"$id"$'\n'*) ;;
+      *) ids="$ids$id"$'\n'; count=$((count + 1)) ;;
+    esac
+  done
+  [ "$count" -eq 1 ] \
+    || die "--resume needs exactly one running Claude process in task $ID's endpoint whose own session record names its conversation, and found $count; nothing was stopped. Use relaunch --note for a fresh worker"
+  id=${ids%$'\n'}
+  if [ "$BACKEND" = herdr ] && fm_backend_source herdr && fm_backend_herdr_parse_target "$T" \
+     && pane_ref=$(fm_backend_herdr_pane_agent_session_ref "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE"); then
+    pane_agent=${pane_ref%%$'\t'*}
+    pane_session=${pane_ref#*$'\t'}
+    if [ "$pane_agent" = claude ] && [ "$pane_session" != "$id" ]; then
+      die "task $ID's Claude process holds conversation $id, but Herdr's record for its pane names $pane_session; refusing to resume either, nothing was stopped"
+    fi
+  fi
+  fm_claude_transcript_present "$launch_root" "$id" \
+    || die "conversation $id is not present under the account the replacement would launch under ($launch_root), so its claude --resume would find nothing; nothing was stopped"
+  RESUME_SESSION=$id
+}
+
 do_relaunch() {
   local exit_result state note_line
   local -a spawn_args
@@ -1265,10 +1331,18 @@ do_relaunch() {
       RELAUNCH_BRIEF="$DATA/$ID/brief.md"
       [ -f "$RELAUNCH_BRIEF" ] \
         || die "task $ID has no instructions at $RELAUNCH_BRIEF; refusing to relaunch a worker with nothing to work from"
-      [ "$NOTE_SET" = 1 ] && [ -n "$NOTE" ] \
-        || die "relaunch of a $KIND task requires --note (or --note-file): the replacement worker inherits the local copy but none of the conversation, so it must be told what happened"
+      if [ "$RESUME" = 1 ]; then
+        [ "$NOTE_SET" = 0 ] \
+          || die "--resume keeps the worker's conversation, so it takes no --note; send what the worker should hear with bin/fm-send.sh $ID once it is back"
+        resolve_resume_session
+      else
+        [ "$NOTE_SET" = 1 ] && [ -n "$NOTE" ] \
+          || die "relaunch of a $KIND task requires --note (or --note-file): the replacement worker inherits the local copy but none of the conversation, so it must be told what happened; --resume keeps the conversation instead"
+      fi
       ;;
     secondmate)
+      [ "$RESUME" = 0 ] \
+        || die "--resume continues a ship or scout worker's own conversation; a secondmate's relaunch re-resolves its configured runtime pin and reconciles its own home"
       # The charter in the secondmate's own home is its instruction source and
       # stays untouched.
       RELAUNCH_BRIEF=
@@ -1284,11 +1358,13 @@ do_relaunch() {
     note_line="note=none"
   fi
   safe_checkpoint
+  [ "$RESUME" = 0 ] || CHECKPOINT_LINES+=("resume_session=$RESUME_SESSION")
   cp -p "$META" "$META_PRIOR" || die "could not preserve task $ID's durable record before relaunching"
   RELAUNCH_ACTIVE=1
   journal_write checkpoint "${CHECKPOINT_LINES[@]}" "$note_line"
 
-  record_note
+  # A resume keeps the conversation, so nothing is written into the instructions.
+  [ "$RESUME" = 1 ] || record_note
   journal_write noted "${CHECKPOINT_LINES[@]}" "$note_line"
 
   journal_write stopping "${CHECKPOINT_LINES[@]}" "$note_line"
@@ -1302,6 +1378,7 @@ do_relaunch() {
   spawn_args=("$ID" --relaunch --harness "$TARGET_HARNESS")
   [ "$TARGET_MODEL" = default ] || spawn_args+=(--model "$TARGET_MODEL")
   [ "$TARGET_EFFORT" = default ] || spawn_args+=(--effort "$TARGET_EFFORT")
+  [ "$RESUME" = 0 ] || spawn_args+=(--resume-session "$RESUME_SESSION")
   if FM_CONTROL_RELAUNCH_TX="$RELAUNCH_TX" \
       "$SCRIPT_DIR/fm-spawn.sh" "${spawn_args[@]}" >/dev/null; then
     RELAUNCH_META_PUBLISHED=1
@@ -1335,7 +1412,7 @@ do_relaunch() {
 
   journal_write complete "${CHECKPOINT_LINES[@]}" "$note_line" "exit_result=$exit_result"
   RELAUNCH_ACTIVE=0
-  echo "relaunched $ID harness=$TARGET_HARNESS from=$PRIOR_RECORDED_HARNESS model=$TARGET_MODEL effort=$TARGET_EFFORT backend=$BACKEND endpoint=$T worktree=$WT"
+  echo "relaunched $ID harness=$TARGET_HARNESS from=$PRIOR_RECORDED_HARNESS model=$TARGET_MODEL effort=$TARGET_EFFORT backend=$BACKEND endpoint=$T worktree=$WT${RESUME_SESSION:+ resumed=$RESUME_SESSION}"
 }
 
 # --- adopt ------------------------------------------------------------------

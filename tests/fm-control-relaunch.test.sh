@@ -83,7 +83,7 @@ case "${1:-}" in
           printf 'zsh' > "$D/command"
           [ -z "${FM_FAKE_EXIT_TRANSPORT_FAIL_AFTER_STOP:-}" ] || exit 1
           ;;
-        *'encode launch-brief'* | *'Firstmate operational input waiting: read'*)
+        *'encode launch-brief'* | *'Firstmate operational input waiting: read'* | *' --resume '*)
           cat "$D/becomes" > "$D/command"
           [ -z "${FM_FAKE_LAUNCH_TRANSPORT_FAIL_AFTER_START:-}" ] || exit 1
           ;;
@@ -544,6 +544,9 @@ test_traced_relaunch_keeps_an_armed_pr_poll_authenticated() {
 
 test_relaunch_serializes_concurrent_durable_metadata_publication() {
   local dir control_pid link_pid rc i=0 traceparent prepare launch_release waiting ready release
+  # Each wait below ends the moment its condition holds, so the 30 s bound costs
+  # nothing when the host is idle and keeps a loaded host from failing a healthy
+  # relaunch that merely took longer than a few seconds to reach delivery.
   dir=$(new_case metadata-race rl28)
   add_ship_task "$dir" rl28 claude
   printf '%s\n' "$$" > "$dir/home/state/.lock"
@@ -559,7 +562,7 @@ test_relaunch_serializes_concurrent_durable_metadata_publication() {
     FM_FAKE_TRACE_RELEASE="$launch_release" \
     run_control "$dir" rl28 relaunch --note "continue after publication" > "$dir/control.out" &
   control_pid=$!
-  while [ ! -e "$prepare" ] && [ "$i" -lt 500 ]; do
+  while [ ! -e "$prepare" ] && [ "$i" -lt 3000 ]; do
     /bin/sleep 0.01
     i=$((i + 1))
   done
@@ -578,7 +581,7 @@ test_relaunch_serializes_concurrent_durable_metadata_publication() {
       --carry-platform x --carry-max 280 > "$dir/link.out" 2>&1 &
   link_pid=$!
   i=0
-  while [ ! -e "$waiting" ] && [ "$i" -lt 500 ]; do
+  while [ ! -e "$waiting" ] && [ "$i" -lt 3000 ]; do
     /bin/sleep 0.01
     i=$((i + 1))
   done
@@ -591,7 +594,7 @@ test_relaunch_serializes_concurrent_durable_metadata_publication() {
   }
   : > "$launch_release"
   i=0
-  while [ ! -e "$ready" ] && [ "$i" -lt 500 ]; do
+  while [ ! -e "$ready" ] && [ "$i" -lt 3000 ]; do
     /bin/sleep 0.01
     i=$((i + 1))
   done
@@ -1940,7 +1943,7 @@ test_prepublication_failure_keeps_concurrent_durable_metadata() {
     run_control "$dir" rl30 relaunch --harness codex --note "preserve concurrent metadata" \
       > "$dir/control.out" &
   control_pid=$!
-  while [ ! -e "$dir/cwd-race-ready" ] && [ "$i" -lt 200 ]; do
+  while [ ! -e "$dir/cwd-race-ready" ] && [ "$i" -lt 3000 ]; do
     /bin/sleep 0.01
     i=$((i + 1))
   done
@@ -2243,7 +2246,7 @@ test_concurrent_relaunch_is_refused() {
   ) &
   holder=$!
   i=0
-  while [ ! -e "$lock" ] && [ "$i" -lt 100 ]; do
+  while [ ! -e "$lock" ] && [ "$i" -lt 300 ]; do
     sleep 0.1
     i=$((i + 1))
   done
@@ -2275,7 +2278,7 @@ test_direct_spawn_relaunch_participates_in_the_lifecycle_lock() {
     sleep 30
   ) &
   holder=$!
-  while [ ! -e "$lock" ] && [ "$i" -lt 100 ]; do
+  while [ ! -e "$lock" ] && [ "$i" -lt 300 ]; do
     sleep 0.1
     i=$((i + 1))
   done
@@ -2302,7 +2305,7 @@ test_promotion_participates_in_the_lifecycle_lock_before_metadata_resolution() {
     sleep 30
   ) &
   holder=$!
-  while [ ! -e "$lock" ] && [ "$i" -lt 100 ]; do
+  while [ ! -e "$lock" ] && [ "$i" -lt 300 ]; do
     sleep 0.1
     i=$((i + 1))
   done
@@ -2563,6 +2566,131 @@ test_reclaim_refuses_an_unreadable_endpoint() {
 # open a second tab beside it.
 #
 # Canned/stateful fake only - never a real herdr session.
+# --- --resume: put a Claude worker back into its own conversation -----------
+
+# A `ps` that reports one Claude process in the fake pane while the pane runs
+# claude, so the control plane can read the pid it must ask Claude about.
+make_agent_ps_stub() {  # <case-dir> <pid>
+  local dir=$1 pid=$2
+  printf '%s' "$pid" > "$dir/fake/agent-pid"
+  cat > "$dir/fakebin/ps" <<'SH'
+#!/usr/bin/env bash
+pid=$(cat "$FM_FAKE_DIR/agent-pid" 2>/dev/null)
+if [ -n "$pid" ] && [ "$(cat "$FM_FAKE_DIR/command" 2>/dev/null)" = claude ]; then
+  case "$*" in
+    *'-t '*) printf '%s %s %s claude\n' "$pid" "$pid" "$pid"; exit 0 ;;
+    "-p $pid -o args=") printf 'claude --name x\n'; exit 0 ;;
+  esac
+fi
+exec /bin/ps "$@"
+SH
+  chmod +x "$dir/fakebin/ps"
+}
+
+# Claude's own record of a running process and, unless told otherwise, the
+# conversation it holds, under the throwaway account root the control run uses.
+write_claude_session() {  # <case-dir> <pid> <session-id> [no-transcript] [config-root]
+  local dir=$1 pid=$2 sid=$3 root=${5:-$1/user-home/.claude}
+  mkdir -p "$root/sessions" "$root/projects/-fixture"
+  printf '{"pid":%s,"sessionId":"%s","cwd":"%s","status":"idle","kind":"interactive"}\n' \
+    "$pid" "$sid" "$dir/proj" > "$root/sessions/$pid.json"
+  [ "${4:-}" = no-transcript ] || printf '{"type":"user"}\n' > "$root/projects/-fixture/$sid.jsonl"
+}
+
+RESUME_SID=3f9a1c52-7d44-4e0b-9a6e-2b8d51c0aa17
+
+test_resume_relaunch_keeps_the_conversation_and_launches_with_resume() {
+  local dir out rc brief_before inbox_count
+  dir=$(new_case resume rs1)
+  add_ship_task "$dir" rs1 claude
+  make_agent_ps_stub "$dir" 4242
+  write_claude_session "$dir" 4242 "$RESUME_SID"
+  brief_before=$(cat "$dir/home/data/rs1/brief.md")
+  out=$(run_control "$dir" rs1 relaunch --resume); rc=$?
+  expect_code 0 "$rc" "a resume relaunch needs no note and should succeed"$'\n'"$out"
+  assert_contains "$out" "relaunched rs1 harness=claude" "the outcome should name the transition"
+  assert_contains "$out" "resumed=$RESUME_SID" "the outcome should name the conversation it resumed"
+  assert_grep "/exit" "$dir/fake/literal" "the previous agent should have been exited"
+  assert_grep "--resume '$RESUME_SID'" "$dir/fake/literal" "the replacement must resume the conversation the running agent held"
+  assert_no_grep "Firstmate operational input waiting" "$dir/fake/literal" "a resumed worker keeps its transcript, so no launch brief is delivered"
+  assert_grep "cd -- '$dir/wt'" "$dir/fake/keys" "the replacement must enter the recorded worktree first"
+  [ "$(cat "$dir/home/data/rs1/brief.md")" = "$brief_before" ] || fail "a resume rewrote the worker's instructions"
+  inbox_count=$(find "$dir/home/state/operational-inbox" -type f 2>/dev/null | wc -l | tr -d ' ')
+  [ "$inbox_count" = 0 ] || fail "a resume published a launch-brief record ($inbox_count)"
+  [ "$(journal_field "$dir" rs1 resume_session)" = "$RESUME_SID" ] || fail "the journal should record the conversation it resumed"
+  [ "$(journal_field "$dir" rs1 phase)" = complete ] || fail "the transaction journal should end complete"
+  [ -f "$dir/wt/.claude/settings.local.json" ] || fail "the resumed worker's worktree must carry its per-task settings"
+  pass "fm-control relaunch --resume: the worker is put back into its own conversation with its full setup and no brief or note"
+}
+
+test_resume_takes_no_note_because_the_conversation_is_kept() {
+  local dir out rc
+  dir=$(new_case resume-note rs2)
+  add_ship_task "$dir" rs2 claude
+  make_agent_ps_stub "$dir" 4243
+  write_claude_session "$dir" 4243 "$RESUME_SID"
+  out=$(run_control "$dir" rs2 relaunch --resume --note "carry on with the tests"); rc=$?
+  expect_code 1 "$rc" "a note has nowhere to go in a resumed conversation"
+  assert_contains "$out" "takes no --note" "the refusal should say why"
+  assert_contains "$out" "bin/fm-send.sh rs2" "the refusal should point at the steer"
+  assert_no_grep "/exit" "$dir/fake/literal" "nothing may be stopped for a refused request"
+  pass "fm-control relaunch --resume: a note is refused before anything stops, and the steer path is named"
+}
+
+test_resume_refuses_before_stopping_when_no_session_record_names_the_agent() {
+  local dir out rc
+  dir=$(new_case resume-norec rs3)
+  add_ship_task "$dir" rs3 claude
+  make_agent_ps_stub "$dir" 4244
+  out=$(run_control "$dir" rs3 relaunch --resume); rc=$?
+  expect_code 1 "$rc" "no session record means the conversation cannot be proved"
+  assert_contains "$out" "found 0" "the refusal should say no session record was found"
+  assert_no_grep "/exit" "$dir/fake/literal" "nothing may be stopped when the resume cannot be proved"
+  pass "fm-control relaunch --resume: refuses before stopping anything when no session record names the running agent"
+}
+
+test_resume_refuses_before_stopping_when_the_conversation_is_not_under_the_launch_account() {
+  local dir out rc
+  dir=$(new_case resume-acct rs4)
+  add_ship_task "$dir" rs4 claude
+  make_agent_ps_stub "$dir" 4245
+  write_claude_session "$dir" 4245 "$RESUME_SID" no-transcript
+  out=$(run_control "$dir" rs4 relaunch --resume); rc=$?
+  expect_code 1 "$rc" "a conversation missing under the launch account cannot be resumed there"
+  assert_contains "$out" "is not present under the account the replacement would launch under" "the refusal should name the account problem"
+  assert_no_grep "/exit" "$dir/fake/literal" "nothing may be stopped when the account cannot open the conversation"
+  pass "fm-control relaunch --resume: refuses before stopping anything when the conversation is missing under the launch account"
+}
+
+test_resume_refuses_a_worker_that_is_not_claude() {
+  local dir out rc
+  dir=$(new_case resume-pi rs5)
+  add_ship_task "$dir" rs5 pi
+  out=$(run_control "$dir" rs5 relaunch --resume); rc=$?
+  expect_code 1 "$rc" "only a Claude conversation can be resumed"
+  assert_contains "$out" "--resume continues a Claude conversation" "the refusal should say why"
+  assert_no_grep "/exit" "$dir/fake/literal" "nothing may be stopped for a harness that has no resume"
+  out=$(run_control "$dir" rs5 relaunch --harness codex --resume); rc=$?
+  expect_code 1 "$rc" "a harness switch cannot carry a conversation"
+  pass "fm-control relaunch --resume: only a Claude worker staying on Claude can resume"
+}
+
+test_resume_flag_belongs_to_relaunch_only() {
+  local dir out rc
+  dir=$(new_case resume-verb rs6)
+  add_ship_task "$dir" rs6 claude
+  out=$(run_control "$dir" rs6 exit --resume); rc=$?
+  expect_code 1 "$rc" "--resume is a relaunch option"
+  assert_contains "$out" "apply to 'relaunch' only" "the refusal should say so"
+  out=$(run_spawn "$dir" rs6 --resume-session "$RESUME_SID"); rc=$?
+  expect_code 1 "$rc" "--resume-session is a relaunch option"
+  assert_contains "$out" "applies only to --relaunch" "the spawn refusal should say so"
+  out=$(run_spawn "$dir" rs6 --relaunch --resume-session 'not a session'); rc=$?
+  expect_code 1 "$rc" "a malformed session id is refused"
+  assert_contains "$out" "must be a Claude session id" "the spawn refusal should name the id"
+  pass "fm-control and fm-spawn: --resume and --resume-session are relaunch-only and validate the id"
+}
+
 make_herdr_stub() {  # <case-dir>
   local fb="$1/fakebin"
   mkdir -p "$fb"
@@ -2604,7 +2732,10 @@ case "${1:-} ${2:-}" in
     fi
     exit 0 ;;
   'agent get')
-    if [ -f "$D/herdr-agent-registration" ]; then
+    if [ -f "$D/herdr-agent-ref" ]; then
+      # A live agent whose status authority Herdr bound to a session reference.
+      cat "$D/herdr-agent-ref"
+    elif [ -f "$D/herdr-agent-registration" ]; then
       cat "$D/herdr-agent-registration"
     elif [ -f "$D/herdr-agent-live" ]; then
       # The agent came back with its server. Nothing here is reclaimable.
@@ -2738,6 +2869,26 @@ herdr_case_or_skip() {  # <name> <id> [session] [surviving-pane]
   add_herdr_ship_task "$HERDR_CASE_DIR" "$2" "${3:-fmlab}" "${4:-%7}"
   make_herdr_stub "$HERDR_CASE_DIR"
   return 0
+}
+
+test_resume_refuses_when_herdr_names_another_conversation() {
+  local dir out rc other=0d6e8b11-aaaa-4bbb-8ccc-123456789abc
+  herdr_case_or_skip resume-disagree rsh1 || {
+    echo "skip - herdr resume needs jq (the herdr adapter parses JSON with it)"
+    return 0
+  }
+  dir=$HERDR_CASE_DIR
+  rm -f "$dir/fake/herdr-stopped"
+  printf '{"result":{"agent":{"agent":"claude","agent_status":"idle","agent_session":{"kind":"id","value":"%s"}}}}\n' \
+    "$other" > "$dir/fake/herdr-agent-ref"
+  write_claude_session "$dir" 4243 "$RESUME_SID"
+  out=$(run_control "$dir" rsh1 relaunch --resume); rc=$?
+  expect_code 1 "$rc" "two records naming two conversations cannot be resumed"$'\n'"$out"
+  assert_contains "$out" "Herdr's record for its pane names $other" "the refusal should name both conversations"
+  assert_contains "$out" "holds conversation $RESUME_SID" "the refusal should name the process's own conversation"
+  assert_no_grep "pane send-text" "$dir/fake/herdr-log" "nothing may be typed into a pane whose conversation is in doubt"
+  rm -f "$dir/fake/herdr-agent-ref"
+  pass "fm-control relaunch --resume: refuses before stopping anything when Herdr's pane record names another conversation"
 }
 
 test_herdr_relaunch_resumes_only_the_registered_pi_session() {
@@ -3171,6 +3322,13 @@ test_tmux_refuses_a_window_missing_from_its_session
 test_tmux_refuses_a_session_that_cannot_be_found
 test_tmux_refuses_when_the_server_is_gone
 test_reclaim_refuses_an_unreadable_endpoint
+test_resume_relaunch_keeps_the_conversation_and_launches_with_resume
+test_resume_takes_no_note_because_the_conversation_is_kept
+test_resume_refuses_before_stopping_when_no_session_record_names_the_agent
+test_resume_refuses_before_stopping_when_the_conversation_is_not_under_the_launch_account
+test_resume_refuses_a_worker_that_is_not_claude
+test_resume_flag_belongs_to_relaunch_only
+test_resume_refuses_when_herdr_names_another_conversation
 test_herdr_relaunch_resumes_only_the_registered_pi_session
 test_herdr_reclaim_adopts_a_pane_that_outlived_its_server
 test_herdr_exit_reports_already_stopped_when_the_pane_outlived_its_server

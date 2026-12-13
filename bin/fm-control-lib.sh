@@ -40,9 +40,12 @@
 # `resume` is deliberately NOT a verb: it is not deterministic across the
 # verified adapters (docs/agent-control.md owns the per-adapter resume facts).
 # `relaunch` uses the brief on disk rather than a harness-private session as
-# its durable instruction. The relaunch-time exception is
-# fm_control_relaunch_resume_flag below: a reference the endpoint's runtime
-# bound as its status authority is returned to a replacement with that adapter.
+# its durable instruction. The relaunch-time exceptions are
+# fm_control_relaunch_resume_flag below, where a reference the endpoint's runtime
+# bound as its status authority is returned to a replacement with that adapter,
+# and `relaunch --resume` (bin/fm-control.sh), which puts a Claude ship or scout
+# worker back into its own conversation under a session id read from the running
+# agent's own record.
 
 # The complete control-plane verb allowlist, one per line.
 fm_control_verbs() {
