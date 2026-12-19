@@ -9,6 +9,7 @@
 #        fm-rollover.sh check <id>|--primary
 #        fm-rollover.sh roll <id>|--primary
 #        fm-rollover.sh gate <id> --corr <corr-id> --handoff <path>
+#        fm-rollover.sh reset <id>
 #
 # tick   One pass over this home's sessions; bin/fm-watch.sh runs it detached
 #        every FM_ROLLOVER_SECS. It judges each session and appends a line to
@@ -44,6 +45,8 @@
 #        refuses at any point. The restart then follows a trusted idle
 #        read immediately: bin/fm-control.sh relaunch interrupts a busy agent,
 #        so never-mid-turn is this caller's job.
+# reset  Clears <id>'s breaker (below) and its size history after someone has
+#        looked, so rolling may resume. Run by hand; nothing else clears it.
 #
 # A captain-driven crew (bin/fm-driver.sh) is skipped while the captain has
 # engaged it within the last day, because a roll would interrupt that
@@ -64,16 +67,21 @@
 #     so a roll at least halves its context. A fresh Claude session starts at
 #     about 72k to 87k tokens, which is 36 to 44 percent of a 200k window, so a
 #     percent alone would roll a small-window session into a loop;
-#   - at least `min-interval` seconds since its last attempt, and fewer than
-#     `daily-cap` attempts in the last 24 hours. An attempt is every roll that
-#     sent the request, restarted or not, because writing everything down is
-#     the cost;
+#   - at least `min-interval` seconds since its last attempt, and, only when
+#     `daily-cap` is set above 0, fewer than that many attempts in the last 24
+#     hours. An attempt is every roll that sent the request, restarted or not,
+#     because writing everything down is the cost;
+#   - no breaker: a session whose last two rolls each ended above half its old
+#     size is not rolled again until `reset <id>` (Records, below);
 #   - the host's 1-minute load average is at or below `max-load`;
-#   - quiet state: trusted busy-state idle (bin/fm-busy-lib.sh; unknown or a
-#     dead endpoint is never idle), a known background-task count in its Stop
-#     record (unknown fails; a count above 0 is allowed, because the request
-#     asks the session to stop those tasks and list how to start each again,
-#     and the gate then needs 0), and no open decision on its status log. A
+#   - quiet state: a known busy-state (bin/fm-busy-lib.sh; unknown or a dead
+#     endpoint never passes). A second mate must read idle. A crewmate or scout
+#     may read busy: its request waits in its steering inbox until its turn
+#     ends, and the restart itself still needs a trusted idle read after its
+#     answer. Also needed: a known background-task count in its Stop record
+#     (unknown fails; a count above 0 is allowed, because the request asks the
+#     session to stop those tasks and list how to start each again, and the
+#     gate then needs 0), and no open decision on its status log. A
 #     second mate's status log is its parent channel, which also carries every
 #     captain hold it placed (bin/fm-captain-hold.sh publishes them there);
 #     it also needs no non-terminal child (every task record in its home has
@@ -99,12 +107,24 @@
 # paused answer as the worker's latest status, a non-empty note naming every
 # uncommitted path in its worktree, for a scout a non-empty report at
 # data/<id>/report.md written since the request, and the quiet state above,
-# re-read. bin/fm-control.sh relaunch --note-file appends the note to the
+# re-read, which for a worker that was busy when asked means a trusted idle.
+# bin/fm-control.sh relaunch --note-file appends the note to the
 # worker's brief as a progress note, so the successor starts from its brief
 # and the note. A roll that ends without a restart after the worker answered
 # paused (held, or a relaunch refused before it stopped the agent) sends it
 # one message calling the roll off, so it does not sit waiting for a restart
 # that is not coming.
+#
+# The wait for a worker's answer has two clocks. A busy worker reads the
+# request when its turn ends, so the roll waits up to FM_ROLLOVER_BUSY_WAIT for
+# the request to be read (its record moved to handled/ in the steering inbox),
+# then FM_ROLLOVER_ANSWER_WAIT from that moment for the answer. At either
+# deadline, and when the off switch appears, the request is withdrawn so a
+# late reader cannot stop its own work for a restart that is not coming: a
+# request nobody read is moved to handled/ by this script, and one that was
+# read gets one message calling it off. A request never read ends as `held`
+# (nothing was written down, so the agent is left as it was); one read but
+# never answered ends as `unanswered`.
 #
 # Switches and tunables, all local to this home and never inherited
 # (docs/configuration.md "Context rollover" owns the operator contract):
@@ -123,18 +143,25 @@
 #                         a second mate and 30 for a worker, and a line for
 #                         every session sets both), floor (tokens, default
 #                         87000), min-interval (seconds, default 7200),
-#                         daily-cap (default 4), and max-load (all sessions
+#                         daily-cap (default 0: no daily limit; a positive
+#                         number is a cap), and max-load (all sessions
 #                         only, default 8 per CPU). Blank lines and lines
 #                         starting with # are skipped. Anything else stops
 #                         every roll until it is fixed.
 #
 # Records, under state/rollover/:
 #   log            decision log: one line per verdict change and per roll step.
-#   audit.log      one key=value line per roll attempt, written when it ends.
+#   audit.log      one key=value line per roll attempt, written when it ends;
+#                  cache= and cache_age= are the cache clock as the request
+#                  went out.
 #   <id>.attempts  epoch of every attempt; min-interval and daily-cap read it.
 #   <id>.bg        the session's background-task count when the last attempt's
 #                  request went out; the gate reads it to know whether a
 #                  restart list is owed (absent means none).
+#   <id>.sizes     "<epoch> <old-tokens> <new-tokens>" per finished roll; the
+#                  breaker reads the last two.
+#   <id>.breaker   present when the last two rolls each ended above half the old
+#                  size; no further roll for that session until `reset <id>`.
 #   <id>.verdict   the verdict last logged, numbers aside, so an unchanged one
 #                  stays quiet.
 #   .rolling/      the one-roll-per-home lock, holding the roller's pid.
@@ -154,12 +181,30 @@
 # distinctive last line in each for a proof run.
 # Successor check, worker: the relaunch journal reached complete, the brief's
 # last progress note carries the note's first line, and a new session recorded
-# its context for the worktree. A worker has no session-start digest; its
-# brief, note included, is its launch prompt.
+# its context for the worktree, with a known token count (the size the breaker
+# reads). A worker has no session-start digest; its brief, note included, is
+# its launch prompt.
 #
 # Failure rule: a session that does not answer the request is never restarted.
 # Its notice tells firstmate to hand it to stuck-crewmate-recovery and tell the
 # captain. Every other refusal leaves the agent running and says why.
+#
+# Breaker: there is no daily limit by default, so a session whose rolls do not
+# help must not be rolled again and again. A roll whose successor has a known
+# size appends "<epoch> <old-tokens> <new-tokens>" to <id>.sizes, the new size
+# being the successor's first reported one; when the last two lines each end
+# above half the old size, the roll writes <id>.breaker, queues one `check:`
+# wake that tells firstmate to tell the captain, and the pacing check refuses
+# that session until `reset <id>`. It covers second mates, crewmates, and
+# scouts; the primary clears in place and has no breaker.
+#
+# Cache clock: a verdict, the line a roll writes when it sends its request, and
+# its audit record (cache=, cache_age=) say how long ago the session's last turn
+# was, from the gauge, and whether its prompt cache is then warm (under
+# FM_ROLLOVER_CACHE_SECS) or cold, in which case the next message re-sends the
+# whole context. It is status only: it never gates or skips a session. When
+# several live sessions are eligible in one pass, the roll that runs is the one
+# whose cache is warm but oldest; any other tie keeps the session order.
 #
 # The primary (rollover step D): this home's own session, when this is not a
 # secondmate home, rolls by /clear in place through its own control plane,
@@ -190,8 +235,13 @@
 # Environment knobs (seconds):
 #   FM_ROLLOVER_IDLE_WAIT    gate's wait for the ready answer and quiet state (600)
 #   FM_ROLLOVER_VERIFY_WAIT  wait for the successor's helm and its answer (1200)
-#   FM_ROLLOVER_ANSWER_WAIT  a worker's wait for its first correlated answer (900)
+#   FM_ROLLOVER_BUSY_WAIT    a worker's wait for its turn to end and the request to be
+#                            read, before the request is withdrawn (3600)
+#   FM_ROLLOVER_ANSWER_WAIT  a worker's wait for its correlated answer, counted from
+#                            the moment it read the request (900)
 #   FM_ROLLOVER_PRIMARY_ANSWER_WAIT  the primary's wait for its answer (1800)
+#   FM_ROLLOVER_CACHE_SECS   a last turn younger than this counts as a warm prompt
+#                            cache in the cache clock; status only (3300)
 #   FM_ROLLOVER_POLL         poll interval for every wait (5)
 #   FM_SECONDMATE_PERSIST_WAIT bounds a second mate's answer (fm-secondmate-restart.sh)
 set -u
@@ -210,7 +260,7 @@ usage() {
 
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
-  tick|check|roll|gate) ;;
+  tick|check|roll|gate|reset) ;;
   *) usage >&2; exit 2 ;;
 esac
 
@@ -230,11 +280,15 @@ esac
 IDLE_WAIT=${FM_ROLLOVER_IDLE_WAIT:-600}
 VERIFY_WAIT=${FM_ROLLOVER_VERIFY_WAIT:-1200}
 ANSWER_WAIT=${FM_ROLLOVER_ANSWER_WAIT:-900}
+BUSY_WAIT=${FM_ROLLOVER_BUSY_WAIT:-3600}
+CACHE_SECS=${FM_ROLLOVER_CACHE_SECS:-3300}
 PRIMARY_ANSWER_WAIT=${FM_ROLLOVER_PRIMARY_ANSWER_WAIT:-1800}
 POLL=${FM_ROLLOVER_POLL:-5}
 case "$IDLE_WAIT" in ''|*[!0-9]*) IDLE_WAIT=600 ;; esac
 case "$VERIFY_WAIT" in ''|*[!0-9]*) VERIFY_WAIT=1200 ;; esac
 case "$ANSWER_WAIT" in ''|*[!0-9]*) ANSWER_WAIT=900 ;; esac
+case "$BUSY_WAIT" in ''|*[!0-9]*) BUSY_WAIT=3600 ;; esac
+case "$CACHE_SECS" in ''|*[!0-9]*) CACHE_SECS=3300 ;; esac
 case "$PRIMARY_ANSWER_WAIT" in ''|*[!0-9]*) PRIMARY_ANSWER_WAIT=1800 ;; esac
 case "$POLL" in ''|*[!0-9]*|0) POLL=5 ;; esac
 PCTL="$SCRIPT_DIR/fm-primary-control.sh"
@@ -355,7 +409,7 @@ EOF
     b=$((10#$b))
     case "$key" in
       threshold) { [ "$b" -ge 1 ] && [ "$b" -le 100 ]; } || { CONF_ERR="config/rollover line $n: threshold must be 1 to 100"; return 1; } ;;
-      daily-cap) [ "$b" -ge 1 ] || { CONF_ERR="config/rollover line $n: daily-cap must be at least 1"; return 1; } ;;
+      daily-cap) ;;
       max-load)
         [ "$a" = '*' ] || { CONF_ERR="config/rollover line $n: max-load applies to every session"; return 1; }
         [ "$b" -ge 1 ] || { CONF_ERR="config/rollover line $n: max-load must be at least 1"; return 1; }
@@ -469,12 +523,16 @@ roll_lock_release() {
 # mate's home or a worker's worktree), RV_SID, RV_PCT, RV_TOKENS, RV_WINDOW,
 # RV_BG, and RV_DIRTY (those uncommitted paths, one per line); RV_HOME is a
 # second mate's home.
-RV_CODE='' RV_DETAIL='' RV_KIND='' RV_HOME='' RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY=''
+RV_CODE='' RV_DETAIL='' RV_KIND='' RV_HOME='' RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY='' RV_BUSY=''
+# The gauge's last-turn times (usage_epoch, then its newest write) and the cache
+# clock cache_clock derives from them, for the verdict, the log, and the audit.
+RV_USAGE_AT='' RV_GAUGE_AT='' RV_CACHE=unknown RV_CACHE_AGE=- RV_CACHE_TEXT=''
 rv() { RV_CODE=$1; RV_DETAIL=$2; }
 
 judge_scope() {  # <id>
   local id=$1 meta="$STATE/$1.meta" kind harness wt
-  RV_KIND='' RV_HOME='' RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY=''
+  RV_KIND='' RV_HOME='' RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY='' RV_BUSY=''
+  RV_USAGE_AT='' RV_GAUGE_AT='' RV_CACHE=unknown RV_CACHE_AGE=- RV_CACHE_TEXT=''
   if [ "$id" = primary ]; then
     rv skip "the id primary is reserved for this home's own session"; return 1
   fi
@@ -556,8 +614,8 @@ judge_context() {  # <id>
     return 1
   fi
   ctx=$("$SCRIPT_DIR/fm-ctx-gauge.sh" session "$STATE" "$RV_SID" 2>/dev/null) || ctx=
-  IFS=$'\t' read -r src pct RV_TOKENS RV_WINDOW RV_BG <<EOF
-$(printf '%s' "$ctx" | jq -r '[(.source // "-"), (.percent // "-"), (.input_tokens // "-"), (.window // "-"), (.background_tasks // "-")] | map(tostring) | @tsv' 2>/dev/null)
+  IFS=$'\t' read -r src pct RV_TOKENS RV_WINDOW RV_BG RV_USAGE_AT RV_GAUGE_AT <<EOF
+$(printf '%s' "$ctx" | jq -r '[(.source // "-"), (.percent // "-"), (.input_tokens // "-"), (.window // "-"), (.background_tasks // "-"), (.usage_epoch // "-"), (.ts // "-")] | map(tostring) | @tsv' 2>/dev/null)
 EOF
   [ "$src" != - ] && [ -n "$src" ] || { rv ineligible "no gauge record for session $RV_SID, so its context is unknown"; return 1; }
   if [ "$pct" = - ] || [ "$RV_WINDOW" = - ] || [ "$RV_TOKENS" = - ]; then
@@ -576,14 +634,17 @@ EOF
 judge_pacing() {  # <id>
   local id=$1 interval cap stats last n max load
   interval=$(conf_get min-interval "$id" 7200)
-  cap=$(conf_get daily-cap "$id" 4)
+  cap=$(conf_get daily-cap "$id" 0)
   stats=$(attempt_stats "$id") || { rv ineligible "its attempt ledger is unreadable"; return 1; }
   last=${stats% *} n=${stats#* }
   if [ "$last" -gt 0 ] && [ $(( $(now) - last )) -lt "$interval" ]; then
     rv ineligible "its last attempt was $(( $(now) - last ))s ago, under the ${interval}s minimum interval"; return 1
   fi
-  if [ "$n" -ge "$cap" ]; then
+  if [ "$cap" -gt 0 ] && [ "$n" -ge "$cap" ]; then
     rv ineligible "it reached the daily cap of $cap attempts in 24 hours"; return 1
+  fi
+  if [ -e "$RDIR/$id.breaker" ]; then
+    rv ineligible "rolls are stopped for it: its last two rolls each ended above half its old size (state/rollover/$id.breaker); after a look, run fm-rollover.sh reset $id"; return 1
   fi
   max=$(conf_get max-load '*' $(( 8 * $(ncpu) )))
   load=$(load_1m)
@@ -610,9 +671,28 @@ GATE_ANSWER_TS=0
 judge_quiet() {  # <id> [gate]
   local id=$1 when=${2:-eligible} busy open stop_ts
   busy=$(busy_of "$id") || busy=
+  RV_BUSY=idle
   case "$busy" in
     idle\ *) ;;
-    *) rv ineligible "busy-state is '${busy:-unknown}', and only a trusted idle may roll"; return 1 ;;
+    busy\ *)
+      # A known-busy worker is asked now: the request queues in its steering inbox
+      # until its turn ends. Never a restart: after its answer the gate needs idle.
+      if [ "$RV_KIND" = secondmate ]; then
+        rv ineligible "busy-state is '$busy', and only a trusted idle may roll"; return 1
+      fi
+      if [ "$when" = gate ]; then
+        rv ineligible "busy-state is '$busy', and only a trusted idle may be restarted"; return 1
+      fi
+      RV_BUSY=busy
+      ;;
+    *)
+      if [ "$RV_KIND" = secondmate ]; then
+        rv ineligible "busy-state is '${busy:-unknown}', and only a trusted idle may roll"
+      else
+        rv ineligible "busy-state is '${busy:-unknown}', and only a known idle or busy worker may roll"
+      fi
+      return 1
+      ;;
   esac
   [ -n "$RV_SID" ] || RV_SID=$(session_of "$id") || RV_SID=
   [ -n "$RV_SID" ] || { rv ineligible "its session id is unknown"; return 1; }
@@ -687,8 +767,52 @@ judge_quiet_worker() {  # <id>
   return 0
 }
 
+# Seconds as a short age: 45s, 12m, 3h, 2d.
+short_age() {  # <seconds>
+  if [ "$1" -lt 60 ]; then printf '%ss' "$1"
+  elif [ "$1" -lt 3600 ]; then printf '%sm' $(( $1 / 60 ))
+  elif [ "$1" -lt 86400 ]; then printf '%sh' $(( $1 / 3600 ))
+  else printf '%sd' $(( $1 / 86400 ))
+  fi
+}
+
+# The prompt-cache clock for the verdict, the log, and the audit. Status only:
+# it never gates, skips, or delays a session. The age is how long ago the
+# session's last turn was: the gauge's usage_epoch (its last model call as that
+# turn ended), else the gauge record's own time. A session that is busy now is
+# inside a turn, whose calls keep the cache warm and whose Stop record is the
+# previous turn's, so the newest gauge write is the better read for it.
+# `warm` is an age under FM_ROLLOVER_CACHE_SECS, an estimate of the cache's life
+# (about an hour on a subscription, five minutes on an API key); `cold` means
+# the next message re-sends the whole context. Unknown stays unknown.
+# Fills RV_CACHE (warm, cold, or unknown), RV_CACHE_AGE (seconds or -), and
+# RV_CACHE_TEXT.
+cache_clock() {
+  local first=$RV_USAGE_AT second=$RV_GAUGE_AT at='' v age
+  [ "${RV_BUSY:-}" != busy ] || { first=$RV_GAUGE_AT second=$RV_USAGE_AT; }
+  for v in "$first" "$second"; do
+    case "$v" in ''|*[!0-9]*) ;; *) at=$v; break ;; esac
+  done
+  if [ -z "$at" ]; then
+    RV_CACHE=unknown RV_CACHE_AGE=- RV_CACHE_TEXT='last turn unknown, cache unknown'
+    return 0
+  fi
+  age=$(( $(now) - at ))
+  [ "$age" -ge 0 ] || age=0
+  RV_CACHE_AGE=$age
+  if [ "$age" -lt "$CACHE_SECS" ]; then
+    RV_CACHE=warm RV_CACHE_TEXT="last turn $(short_age "$age") ago, cache warm"
+    return 0
+  fi
+  RV_CACHE=cold RV_CACHE_TEXT="last turn $(short_age "$age") ago, cache cold"
+  case "$RV_TOKENS" in
+    ''|*[!0-9]*) ;;
+    *) RV_CACHE_TEXT="$RV_CACHE_TEXT, the next message re-sends about $(( (RV_TOKENS + 500) / 1000 ))k tokens" ;;
+  esac
+}
+
 judge() {  # <id>
-  local id=$1 where=home detail
+  local id=$1 where=home detail state flight
   judge_scope "$id" || return 1
   judge_context "$id" || return 1
   judge_pacing "$id" || return 1
@@ -697,7 +821,12 @@ judge() {  # <id>
   if ! RV_DIRTY=$(git -C "$RV_DIR" status --porcelain 2>/dev/null | cut -c4-); then
     rv ineligible "its $where's uncommitted changes cannot be read"; return 1
   fi
-  detail="context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), idle, nothing in flight"
+  cache_clock
+  state=${RV_BUSY:-idle} flight='nothing in flight'
+  if [ "$state" = busy ]; then
+    state='busy (its request waits in its steering inbox until its turn ends)' flight='nothing else in flight'
+  fi
+  detail="context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), $state, $RV_CACHE_TEXT, $flight"
   if [ "$RV_BG" -gt 0 ]; then
     detail="$detail; it has $RV_BG background tasks it would be asked to stop and list under \"## Restart list\""
   fi
@@ -737,7 +866,8 @@ primary_handoff_dir() {
 # judge_primary fills RV_* for the primary as judge does for a mate.
 judge_primary() {
   local out rc
-  RV_KIND=primary RV_HOME=$FM_HOME RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY=''
+  RV_KIND=primary RV_HOME=$FM_HOME RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY='' RV_BUSY=idle
+  RV_USAGE_AT='' RV_GAUGE_AT='' RV_CACHE=unknown RV_CACHE_AGE=- RV_CACHE_TEXT=''
   if [ ! -e "$STATE/.primary-control" ] && [ ! -L "$STATE/.primary-control" ]; then
     rv skip "the primary is not registered for rollover; run bin/fm-primary-control.sh register from its own session"
     return 1
@@ -753,7 +883,8 @@ judge_primary() {
     rv ineligible "${out#*: }"
     return 1
   fi
-  out="context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), idle, nothing in flight"
+  cache_clock
+  out="context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), idle, $RV_CACHE_TEXT, nothing in flight"
   case "$RV_BG" in
     ''|0|*[!0-9]*) ;;
     *) out="$out; it has $RV_BG background tasks it would be asked to stop and list under \"## Restart list\"" ;;
@@ -815,7 +946,7 @@ start_roll() {  # <id>|--primary
 }
 
 cmd_tick() {
-  local meta id started=0 own would
+  local meta id started=0 own would best='' best_detail='' best_cache='' best_age=0
   mkdir -p "$RDIR" || return 1
   rotate_log
   if off_switch; then
@@ -856,10 +987,22 @@ cmd_tick() {
       rlog_verdict "$id" waiting "eligible, but another roll in this home is under way"
       continue
     fi
-    rlog_verdict "$id" rolling "starting a live roll: $RV_DETAIL"
-    start_roll "$id"
-    started=1
+    # Only one roll runs at a time, so of the eligible live sessions the one whose
+    # prompt cache is warm but oldest (closest to going cold) goes first, before
+    # waiting lets it go cold; every other tie keeps this order.
+    if [ -n "$best" ] && [ "$RV_CACHE" = warm ] && { [ "$best_cache" != warm ] || [ "$RV_CACHE_AGE" -gt "$best_age" ]; }; then
+      rlog_verdict "$best" waiting "eligible, but another roll in this home is under way"
+      best=''
+    elif [ -n "$best" ]; then
+      rlog_verdict "$id" waiting "eligible, but another roll in this home is under way"
+      continue
+    fi
+    best=$id best_detail=$RV_DETAIL best_cache=$RV_CACHE best_age=$RV_CACHE_AGE
   done
+  if [ -n "$best" ]; then
+    rlog_verdict "$best" rolling "starting a live roll: $best_detail"
+    start_roll "$best"
+  fi
   return 0
 }
 
@@ -1041,6 +1184,50 @@ call_off() {  # <id> <corr> <reason>
     >/dev/null 2>&1 || rlog "$1" "the call-off message could not be delivered"
 }
 
+# The record of <id>'s steering inbox that carries the request <corr> while the
+# worker has not read it (its acknowledgement moves a record to handled/); fails
+# when the worker has read it. Only this request counts, never another steer.
+request_unread() {  # <id> <corr>
+  local rec
+  for rec in "$(fm_task_inbox_dir "$STATE" "$1")"/*.msg; do
+    [ -f "$rec" ] || continue
+    grep -qF -- "$2" "$rec" 2>/dev/null || continue
+    printf '%s' "$rec"
+    return 0
+  done
+  return 1
+}
+
+# Take back a request the roll will not follow through on. A request the worker
+# has not read is moved to handled/, so its doorbell finds nothing to act on; one
+# it has read (or read just now) gets one message that calls it off and says how
+# to undo what the request had it stop.
+withdraw_request() {  # <id> <corr> <reason>
+  local rec handled
+  if rec=$(request_unread "$1" "$2"); then
+    handled=$(fm_task_inbox_handled_dir "$STATE" "$1")
+    if mkdir -p "$handled" && mv -f "$rec" "$handled/${rec##*/}" 2>/dev/null; then
+      rlog "$1" "withdrew its unread rollover request ${rec##*/}: $3"
+      return 0
+    fi
+  fi
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-send.sh" "$1" \
+    "Context rollover withdrawn: $3. You are not being restarted now. If you already stopped background tasks or paused for it, start them again from the restart list in your note and carry on with your task from where you stopped." \
+    >/dev/null 2>&1 || rlog "$1" "the withdrawal message could not be delivered"
+}
+
+# Clear a session's breaker after a person has looked. The size history goes
+# aside with it, so the next trip needs two fresh rolls rather than one more.
+cmd_reset() {  # <id>
+  local id=${1:-}
+  case "$id" in ''|*[!A-Za-z0-9._-]*) echo "error: reset needs a task id" >&2; exit 2 ;; esac
+  [ -e "$RDIR/$id.breaker" ] || { echo "no breaker is set for $id"; exit 0; }
+  mv -f "$RDIR/$id.breaker" "$RDIR/$id.breaker.cleared" || exit 1
+  [ ! -e "$RDIR/$id.sizes" ] || mv -f "$RDIR/$id.sizes" "$RDIR/$id.sizes.cleared" || exit 1
+  rlog "$id" "breaker cleared by hand; rolls may resume"
+  echo "cleared the breaker for $id"
+}
+
 norm() { tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'; }
 
 # The last non-empty line of <file>, normalized, or ABSENT.
@@ -1108,7 +1295,7 @@ verify_successor() {  # <id> <home> <old-sid> <handoff> <verify-path>
 
 # A worker's successor check. Fills VERIFY, VERIFY_DETAIL, and NEW_SID.
 verify_worker() {  # <id> <old-sid> <note> <restart-epoch>
-  local id=$1 old=$2 note=$3 since=$4 brief="$DATA/$1/brief.md" phase first deadline ctx sid ts
+  local id=$1 old=$2 note=$3 since=$4 brief="$DATA/$1/brief.md" phase first deadline ctx sid ts tok
   VERIFY=fail
   phase=$(sed -n 's/^phase=//p' "$STATE/$id.control-relaunch" 2>/dev/null | tail -1)
   [ "$phase" = complete ] || { VERIFY_DETAIL="its relaunch record reads phase '${phase:-none}', not complete"; return; }
@@ -1125,7 +1312,11 @@ verify_worker() {  # <id> <old-sid> <note> <restart-epoch>
     sid=$(printf '%s' "$ctx" | jq -r '.session_id // empty' 2>/dev/null)
     ts=$(printf '%s' "$ctx" | jq -r '.ts // 0' 2>/dev/null)
     case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
-    if [ -n "$sid" ] && [ "$sid" != "$old" ] && [ "$ts" -ge "$since" ]; then
+    # Its first status line can carry no token count yet; the breaker needs the
+    # size its first model call reports, so that is what this waits for too.
+    tok=$(printf '%s' "$ctx" | jq -r '.input_tokens // 0' 2>/dev/null)
+    case "$tok" in ''|*[!0-9]*) tok=0 ;; esac
+    if [ -n "$sid" ] && [ "$sid" != "$old" ] && [ "$ts" -ge "$since" ] && [ "$tok" -gt 0 ]; then
       NEW_SID=$sid
       break
     fi
@@ -1160,7 +1351,7 @@ roll_mate() {  # <id>
     exit 1
   fi
   ROLL_START=$(now)
-  rlog "$id" "roll started at ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID): asking for its pointer document at $ROLL_DOC and the whole stow"
+  rlog "$id" "roll started at ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID, $RV_CACHE_TEXT): asking for its pointer document at $ROLL_DOC and the whole stow"
   out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_ROLLOVER_BG="$RV_BG" \
     "$SCRIPT_DIR/fm-secondmate-restart.sh" --rollover "$ROLL_DOC" "$id" 2>&1)
   line=$(printf '%s\n' "$out" | grep -v '^summary:' | sed -n '/./{p;q;}')
@@ -1182,7 +1373,7 @@ roll_mate() {  # <id>
 }
 
 roll_worker() {  # <id>
-  local id=$1 old_sid=$RV_SID stamp corr request out answer deadline rc restart_at busy
+  local id=$1 old_sid=$RV_SID stamp corr request out answer deadline rc restart_at busy read_at
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   ROLL_DOC="$DATA/$id/handoffs/$stamp.md"
   mkdir -p "$DATA/$id/handoffs" || { rlog "$id" "roll not started: cannot create $DATA/$id/handoffs"; exit 1; }
@@ -1193,21 +1384,35 @@ roll_worker() {  # <id>
   esac
   record_attempt "$id" "$RV_BG" || { rlog "$id" "roll not started: its attempt ledger is unwritable"; exit 1; }
   ROLL_START=$(now)
-  rlog "$id" "roll started at ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID, $RV_BG background tasks): asking for everything written down and its note at $ROLL_DOC"
+  rlog "$id" "roll started at ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID, $RV_BG background tasks, $RV_CACHE_TEXT): asking for everything written down and its note at $ROLL_DOC"
   request=$(worker_request "$RV_KIND" "$corr" "$ROLL_DOC" "$DATA/$id/report.md" "$RV_DIRTY" "$RV_BG")
   if ! out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-send.sh" "$id" "$request" 2>&1); then
     ROLL_OUTCOME=held ROLL_DETAIL="the request could not be delivered: $(first_line "$out")"
     return
   fi
   # The answer first: without the worker's own correlated line nothing restarts.
-  deadline=$(( ROLL_START + ANSWER_WAIT ))
+  # A busy worker reads the request when its turn ends (it queues in the steering
+  # inbox), so the wait has two clocks: up to BUSY_WAIT until the worker has read
+  # it, then ANSWER_WAIT from that moment. A request still pending at its deadline
+  # is withdrawn, so a late answer cannot stop a worker for a restart that is not coming.
+  read_at=0 deadline=$(( ROLL_START + BUSY_WAIT ))
   until answer=$(last_answer "$STATE/$id.status" "$corr"); [ -n "$answer" ]; do
     if off_switch; then
+      withdraw_request "$id" "$corr" "the off switch config/rollover-off is present"
       ROLL_OUTCOME=held ROLL_DETAIL="the off switch config/rollover-off is present"
       return
     fi
+    if [ "$read_at" -eq 0 ] && ! request_unread "$id" "$corr" >/dev/null; then
+      read_at=$(now) deadline=$(( $(now) + ANSWER_WAIT ))
+    fi
     if [ "$(now)" -ge "$deadline" ]; then
-      ROLL_OUTCOME=unanswered ROLL_DETAIL="it did not answer within ${ANSWER_WAIT}s, so its conversation was not spent"
+      if [ "$read_at" -eq 0 ]; then
+        withdraw_request "$id" "$corr" "it was still in its turn after ${BUSY_WAIT}s and never read the request"
+        ROLL_OUTCOME=held ROLL_DETAIL="it was still in its turn after ${BUSY_WAIT}s and never read the request, which was withdrawn; its conversation was not spent"
+      else
+        withdraw_request "$id" "$corr" "it read the request but did not answer within ${ANSWER_WAIT}s"
+        ROLL_OUTCOME=unanswered ROLL_DETAIL="it read the request but did not answer within ${ANSWER_WAIT}s, so its conversation was not spent"
+      fi
       return
     fi
     sleep "$POLL"
@@ -1249,7 +1454,7 @@ roll_worker() {  # <id>
 }
 
 cmd_roll() {  # <id>|--primary
-  local id=${1:-} reason new_tokens old_sid pct tokens window
+  local id=${1:-} reason new_tokens old_sid pct tokens window cache cache_age
   [ "$id" != --primary ] || cmd_roll_primary
   case "$id" in ''|*[!A-Za-z0-9._-]*) echo "error: roll needs a task id" >&2; exit 2 ;; esac
   roll_lock_take || { rlog "$id" "roll not started: another roll in this home is under way"; exit 0; }
@@ -1260,7 +1465,7 @@ cmd_roll() {  # <id>|--primary
   if ! live_for "$id" "$RV_KIND"; then rlog "$id" "roll not started: config/$(live_name "$RV_KIND") does not cover it (dry-run)"; exit 0; fi
   judge "$id"
   [ "$RV_CODE" = eligible ] || { rlog "$id" "roll not started: $RV_DETAIL"; exit 0; }
-  old_sid=$RV_SID pct=$RV_PCT tokens=$RV_TOKENS window=$RV_WINDOW
+  old_sid=$RV_SID pct=$RV_PCT tokens=$RV_TOKENS window=$RV_WINDOW cache=$RV_CACHE cache_age=$RV_CACHE_AGE
   VERIFY=skipped VERIFY_DETAIL='' NEW_SID=''
   if [ "$RV_KIND" = secondmate ]; then
     roll_mate "$id"
@@ -1289,9 +1494,20 @@ cmd_roll() {  # <id>|--primary
   # quote what the session wrote, stay in the audit record as data.
   new_tokens=-
   [ -z "$NEW_SID" ] || new_tokens=$("$SCRIPT_DIR/fm-ctx-gauge.sh" session "$STATE" "$NEW_SID" 2>/dev/null | jq -r '.input_tokens // "-"' 2>/dev/null)
-  printf 'ts=%s id=%s kind=%s outcome=%s verify=%s pct=%s tokens=%s window=%s old_session=%s new_session=%s new_tokens=%s secs=%s handoff=%s detail=%s\n' \
+  # The breaker: two finished rolls in a row whose successor started above half
+  # the old size stop further rolls for this session until someone looks.
+  case "${new_tokens:--}" in -|*[!0-9]*) ;; *)
+    printf '%s %s %s\n' "$(now)" "$tokens" "$new_tokens" >> "$RDIR/$id.sizes"
+    if [ "$(tail -n 2 "$RDIR/$id.sizes" | awk '$3 * 2 > $2 { n++ } END { print n + 0 }')" -ge 2 ]; then
+      printf 'tripped at %s: two rolls in a row ended above half the old size (last: %s to %s tokens)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$tokens" "$new_tokens" > "$RDIR/$id.breaker"
+      fm_wake_append check "rollover-breaker-$id-$ROLL_START" \
+        "check: rollover $id stopped: its last two rolls each ended above half the old size, so rolling it again would not help - tell the captain, and run bin/fm-rollover.sh reset $id after a look" \
+        || rlog "$id" "the breaker notice could not be queued"
+    fi ;;
+  esac
+  printf 'ts=%s id=%s kind=%s outcome=%s verify=%s pct=%s tokens=%s window=%s old_session=%s new_session=%s new_tokens=%s cache=%s cache_age=%s secs=%s handoff=%s detail=%s\n' \
     "$(now)" "$id" "$RV_KIND" "$ROLL_OUTCOME" "$VERIFY" "$pct" "$tokens" "$window" "$old_sid" "${NEW_SID:--}" "${new_tokens:--}" \
-    "$(( $(now) - ROLL_START ))" "$ROLL_DOC" "$(one_line "${VERIFY_DETAIL:-$ROLL_DETAIL}")" >> "$RDIR/audit.log"
+    "$cache" "$cache_age" "$(( $(now) - ROLL_START ))" "$ROLL_DOC" "$(one_line "${VERIFY_DETAIL:-$ROLL_DETAIL}")" >> "$RDIR/audit.log"
   rlog "$id" "roll ended: $ROLL_OUTCOME, successor check $VERIFY: $(one_line "${VERIFY_DETAIL:-$ROLL_DETAIL}")"
   # The next pass logs this session's verdict afresh.
   rm -f "$RDIR/$id.verdict"
@@ -1335,7 +1551,7 @@ verify_primary() {  # <old-sid> <registered-pid>
 
 cmd_roll_primary() {
   local id=primary hdir stamp handoff marker tmp start corr wake out rc verb outcome detail reason
-  local old_sid pct tokens window regpid deadline new_tokens
+  local old_sid pct tokens window regpid deadline new_tokens cache cache_age
   roll_lock_take || { rlog "$id" "roll not started: another roll in this home is under way"; exit 0; }
   trap roll_lock_release EXIT
   if off_switch; then rlog "$id" "roll not started: config/rollover-off is present"; exit 0; fi
@@ -1344,7 +1560,7 @@ cmd_roll_primary() {
   if ! primary_live; then rlog "$id" "roll not started: config/rollover-primary-live is absent (dry-run)"; exit 0; fi
   judge_primary
   [ "$RV_CODE" = eligible ] || { rlog "$id" "roll not started: $RV_DETAIL"; exit 0; }
-  old_sid=$RV_SID pct=$RV_PCT tokens=$RV_TOKENS window=$RV_WINDOW
+  old_sid=$RV_SID pct=$RV_PCT tokens=$RV_TOKENS window=$RV_WINDOW cache=$RV_CACHE cache_age=$RV_CACHE_AGE
   regpid=$(fm_meta_get "$STATE/.primary-control" lock_pid)
   hdir=$(primary_handoff_dir) || { rlog "$id" "roll not started: config/rollover-primary-handoff-dir names no existing absolute directory"; exit 1; }
   # Only firstmate's own default directory is created; a configured one must
@@ -1376,7 +1592,7 @@ cmd_roll_primary() {
     rlog "$id" "roll not started: the request wake could not be queued"
     exit 1
   fi
-  rlog "$id" "roll started at ${pct}% ($tokens of $window tokens, session $old_sid): request $corr queued for its pointer document at $handoff and the whole stow"
+  rlog "$id" "roll started at ${pct}% ($tokens of $window tokens, session $old_sid, $RV_CACHE_TEXT): request $corr queued for its pointer document at $handoff and the whole stow"
   outcome='' detail=''
   deadline=$(( $(now) + PRIMARY_ANSWER_WAIT ))
   while :; do
@@ -1448,9 +1664,9 @@ cmd_roll_primary() {
   esac
   new_tokens=-
   [ -z "$NEW_SID" ] || new_tokens=$("$SCRIPT_DIR/fm-ctx-gauge.sh" session "$STATE" "$NEW_SID" 2>/dev/null | jq -r '.input_tokens // "-"' 2>/dev/null)
-  printf 'ts=%s id=%s outcome=%s verify=%s pct=%s tokens=%s window=%s old_session=%s new_session=%s new_tokens=%s secs=%s handoff=%s detail=%s\n' \
+  printf 'ts=%s id=%s outcome=%s verify=%s pct=%s tokens=%s window=%s old_session=%s new_session=%s new_tokens=%s cache=%s cache_age=%s secs=%s handoff=%s detail=%s\n' \
     "$(now)" "$id" "$outcome" "$VERIFY" "$pct" "$tokens" "$window" "$old_sid" "${NEW_SID:--}" "${new_tokens:--}" \
-    "$(( $(now) - start ))" "$handoff" "$(one_line "${VERIFY_DETAIL:-$detail}")" >> "$RDIR/audit.log"
+    "$cache" "$cache_age" "$(( $(now) - start ))" "$handoff" "$(one_line "${VERIFY_DETAIL:-$detail}")" >> "$RDIR/audit.log"
   rlog "$id" "roll ended: $outcome, successor check $VERIFY: $(one_line "${VERIFY_DETAIL:-$detail}")"
   rm -f "$RDIR/$id.verdict"
   fm_wake_append check "rollover-$id-$start" "$(one_line "$reason")" \
@@ -1465,4 +1681,5 @@ case "$cmd" in
   check) cmd_check "$@" ;;
   gate) cmd_gate "$@" ;;
   roll) cmd_roll "$@" ;;
+  reset) cmd_reset "$@" ;;
 esac
