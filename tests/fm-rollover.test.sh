@@ -9,8 +9,10 @@
 #   1. Eligibility refuses, naming why, when the session is busy, when its
 #      busy-state is unknown, with a child under way, with a captain hold or
 #      other decision open, with a pending reply open, under host load, before
-#      the minimum interval or past the daily cap, below its threshold, and
-#      under the restart-floor guard. A finished child does not block.
+#      the minimum interval or past a configured daily cap (there is none by
+#      default), below its threshold, and under the restart-floor guard. A
+#      finished child does not block. A busy mate is refused even though a busy
+#      worker is asked (tests/fm-rollover-crew.test.sh).
 #   2. Scope: non-Claude mates and this home's own session are skipped with a
 #      logged reason, and a crewmate is judged by the worker rules
 #      (tests/fm-rollover-crew.test.sh); the off switch and a malformed
@@ -325,7 +327,7 @@ test_refuses_under_load() {
   pass "refuses under load, against a configurable bound"
 }
 
-test_refuses_before_min_interval_and_past_daily_cap() {
+test_refuses_before_min_interval_and_past_a_configured_daily_cap() {
   local dir now
   dir=$(new_case pacing)
   now=$(date +%s)
@@ -334,10 +336,40 @@ test_refuses_before_min_interval_and_past_daily_cap() {
   expect_refusal "$dir" "under the 7200s minimum interval" "a recent attempt must block the roll"
   printf '%s\n' "$((now - 80000))" "$((now - 70000))" "$((now - 60000))" "$((now - 50000))" \
     > "$dir/home/state/rollover/sm1.attempts"
-  expect_refusal "$dir" "reached the daily cap of 4 attempts" "four attempts in a day must block the roll"
-  printf 'daily-cap sm1 5\n' > "$dir/home/config/rollover"
-  rollover "$dir" check sm1 >/dev/null || fail "a per-session daily cap should win over the default"
-  pass "refuses before the minimum interval and past the daily cap"
+  rollover "$dir" check sm1 >/dev/null || fail "four attempts in a day must not block a mate when no cap is set"
+  printf 'daily-cap 4\n' > "$dir/home/config/rollover"
+  expect_refusal "$dir" "reached the daily cap of 4 attempts" "four attempts in a day must block the roll under a cap of 4"
+  printf 'daily-cap sm1 5\n' >> "$dir/home/config/rollover"
+  rollover "$dir" check sm1 >/dev/null || fail "a per-session daily cap should win over the line for every session"
+  printf 'daily-cap 0\n' > "$dir/home/config/rollover"
+  rollover "$dir" check sm1 >/dev/null || fail "daily-cap 0 must mean no limit"
+  pass "refuses before the minimum interval and past a configured daily cap, and has no cap by default"
+}
+
+# The cache clock is status only: a second mate's verdict carries it, an unknown
+# age stays unknown, and a cold cache never refuses the mate.
+test_the_cache_clock_in_a_mates_verdict() {
+  local dir out rc ctx
+  dir=$(new_case cache)
+  ctx="$dir/home/state/ctx"
+  out=$(rollover "$dir" check sm1)
+  assert_contains "$out" "idle, last turn " "the verdict must carry the cache clock"
+  assert_contains "$out" "s ago, cache warm, nothing in flight" "a record written just now must read warm"
+  # A Stop record whose last model call was three hours ago.
+  printf '{"v":1,"source":"stop","session_id":"old-session-1","input_tokens":400000,"background_tasks":0,"usage_ts":"%s","ts":%s}\n' \
+    "$(date -u -d "@$(( $(date +%s) - 10800 ))" +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u -r "$(( $(date +%s) - 10800 ))" +%Y-%m-%dT%H:%M:%S.000Z)" \
+    "$(( $(date +%s) - 1 ))" > "$ctx/old-session-1.stop.json"
+  out=$(rollover "$dir" check sm1); rc=$?
+  expect_code 0 "$rc" "a cold cache must not refuse a mate"$'\n'"$out"
+  assert_contains "$out" "idle, last turn 3h ago, cache cold, the next message re-sends about 400k tokens, nothing in flight" \
+    "the verdict must say the cache is cold and what the next message re-sends"
+  # Gauge records that carry no time at all: the age stays unknown, and is still not a gate.
+  printf '{"v":1,"source":"statusline","session_id":"old-session-1","percent":40,"window":1000000,"input_tokens":400000}\n' > "$ctx/old-session-1.json"
+  printf '{"v":1,"source":"stop","session_id":"old-session-1","input_tokens":400000,"background_tasks":0}\n' > "$ctx/old-session-1.stop.json"
+  out=$(rollover "$dir" check sm1); rc=$?
+  expect_code 0 "$rc" "an unknown age must not refuse a mate"$'\n'"$out"
+  assert_contains "$out" "idle, last turn unknown, cache unknown, nothing in flight" "an unknown age must stay unknown"
+  pass "a second mate's verdict carries the cache clock, an unknown age stays unknown, and neither a cold nor an unknown cache refuses it"
 }
 
 test_refuses_below_threshold_and_floor() {
@@ -518,6 +550,10 @@ test_live_roll_asks_waits_restarts_and_verifies() {
   [ "$(printf '%s\n' "$audit" | grep -c .)" = 1 ] || fail "one roll must write exactly one audit record"
   assert_contains "$audit" "outcome=restarted verify=pass pct=40 tokens=400000 window=1000000 old_session=old-session-1 new_session=successor-" \
     "the audit must record the restart, the check, and the numbers"
+  printf '%s\n' "$audit" | grep -Eq ' cache=warm cache_age=[0-9]+ secs=' \
+    || fail "the audit record must carry the cache clock as the request went out"$'\n'"$audit"
+  grep -Eq "roll started at 40% \(400000 of 1000000 tokens, session old-session-1, last turn [0-9]+s ago, cache warm\)" \
+    "$dir/home/state/rollover/log" || fail "the roll's request line must carry the cache clock"$'\n'"$(cat "$dir/home/state/rollover/log")"
   wake=$(grep -c 'check: rollover sm1 restarted' "$dir/home/state/.wake-queue")
   [ "$wake" = 1 ] || fail "one roll must queue exactly one captain notice"
   assert_grep "and its successor passed the check" "$dir/home/state/.wake-queue" "the notice must report the successor check"
@@ -643,7 +679,8 @@ test_refuses_with_child_running
 test_refuses_with_hold_open
 test_refuses_with_pending_reply
 test_refuses_under_load
-test_refuses_before_min_interval_and_past_daily_cap
+test_refuses_before_min_interval_and_past_a_configured_daily_cap
+test_the_cache_clock_in_a_mates_verdict
 test_refuses_below_threshold_and_floor
 test_background_tasks_no_longer_block_eligibility
 test_restart_list_entry_count

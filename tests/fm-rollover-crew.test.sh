@@ -25,6 +25,16 @@
 #      before the agent stopped tells the waiting worker the roll is off; and
 #      a stubbed live roll asks, waits, relaunches with the note in the brief,
 #      and checks the successor.
+#   6. A busy worker: a known busy-state is asked while an unknown or dead one
+#      is not, the restart still waits for a trusted idle after the answer, the
+#      wait has two clocks (the worker's read, then its answer), and a request
+#      nobody read, or that the off switch cut short, is withdrawn.
+#   7. No hard daily cap: 0 (the default) means no limit and a number still
+#      limits; two rolls in a row that end above half the old size trip a
+#      breaker that stops further rolls until `reset <id>`.
+#   8. The cache clock: the verdict, the logged lines and the audit record name
+#      the age of the last turn and warm or cold (status only), and of several
+#      eligible live sessions the one with the oldest warm cache rolls first.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -52,7 +62,7 @@ make_stub() {  # <case-dir>
 set -u
 D=$FM_FAKE_DIR
 answer_inbox() {
-  local msg corr body note mode status report
+  local msg corr body note mode status report cur
   status=$(cat "$D/answer-status")
   report=$(cat "$D/report")
   mode=$(cat "$D/answer-mode" 2>/dev/null || echo ready)
@@ -63,8 +73,15 @@ answer_inbox() {
       *'Context rollover called off:'*)
         printf '%s\n' "$body" | sed -n '/Context rollover called off:/p' >> "$D/called-off"
         ;;
+      *'Context rollover withdrawn:'*)
+        printf '%s\n' "$body" | sed -n '/Context rollover withdrawn:/p' >> "$D/withdrawn"
+        ;;
       *'Context rollover:'*)
         [ "$mode" != silent ] || continue
+        if [ "$mode" = read-only ]; then
+          mkdir -p "${msg%/*}/handled" && mv "$msg" "${msg%/*}/handled/"
+          continue
+        fi
         note=$(printf '%s\n' "$body" | sed -n 's/.*note for your successor at \(\/[^:]*\.md\):.*/\1/p' | head -1)
         case "$mode" in
           decline) printf 'working [%s] [at=%s]: not ready for the context rollover: mid-edit\n' "$corr" "$(date +%s)" >> "$status" ;;
@@ -90,9 +107,13 @@ answer_inbox() {
             # The turn's Stop hook then records the background tasks still
             # running, unless the case says the record lags the answer.
             if [ ! -f "$D/stale-stop" ]; then
-              printf '{"v":1,"source":"stop","session_id":"old-w-1","cwd":"%s","input_tokens":400000,"background_tasks":%s,"ts":%s}\n' \
-                "$(cat "$D/cwd")" "$(cat "$D/bg-after" 2>/dev/null || echo 0)" "$(date +%s)" > "$(cat "$D/ctx-dir")/old-w-1.stop.json"
+              cur=$(cat "$D/cur-sid" 2>/dev/null || echo old-w-1)
+              printf '{"v":1,"source":"stop","session_id":"%s","cwd":"%s","input_tokens":400000,"background_tasks":%s,"ts":%s}\n' \
+                "$cur" "$(cat "$D/cwd")" "$(cat "$D/bg-after" 2>/dev/null || echo 0)" "$(date +%s)" > "$(cat "$D/ctx-dir")/$cur.stop.json"
             fi
+            # A hook the case sets runs as its turn ends (for example, the Stop
+            # hook that makes a busy worker idle).
+            [ ! -x "$D/on-answer" ] || "$D/on-answer"
             ;;
         esac
         continue
@@ -102,12 +123,19 @@ answer_inbox() {
     mkdir -p "${msg%/*}/handled" && mv "$msg" "${msg%/*}/handled/"
   done
 }
+# Each launch is the next successor session; its first statusline record carries
+# the token count the case names (80000 unless successor-tokens says otherwise,
+# and a count of null models a status line before the first model call).
 successor_starts() {
-  local wt now
+  local wt now n tokens
   wt=$(cat "$D/cwd")
   now=$(date +%s)
-  printf '{"v":1,"source":"statusline","session_id":"successor-1","cwd":"%s","project_dir":"%s","percent":8,"window":1000000,"input_tokens":80000,"ts":%s}\n' \
-    "$wt" "$wt" "$now" > "$(cat "$D/ctx-dir")/successor-1.json"
+  n=$(( $(cat "$D/successor-n" 2>/dev/null || echo 0) + 1 ))
+  printf '%s' "$n" > "$D/successor-n"
+  printf 'successor-%s' "$n" > "$D/cur-sid"
+  tokens=$(cat "$D/successor-tokens" 2>/dev/null || echo 80000)
+  printf '{"v":1,"source":"statusline","session_id":"successor-%s","cwd":"%s","project_dir":"%s","percent":8,"window":1000000,"input_tokens":%s,"ts":%s}\n' \
+    "$n" "$wt" "$wt" "$tokens" "$now" > "$(cat "$D/ctx-dir")/successor-$n.json"
 }
 case "${1:-}" in
   send-keys)
@@ -139,7 +167,9 @@ case "${1:-}" in
           ;;
         ': Firstmate instruction waiting:'*)
           printf 'doorbell\n' >> "$D/rings"
-          answer_inbox
+          # A worker that is mid-turn leaves the doorbell unread until the case
+          # ends its turn (defer-read back to 0, then a doorbell again).
+          [ "$(cat "$D/defer-read" 2>/dev/null)" = 1 ] || answer_inbox
           ;;
       esac
     else
@@ -238,19 +268,36 @@ new_case() {
   printf '%s' "$home/state/$id.inbox" > "$dir/fake/answer-inbox"
   printf '%s' "$home/state/$id.status" > "$dir/fake/answer-status"
   printf '%s' "$home/data/$id/report.md" > "$dir/fake/report"
+  printf 'old-w-1' > "$dir/fake/cur-sid"
   "$ROOT/bin/fm-busy-event.sh" arm "$home/state" "$id" --state idle --source claude-hook --event Stop >/dev/null
   set_gauge "$dir" 40 1000000 400000 0
   printf '%s\n' "$dir"
 }
 
 # The worker's own session records, written under its worktree a minute ago.
-set_gauge() {  # <case-dir> <percent> <window> <tokens> <background-tasks>
-  local ctx="$1/home/state/ctx" wt="$1/wt" ts
-  ts=$(( $(date +%s) - 60 ))
-  printf '{"v":1,"source":"statusline","session_id":"old-w-1","cwd":"%s","project_dir":"%s","percent":%s,"window":%s,"input_tokens":%s,"ts":%s}\n' \
-    "$wt" "$wt" "$2" "$3" "$4" "$ts" > "$ctx/old-w-1.json"
-  printf '{"v":1,"source":"stop","session_id":"old-w-1","cwd":"%s","input_tokens":%s,"background_tasks":%s,"ts":%s}\n' \
-    "$wt" "$4" "$5" "$((ts - 1))" > "$ctx/old-w-1.stop.json"
+# The session id is old-w-1 unless a sixth argument names another (a successor
+# that has grown fat again), and a seventh sets how many seconds ago they were
+# written (60; a relaunched worker's records must postdate its relaunch, so 0).
+set_gauge() {  # <case-dir> <percent> <window> <tokens> <background-tasks> [session-id] [age-seconds]
+  local ctx="$1/home/state/ctx" wt="$1/wt" ts sid=${6:-old-w-1}
+  ts=$(( $(date +%s) - ${7:-60} ))
+  printf '{"v":1,"source":"statusline","session_id":"%s","cwd":"%s","project_dir":"%s","percent":%s,"window":%s,"input_tokens":%s,"ts":%s}\n' \
+    "$sid" "$wt" "$wt" "$2" "$3" "$4" "$ts" > "$ctx/$sid.json"
+  printf '{"v":1,"source":"stop","session_id":"%s","cwd":"%s","input_tokens":%s,"background_tasks":%s,"ts":%s}\n' \
+    "$sid" "$wt" "$4" "$5" "$((ts - 1))" > "$ctx/$sid.stop.json"
+}
+
+# The ISO time <seconds> ago, as a Stop record's usage_ts carries it.
+iso_ago() {  # <seconds>
+  local e=$(( $(date +%s) - $1 ))
+  date -u -d "@$e" +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u -r "$e" +%Y-%m-%dT%H:%M:%S.000Z
+}
+
+# Put a usage_ts <seconds> ago in the worker's Stop record: the last model call
+# its last turn saw, which the cache clock reads first.
+set_usage() {  # <case-dir> <seconds-ago> [session-id]
+  local f="$1/home/state/ctx/${3:-old-w-1}.stop.json"
+  jq -c --arg u "$(iso_ago "$2")" '. + {usage_ts: $u}' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 }
 
 rollover() {  # <case-dir> <args...>
@@ -265,7 +312,8 @@ rollover() {  # <case-dir> <args...>
     HOME="$dir/user-home" CLAUDE_CONFIG_DIR='' \
     FM_ROLLOVER_TEST_LOAD="${FM_ROLLOVER_TEST_LOAD:-0.5}" \
     FM_SPAWN_NO_GUARD=1 FM_ROLLOVER_ANSWER_WAIT="${FM_TEST_ANSWER_WAIT:-20}" \
-    FM_ROLLOVER_POLL=1 FM_ROLLOVER_IDLE_WAIT=2 FM_ROLLOVER_VERIFY_WAIT=20 \
+    FM_ROLLOVER_BUSY_WAIT="${FM_TEST_BUSY_WAIT:-30}" \
+    FM_ROLLOVER_POLL=1 FM_ROLLOVER_IDLE_WAIT=2 FM_ROLLOVER_VERIFY_WAIT="${FM_TEST_VERIFY_WAIT:-20}" \
     FM_CONTROL_POLL=0.01 FM_CONTROL_EXIT_WAIT=0.05 FM_CONTROL_LAUNCH_WAIT=0.05 \
     "$ROLLOVER" "$@" 2>&1
 }
@@ -286,7 +334,8 @@ test_eligible_at_the_worker_threshold() {
   set_gauge "$dir" 32 1000000 320000 0
   out=$(rollover "$dir" check "$(cat "$dir/id")"); rc=$?
   expect_code 0 "$rc" "a worker at 32% should pass the 30% worker default"$'\n'"$out"
-  assert_contains "$out" "eligible: context 32% (320000 of 1000000 tokens), idle, nothing in flight" "the verdict should carry the gauge numbers"
+  assert_contains "$out" "eligible: context 32% (320000 of 1000000 tokens), idle, last turn 1m ago, cache warm, nothing in flight" \
+    "the verdict should carry the gauge numbers and the cache clock"
   assert_contains "$out" "dry-run: config/rollover-crew-live does not cover it" "check must name the worker live switch"
   dir=$(new_case scout scout)
   rollover "$dir" check "$(cat "$dir/id")" >/dev/null || fail "an idle scout past its threshold should be eligible"
@@ -299,8 +348,6 @@ test_same_refusals_as_the_secondmate_path() {
   local dir id now
   dir=$(new_case refusals)
   id=$(cat "$dir/id")
-  "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" "$id" busy --current-gen --source claude-hook --event UserPromptSubmit >/dev/null
-  expect_refusal "$dir" "busy-state is 'busy claude-hook'" "a busy worker must not roll"
   "$ROOT/bin/fm-busy-event.sh" retire "$dir/home/state" "$id" --current-gen >/dev/null
   expect_refusal "$dir" "busy-state is 'unknown missing'" "an unknown busy-state must never read as idle"
   "$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" "$id" --state idle --source claude-hook --event Stop >/dev/null
@@ -321,9 +368,6 @@ test_same_refusals_as_the_secondmate_path() {
   mkdir -p "$dir/home/state/rollover"
   printf '%s\n' "$((now - 60))" > "$dir/home/state/rollover/$id.attempts"
   expect_refusal "$dir" "under the 7200s minimum interval" "a recent attempt must block the roll"
-  printf '%s\n' "$((now - 80000))" "$((now - 70000))" "$((now - 60000))" "$((now - 50000))" \
-    > "$dir/home/state/rollover/$id.attempts"
-  expect_refusal "$dir" "reached the daily cap of 4 attempts" "four attempts in a day must block the roll"
   rm -f "$dir/home/state/rollover/$id.attempts"
 
   set_gauge "$dir" 25 1000000 250000 0
@@ -335,7 +379,7 @@ test_same_refusals_as_the_secondmate_path() {
   expect_refusal "$dir" "under twice the 87000-token restart floor" "a small-window worker must not roll into its own floor"
   rm -f "$dir/home/state/ctx/old-w-1.json" "$dir/home/state/ctx/old-w-1.stop.json"
   expect_refusal "$dir" "no gauge record names its session" "a worker with no gauge record must not roll"
-  pass "refuses when busy, unknown, with an open decision or unhandled steer, under load, by pacing, threshold, floor, and without a gauge record"
+  pass "refuses when unknown, with an open decision or unhandled steer, under load, by pacing, threshold, floor, and without a gauge record"
 }
 
 test_background_tasks_no_longer_block_eligibility() {
@@ -449,16 +493,21 @@ test_no_answer_means_no_restart() {
   local dir id
   dir=$(new_case silent)
   id=$(cat "$dir/id")
-  printf 'silent' > "$dir/fake/answer-mode"
+  # The worker reads the request and never answers it.
+  printf 'read-only' > "$dir/fake/answer-mode"
   : > "$dir/home/config/rollover-crew-live"
   FM_TEST_ANSWER_WAIT=1 rollover "$dir" roll "$id" >/dev/null
   assert_no_grep '/exit' "$dir/fake/literal" "a worker that never answered was stopped"
   assert_absent "$dir/home/state/$id.control-relaunch" "a restart transaction was opened without the answer"
   assert_grep "outcome=unanswered" "$dir/home/state/rollover/audit.log" "the audit must record the unanswered roll"
+  assert_grep "it read the request but did not answer within 1s" "$dir/home/state/rollover/audit.log" \
+    "the audit must say the worker read the request"
   assert_grep "load stuck-crewmate-recovery for $id and tell the captain" "$dir/home/state/.wake-queue" \
     "the notice must hand the worker to stuck recovery"
   assert_present "$dir/home/state/rollover/$id.attempts" "an unanswered request still spends an attempt"
-  pass "without the answer nothing is restarted, and the notice hands the worker to stuck recovery"
+  assert_grep "Context rollover withdrawn: it read the request but did not answer within 1s" "$dir/fake/withdrawn" \
+    "a worker that read the request must be told it is withdrawn"
+  pass "without the answer nothing is restarted, the worker is told the request is withdrawn, and the notice hands it to stuck recovery"
 }
 
 test_blocked_declined_and_unnamed_dirty_are_held() {
@@ -629,6 +678,11 @@ test_live_roll_relaunches_with_the_note() {
     "the audit must record the restart, the check, and the numbers"$'\n'"$audit"
   note=$(sed -n 's/.*handoff=\([^ ]*\).*/\1/p' "$dir/home/state/rollover/audit.log")
   case "$note" in "$dir/home/data/$id/handoffs/"*.md) ;; *) fail "the note is not under data/$id/handoffs: $note" ;; esac
+  # The cache clock rides on the line the roll writes as it sends the request and on its audit record.
+  grep -Eq "roll started at 40% \(400000 of 1000000 tokens, session old-w-1, 0 background tasks, last turn [0-9]+m ago, cache warm\)" \
+    "$dir/home/state/rollover/log" || fail "the roll's request line must carry the cache clock"$'\n'"$(cat "$dir/home/state/rollover/log")"
+  printf '%s\n' "$audit" | grep -Eq ' new_tokens=80000 cache=warm cache_age=[0-9]+ secs=' \
+    || fail "the audit record must carry the cache word and age as the request went out"$'\n'"$audit"
 
   # Ask, then wait for the answer, then restart: the doorbell precedes /exit.
   doorbell_line=$(grep -n '^: Firstmate instruction waiting: ' "$dir/fake/literal" | head -1 | cut -d: -f1)
@@ -648,6 +702,347 @@ test_live_roll_relaunches_with_the_note() {
   pass "live: asks for everything written down, waits for the paused answer, relaunches with the note in the brief, and checks the successor"
 }
 
+# --- 6. a busy worker ------------------------------------------------------------
+
+# Mark the worker busy, as its UserPromptSubmit hook does.
+mark_busy() {  # <case-dir>
+  "$ROOT/bin/fm-busy-event.sh" apply "$1/home/state" "$(cat "$1/id")" busy --current-gen \
+    --source claude-hook --event UserPromptSubmit >/dev/null
+}
+
+# A busy worker's turn ends <seconds> from now, in the background: its Stop hook
+# makes it idle (unless <mode> says otherwise), it stops deferring the doorbell it
+# was left holding, and it reads its inbox. The caller waits on END_TURN_PID.
+END_TURN_PID=
+end_turn_after() {  # <case-dir> <seconds> [idle|stay-busy]
+  local dir=$1 secs=$2 mode=${3:-idle} id
+  id=$(cat "$dir/id")
+  (
+    /bin/sleep "$secs"
+    printf '0' > "$dir/fake/defer-read"
+    [ "$mode" != idle ] || "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" "$id" idle --current-gen \
+      --source claude-hook --event Stop >/dev/null
+    PATH="$dir/fakebin:$PATH" FM_FAKE_DIR="$dir/fake" "$dir/fakebin/tmux" send-keys -t x -l ": Firstmate instruction waiting: read, act on and mv each \"\$FM_TASK_INBOX\"/*.msg to handled/."
+  ) >/dev/null 2>&1 &
+  END_TURN_PID=$!
+}
+
+# The inbox records still unread, and the ones moved to handled/.
+unread_count() { find "$1/home/state/$(cat "$1/id").inbox" -maxdepth 1 -name '*.msg' 2>/dev/null | grep -c . || true; }
+handled_count() { find "$1/home/state/$(cat "$1/id").inbox/handled" -maxdepth 1 -name '*.msg' 2>/dev/null | grep -c . || true; }
+
+test_a_busy_worker_is_asked_but_an_unknown_or_dead_one_is_not() {
+  local dir id out rc
+  dir=$(new_case busy-eligible)
+  id=$(cat "$dir/id")
+  mark_busy "$dir"
+  out=$(rollover "$dir" check "$id"); rc=$?
+  expect_code 0 "$rc" "a worker that is known to be busy should be eligible"$'\n'"$out"
+  assert_contains "$out" "eligible: context 40% (400000 of 1000000 tokens), busy (its request waits in its steering inbox until its turn ends), last turn 1m ago, cache warm, nothing else in flight" \
+    "the verdict must say the worker is busy and its request will wait"
+
+  # A busy worker keeps every other quiet-state rule: an open decision, an
+  # unhandled steer, and a validation run under way.
+  printf 'needs-decision [key=q1] [at=1]: which shape?\n' > "$dir/home/state/$id.status"
+  expect_refusal "$dir" "open decision or captain hold on its status log (key q1)" "a busy worker with an open decision must not roll"
+  printf 'resolved [key=q1] [at=2]: answered\n' >> "$dir/home/state/$id.status"
+  mkdir -p "$dir/home/state/$id.inbox"
+  printf 'schema=fm-task-inbox.v1\nat=x\n--\nplease also check Y\n' > "$dir/home/state/$id.inbox/001.msg"
+  expect_refusal "$dir" "has not handled the steering message 001.msg" "a busy worker with an unhandled steer must not roll"
+  mkdir -p "$dir/home/state/$id.inbox/handled" && mv "$dir/home/state/$id.inbox/001.msg" "$dir/home/state/$id.inbox/handled/"
+  : > "$dir/fake/nm-running"
+  expect_refusal "$dir" "it is mid-pipeline: a no-mistakes validation run is under way" "a busy ship mid-pipeline must not roll"
+  mv "$dir/fake/nm-running" "$dir/fake/nm-stopped"
+  rollover "$dir" check "$id" >/dev/null || fail "the busy worker should be eligible again once its run is gone"
+
+  # An unknown or a dead busy-state never passes, busy or not.
+  "$ROOT/bin/fm-busy-event.sh" retire "$dir/home/state" "$id" --current-gen >/dev/null
+  expect_refusal "$dir" "busy-state is 'unknown missing', and only a known idle or busy worker may roll" "an unknown busy-state must not roll"
+  "$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" "$id" --state idle --source claude-hook --event Stop >/dev/null
+  mark_busy "$dir"
+  : > "$dir/fake/windows"
+  expect_refusal "$dir" "busy-state is 'dead endpoint-gone', and only a known idle or busy worker may roll" "a dead endpoint must not roll"
+  pass "a known-busy worker is eligible with its other rules intact, while an unknown or dead busy-state is refused"
+}
+
+test_the_restart_still_waits_for_a_trusted_idle_after_the_answer() {
+  local dir id
+  dir=$(new_case busy-gate)
+  id=$(cat "$dir/id")
+  mark_busy "$dir"
+  : > "$dir/home/config/rollover-crew-live"
+  # It reads the request and answers ready, but its busy-state never goes idle.
+  rollover "$dir" roll "$id" >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a worker that was still busy after its answer was restarted"
+  assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a worker still busy after its answer must hold the restart"
+  assert_grep "after its answer, busy-state is 'busy claude-hook', and only a trusted idle may be restarted (waited 2s)" \
+    "$dir/home/state/rollover/audit.log" "the held reason must say the restart needs a trusted idle"
+  assert_grep "Context rollover called off: after its answer, busy-state is 'busy claude-hook'" "$dir/fake/called-off" \
+    "the worker that answered ready must be told the roll is off"
+  pass "a worker that was busy when asked is still not restarted until a trusted idle read after its answer"
+}
+
+test_a_busy_worker_gets_its_answer_wait_from_the_moment_it_reads() {
+  local dir id audit
+  dir=$(new_case busy-late)
+  id=$(cat "$dir/id")
+  mark_busy "$dir"
+  printf '1' > "$dir/fake/defer-read"
+  : > "$dir/home/config/rollover-crew-live"
+  # Its turn ends 7s after the request went out, past the 5s answer wait counted
+  # from the send; it then reads, answers at once, and is idle.
+  end_turn_after "$dir" 7
+  FM_TEST_ANSWER_WAIT=5 FM_TEST_BUSY_WAIT=60 rollover "$dir" roll "$id" >/dev/null
+  wait "$END_TURN_PID"
+  audit=$(cat "$dir/home/state/rollover/audit.log")
+  assert_contains "$audit" "outcome=restarted verify=pass" "a busy worker that read late and answered at once must be restarted"$'\n'"$audit"
+  assert_not_contains "$audit" "unanswered" "the answer wait must not run while the worker was still in its turn"
+  assert_equals 0 "$(unread_count "$dir")" "the request must have been read"
+  assert_equals 1 "$(handled_count "$dir")" "only the request itself was ever sent"
+  pass "a busy worker that reads its request after the answer wait has passed from the send still answers, and is restarted"
+}
+
+test_a_request_nobody_read_is_withdrawn_and_held() {
+  local dir id i
+  dir=$(new_case busy-never)
+  id=$(cat "$dir/id")
+  mark_busy "$dir"
+  printf '1' > "$dir/fake/defer-read"
+  : > "$dir/home/config/rollover-crew-live"
+  FM_TEST_BUSY_WAIT=2 rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a request nobody read must end held"
+  assert_no_grep "outcome=unanswered" "$dir/home/state/rollover/audit.log" "a request nobody read is not an unanswered one"
+  assert_grep "it was still in its turn after 2s and never read the request, which was withdrawn" "$dir/home/state/rollover/audit.log" \
+    "the audit must say the request was withdrawn"
+  assert_equals 0 "$(unread_count "$dir")" "the withdrawn request must leave the inbox"
+  assert_equals 1 "$(handled_count "$dir")" "only the request, moved aside, and no correction message to a worker that never read it"
+  assert_contains "$(cat "$dir/home/state/$id.inbox/handled/001.msg")" "Context rollover: your session has passed its context threshold" \
+    "the withdrawn record must be the request itself"
+  assert_absent "$dir/fake/withdrawn" "a worker that never read the request was sent a correction"
+  assert_no_grep '/exit' "$dir/fake/literal" "a worker that never read the request was stopped"
+  assert_grep "held before the restart, with its agent left running" "$dir/home/state/.wake-queue" "the notice must be the held one"
+  assert_no_grep "stuck-crewmate-recovery" "$dir/home/state/.wake-queue" "a worker in a long turn is not a stuck-recovery case"
+  assert_present "$dir/home/state/rollover/$id.attempts" "the request went out, so it spends an attempt"
+
+  # The off switch withdraws an unread request too, long before the busy wait ends.
+  dir=$(new_case busy-off)
+  id=$(cat "$dir/id")
+  mark_busy "$dir"
+  printf '1' > "$dir/fake/defer-read"
+  : > "$dir/home/config/rollover-crew-live"
+  ( /bin/sleep 2; : > "$dir/home/config/rollover-off" ) &
+  i=$!
+  FM_TEST_BUSY_WAIT=60 rollover "$dir" roll "$id" >/dev/null
+  wait "$i"
+  assert_grep "the off switch config/rollover-off is present" "$dir/home/state/rollover/audit.log" "the off switch must end the wait"
+  assert_equals 0 "$(unread_count "$dir")" "the off switch must withdraw the unread request"
+  assert_equals 1 "$(handled_count "$dir")" "the withdrawn request is the only record"
+  pass "a request nobody read is moved aside, not answered later: busy-wait expiry and the off switch both withdraw it, with no message to a worker that never saw it"
+}
+
+# --- 7. no hard daily cap, and the breaker ---------------------------------------
+
+test_no_daily_cap_by_default_and_a_number_still_limits() {
+  local dir id now
+  dir=$(new_case cap)
+  id=$(cat "$dir/id")
+  now=$(date +%s)
+  mkdir -p "$dir/home/state/rollover"
+  # Eight attempts in the last day, the newest more than the minimum interval ago.
+  printf '%s\n' "$((now - 80000))" "$((now - 70000))" "$((now - 60000))" "$((now - 50000))" \
+    "$((now - 40000))" "$((now - 30000))" "$((now - 20000))" "$((now - 10000))" > "$dir/home/state/rollover/$id.attempts"
+  rollover "$dir" check "$id" >/dev/null || fail "eight attempts in a day must not stop a session when no cap is set"
+  printf 'daily-cap 4\n' > "$dir/home/config/rollover"
+  expect_refusal "$dir" "reached the daily cap of 4 attempts" "a configured cap must limit"
+  printf 'daily-cap 4\ndaily-cap %s 9\n' "$id" > "$dir/home/config/rollover"
+  rollover "$dir" check "$id" >/dev/null || fail "a per-session daily cap should win over the line for every session"
+  printf 'daily-cap 0\n' > "$dir/home/config/rollover"
+  rollover "$dir" check "$id" >/dev/null || fail "daily-cap 0 must mean no limit"
+  printf 'daily-cap 8\n' > "$dir/home/config/rollover"
+  expect_refusal "$dir" "reached the daily cap of 8 attempts" "a cap equal to the attempts must limit"
+  pass "daily-cap defaults to no limit, 0 means no limit, and a number (for every session or one) still limits"
+}
+
+# Two live rolls on one worker whose successors each start above half the old
+# size: the second trips the breaker.
+test_two_rolls_that_do_not_shrink_trip_the_breaker() {
+  local dir id out rc sizes
+  dir=$(new_case breaker)
+  id=$(cat "$dir/id")
+  printf 'min-interval 0\n' > "$dir/home/config/rollover"
+  printf '300000' > "$dir/fake/successor-tokens"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "the first roll must restart the worker"
+  assert_grep "new_tokens=300000" "$dir/home/state/rollover/audit.log" "the audit must carry the successor's size"
+  sizes=$(cat "$dir/home/state/rollover/$id.sizes")
+  case "$sizes" in *" 400000 300000") ;; *) fail "the first roll must record the old and the new size: $sizes" ;; esac
+  assert_absent "$dir/home/state/rollover/$id.breaker" "one roll that did not shrink must not trip the breaker"
+  assert_no_grep "stopped: its last two rolls" "$dir/home/state/.wake-queue" "one roll that did not shrink must not queue the breaker notice"
+
+  # The successor grew fat again; the second roll ends above half again.
+  set_gauge "$dir" 40 1000000 400000 0 successor-1 0
+  "$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" "$id" --state idle --source claude-hook --event Stop >/dev/null
+  rollover "$dir" roll "$id" >/dev/null
+  assert_equals 2 "$(grep -c "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log")" "the second roll must also restart the worker"
+  assert_present "$dir/home/state/rollover/$id.breaker" "two rolls that did not shrink must trip the breaker"
+  assert_grep "check: rollover $id stopped: its last two rolls each ended above half the old size" "$dir/home/state/.wake-queue" \
+    "the breaker must queue one notice for the captain"
+  [ "$(grep -c "rollover $id stopped" "$dir/home/state/.wake-queue")" = 1 ] || fail "the breaker must queue exactly one notice"
+
+  # Even a session that is fat and past every other rule is now refused.
+  set_gauge "$dir" 40 1000000 400000 0 successor-2 0
+  "$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" "$id" --state idle --source claude-hook --event Stop >/dev/null
+  expect_refusal "$dir" "rolls are stopped for it: its last two rolls each ended above half its old size" "the breaker must stop further rolls"
+  out=$(rollover "$dir" check "$id")
+  assert_contains "$out" "fm-rollover.sh reset $id" "the refusal must name the command that clears it"
+  out=$(rollover "$dir" tick) || true
+  assert_no_grep "$id rolling: starting a live roll" "$dir/home/state/rollover/log" "a tripped session must not be started by the pass"
+
+  out=$(rollover "$dir" reset "$id"); rc=$?
+  expect_code 0 "$rc" "reset should succeed"$'\n'"$out"
+  assert_contains "$out" "cleared the breaker for $id" "reset must say it cleared the breaker"
+  assert_absent "$dir/home/state/rollover/$id.breaker" "reset must clear the breaker"
+  assert_absent "$dir/home/state/rollover/$id.sizes" "reset must clear the size history, so a new trip needs two fresh rolls"
+  rollover "$dir" check "$id" >/dev/null || fail "the session should be eligible again after a reset"
+  out=$(rollover "$dir" reset "$id"); rc=$?
+  expect_code 0 "$rc" "a second reset should be harmless"
+  assert_contains "$out" "no breaker is set for $id" "reset with no breaker must say so"
+  out=$(rollover "$dir" reset 'bad/id'); rc=$?
+  expect_code 2 "$rc" "reset must refuse a malformed id"
+  pass "two rolls that end above half the old size trip the breaker, which stops the session and tells firstmate until reset clears it"
+}
+
+test_a_roll_that_shrinks_does_not_trip_the_breaker() {
+  local dir id
+  dir=$(new_case breaker-shrinks)
+  id=$(cat "$dir/id")
+  mkdir -p "$dir/home/state/rollover"
+  printf '1 400000 390000\n' > "$dir/home/state/rollover/$id.sizes"
+  printf 'min-interval 0\n' > "$dir/home/config/rollover"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "the roll must restart the worker"
+  assert_equals 2 "$(grep -c . "$dir/home/state/rollover/$id.sizes")" "the roll must add its own size line"
+  assert_absent "$dir/home/state/rollover/$id.breaker" "a roll that halved the context must not trip the breaker, whatever came before"
+  pass "a bad roll followed by one that shrinks the context leaves the breaker off"
+}
+
+test_a_successor_without_a_known_size_fails_the_check() {
+  local dir id
+  dir=$(new_case no-size)
+  id=$(cat "$dir/id")
+  printf 'null' > "$dir/fake/successor-tokens"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  FM_TEST_VERIFY_WAIT=2 rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=restarted verify=fail" "$dir/home/state/rollover/audit.log" "a successor with no token count must not pass the check"
+  assert_grep "no new session recorded its context for the worktree within 2s" "$dir/home/state/rollover/audit.log" \
+    "the check must say the context was never recorded"
+  assert_absent "$dir/home/state/rollover/$id.sizes" "an unknown size must not be recorded for the breaker"
+  pass "the successor check waits for a known token count, so the breaker never reads a size that is not there"
+}
+
+# --- 8. the cache clock ------------------------------------------------------------
+
+# Add one more eligible worker to a case's home: its own worktree, window, busy
+# record, brief, and gauge records, with its last model call <usage-age> ago.
+add_worker() {  # <case-dir> <name> <usage-age-seconds>
+  local dir=$1 name=$2 age=$3 id wt ts now
+  id="$name-$$"
+  wt="$dir/wt-$name"
+  now=$(date +%s)
+  git -C "$dir/proj" worktree add --quiet -b "task-$id" "$wt"
+  mkdir -p "$dir/home/data/$id"
+  printf '%s\n' '# Task' "## Captain's intent" 'Exercise the worker rollover.' > "$dir/home/data/$id/brief.md"
+  fm_write_meta "$dir/home/state/$id.meta" \
+    "window=fmses:fm-$id" "endpoint_task_id=$id" "worktree=$wt" "project=$dir/proj" \
+    "harness=claude" "kind=ship" "mode=no-mistakes" "yolo=off" "branch=task-$id" \
+    "model=default" "effort=default" "spawn_gen=s$((now - 3600)).1.1"
+  printf 'fm-%s\n' "$id" >> "$dir/fake/windows"
+  "$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" "$id" --state idle --source claude-hook --event Stop >/dev/null
+  ts=$((now - 60))
+  printf '{"v":1,"source":"statusline","session_id":"sid-%s","cwd":"%s","project_dir":"%s","percent":40,"window":1000000,"input_tokens":400000,"ts":%s}\n' \
+    "$id" "$wt" "$wt" "$ts" > "$dir/home/state/ctx/sid-$id.json"
+  printf '{"v":1,"source":"stop","session_id":"sid-%s","cwd":"%s","input_tokens":400000,"background_tasks":0,"usage_ts":"%s","ts":%s}\n' \
+    "$id" "$wt" "$(iso_ago "$age")" "$((ts - 1))" > "$dir/home/state/ctx/sid-$id.stop.json"
+  printf '%s' "$id"
+}
+
+test_the_cache_clock_in_the_verdict_and_the_logged_lines() {
+  local dir id out rc
+  dir=$(new_case cache)
+  id=$(cat "$dir/id")
+  # The gauge's own time when its Stop record has no usage_ts: a minute ago.
+  out=$(rollover "$dir" check "$id")
+  assert_contains "$out" "idle, last turn 1m ago, cache warm, nothing in flight" "a session with no usage_ts must fall back to the gauge's own time"
+  set_usage "$dir" 300
+  out=$(rollover "$dir" check "$id")
+  assert_contains "$out" "idle, last turn 5m ago, cache warm, nothing in flight" "a recent usage_ts must read warm"
+  set_usage "$dir" 10800
+  out=$(rollover "$dir" check "$id"); rc=$?
+  expect_code 0 "$rc" "a cold cache must never make a session ineligible"$'\n'"$out"
+  assert_contains "$out" "idle, last turn 3h ago, cache cold, the next message re-sends about 400k tokens, nothing in flight" \
+    "an old usage_ts must read cold, with the tokens the next message re-sends"
+  out=$(FM_ROLLOVER_CACHE_SECS=14400 rollover "$dir" check "$id")
+  assert_contains "$out" "last turn 3h ago, cache warm" "the warm bound must follow FM_ROLLOVER_CACHE_SECS"
+  # A busy worker is inside a turn: the previous turn's usage_ts is stale, the newest gauge write is not.
+  mark_busy "$dir"
+  out=$(rollover "$dir" check "$id")
+  assert_contains "$out" "last turn 1m ago, cache warm" "a busy worker's clock must read its newest gauge write, not the last Stop record's call"
+  "$ROOT/bin/fm-busy-event.sh" apply "$dir/home/state" "$id" idle --current-gen --source claude-hook --event Stop >/dev/null
+
+  # The lines a pass logs carry it too.
+  rollover "$dir" tick >/dev/null
+  assert_grep "$id dry-run: would roll: context 40% (400000 of 1000000 tokens), idle, last turn 3h ago, cache cold, the next message re-sends about 400k tokens" \
+    "$dir/home/state/rollover/log" "the dry-run line must carry the cache clock"
+  pass "the verdict and the pass's log line carry the age of the last turn and warm or cold, status only"
+}
+
+test_the_oldest_warm_cache_rolls_first() {
+  local dir main a b c d i passes
+  dir=$(new_case order)
+  main=$(cat "$dir/id")
+  set_usage "$dir" 10800
+  a=$(add_worker "$dir" a-cold 7200)
+  b=$(add_worker "$dir" b-warm 600)
+  c=$(add_worker "$dir" c-warm 1800)
+  d=$(add_worker "$dir" d-warm 1200)
+  printf '%s\n' "$a" "$b" "$c" "$d" "$main" > "$dir/home/config/rollover-crew-live"
+  printf 'min-interval 86400\n' > "$dir/home/config/rollover"
+  passes=0
+  one_pass() {
+    local n=0
+    passes=$((passes + 1))
+    rollover "$dir" tick >/dev/null
+    while [ -d "$dir/home/state/rollover/.rolling" ] || [ "$(grep -c 'roll ended' "$dir/home/state/rollover/log" 2>/dev/null)" -lt "$passes" ]; do
+      n=$((n + 1))
+      [ "$n" -le 600 ] || fail "the detached roll did not finish"$'\n'"$(cat "$dir/home/state/rollover/log")"
+      /bin/sleep 0.5
+    done
+  }
+  # Warm 30m, 20m, 10m and two cold ones: the warm session closest to going cold goes first.
+  FM_TEST_BUSY_WAIT=1 one_pass
+  assert_grep "$c rolling: starting a live roll" "$dir/home/state/rollover/log" "the oldest warm cache must roll first"
+  for i in "$a" "$b" "$d" "$main"; do
+    assert_grep "$i waiting: eligible, but another roll in this home is under way" "$dir/home/state/rollover/log" \
+      "the session $i must wait for the one roll"
+    assert_no_grep "$i rolling: starting a live roll" "$dir/home/state/rollover/log" "the session $i rolled out of turn"
+  done
+  assert_present "$dir/home/state/rollover/$c.attempts" "the chosen session's roll must have sent its request"
+  assert_absent "$dir/home/state/rollover/$a.attempts" "a session that waited must not have been asked"
+  # The next pass: the oldest of the warm ones left.
+  FM_TEST_BUSY_WAIT=1 one_pass
+  assert_grep "$d rolling: starting a live roll" "$dir/home/state/rollover/log" "the next oldest warm cache must roll next"
+  # Then the 10m one, and with none warm left the first in the pass's order.
+  FM_TEST_BUSY_WAIT=1 one_pass
+  assert_grep "$b rolling: starting a live roll" "$dir/home/state/rollover/log" "the last warm cache must roll before a cold one"
+  FM_TEST_BUSY_WAIT=1 one_pass
+  assert_grep "$a rolling: starting a live roll" "$dir/home/state/rollover/log" "with no warm cache left, the first in the pass's order rolls"
+  assert_equals 4 "$(grep -c 'roll ended' "$dir/home/state/rollover/log")" "each pass must have run exactly one roll"
+  pass "of several eligible live sessions the roll that runs is the one whose cache is warm but oldest, and ties keep the pass's order"
+}
+
+
 test_eligible_at_the_worker_threshold
 test_same_refusals_as_the_secondmate_path
 test_background_tasks_no_longer_block_eligibility
@@ -661,5 +1056,15 @@ test_refused_relaunch_calls_the_roll_off
 test_background_tasks_need_a_restart_list_at_the_gate
 test_gate_needs_a_fresh_zero_after_the_answer
 test_live_roll_relaunches_with_the_note
+test_a_busy_worker_is_asked_but_an_unknown_or_dead_one_is_not
+test_the_restart_still_waits_for_a_trusted_idle_after_the_answer
+test_a_busy_worker_gets_its_answer_wait_from_the_moment_it_reads
+test_a_request_nobody_read_is_withdrawn_and_held
+test_no_daily_cap_by_default_and_a_number_still_limits
+test_two_rolls_that_do_not_shrink_trip_the_breaker
+test_a_roll_that_shrinks_does_not_trip_the_breaker
+test_a_successor_without_a_known_size_fails_the_check
+test_the_cache_clock_in_the_verdict_and_the_logged_lines
+test_the_oldest_warm_cache_rolls_first
 
 echo "# fm-rollover-crew.test.sh: all assertions passed"

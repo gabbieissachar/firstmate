@@ -27,7 +27,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-secondmate-restart-lib.sh` | Shared second-mate restart capability and persistence-request contract |
 | `fm-review-only.sh`      | Switch the review-only posture on or off and print the review of open and held items; `fm-review-only-lib.sh` owns the posture predicate |
 | `fm-ctx-gauge.sh`        | Record each Claude session's context usage from its status line and Stop hook, and report it per session |
-| `fm-rollover.sh`         | Judge Claude second mates, crewmates, scouts, and the primary for an automatic context rollover and run one: persist, then restart a mate or worker or clear the primary, and check the successor |
+| `fm-rollover.sh`         | Judge Claude second mates, crewmates, scouts, and the primary for an automatic context rollover and run one: persist, then restart a mate or worker or clear the primary, and check the successor; `reset <id>` clears a stopped session's breaker |
 | `fm-primary-control.sh`  | Control plane for the primary's context rollover: its pane and session record, busy-state hook, request and answer, compaction checks, and the one verified `/clear` |
 | `fm-on.sh`               | Execute one tracked Firstmate command in a configured remote secondmate home, using its job worker except for the doctor bootstrap |
 | `fm-remote-job-lib.sh`   | Shared bounded remote job queue, worker readiness, LaunchAgent contract, and filesystem-composed PATH |

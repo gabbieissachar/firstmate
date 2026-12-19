@@ -83,6 +83,28 @@ test_stop_reads_own_transcript_tail() {
   pass "stop records input-side tokens from the newest main-thread usage line and the background task count"
 }
 
+# `session` carries the time of the session's last model call as the Stop
+# record saw it, as epoch seconds, for the rollover's cache clock; without a
+# Stop record, or with one that has no usage_ts, it is null (unknown).
+test_session_prints_the_last_model_call_time() {
+  local dir="$TMP_ROOT/usage-epoch" t want out
+  mkdir -p "$dir/state"
+  t="$dir/t.jsonl"
+  usage_line 300000 >"$t"
+  printf '{"session_id":"s1","cwd":"/w","transcript_path":"%s","background_tasks":[],"session_crons":[]}' "$t" \
+    | "$GAUGE" stop "$dir/state" || fail "stop failed"
+  want=$(jq -n '"2026-10-19T00:00:00Z" | fromdateiso8601')
+  out=$("$GAUGE" session "$dir/state" s1)
+  [ "$(printf '%s' "$out" | jq -c '[.usage_epoch, .stop_ts != null, .background_tasks]')" = "[$want,true,0]" ] \
+    || fail "session must print the Stop record's usage_ts as epoch seconds: $out"
+  printf '{"v":1,"source":"stop","session_id":"s2","input_tokens":5,"background_tasks":0,"ts":1}\n' >"$dir/state/ctx/s2.stop.json"
+  [ "$("$GAUGE" session "$dir/state" s2 | jq -c '.usage_epoch')" = null ] \
+    || fail "a Stop record with no usage_ts must read unknown"
+  [ "$("$GAUGE" session "$dir/state" nobody | jq -c '.usage_epoch')" = null ] \
+    || fail "a session with no record must read unknown"
+  pass "session prints the last model call time as epoch seconds, and null when it is not known"
+}
+
 # A home with a primary, a crewmate, a secondmate, and an older task that
 # shares the crewmate's slot.
 make_report_home() {  # <dir>
@@ -263,6 +285,7 @@ test_spawn_wires_gauge_for_crewmate_and_secondmate() {
 test_statusline_keeps_display_and_records
 test_writers_never_fail_the_session
 test_stop_reads_own_transcript_tail
+test_session_prints_the_last_model_call_time
 test_report_maps_sessions_and_falls_back_to_transcripts
 test_report_reads_null_as_unknown_and_filters_unmapped
 test_report_empty_home_is_an_empty_answer

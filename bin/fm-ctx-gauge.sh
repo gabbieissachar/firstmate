@@ -22,9 +22,12 @@
 # session     prints one JSON object for one session from its two records
 #             alone, resolved by the report rule below: session_id, source,
 #             percent, window, window_inferred, input_tokens, ts,
-#             background_tasks, and stop_ts (the Stop record's own time). It
-#             reads no transcript and no busy-state, so a periodic check can
-#             afford it; with no record every field but session_id is null.
+#             background_tasks, stop_ts (the Stop record's own time), and
+#             usage_epoch (the Stop record's usage_ts as epoch seconds: the
+#             session's last model call as that turn ended, null without one).
+#             It reads no transcript and no busy-state, so a periodic check
+#             can afford it; with no record every field but session_id is
+#             null.
 # task        prints the same object for a crewmate's or scout's current
 #             session, which has no state/.lock-session to name it: the
 #             session of the newest statusline record written since the task's
@@ -234,7 +237,8 @@ cmd_session() {  # <state-dir> <session-id>
     (if $sl == null and $st == null then
        {source: null, percent: null, input_tokens: null, window: null, ts: null, window_inferred: false}
      else gauge($sl; $st) end)
-    + {session_id: $sid, background_tasks: ($st.background_tasks // null), stop_ts: ($st.ts // null)}'
+    + {session_id: $sid, background_tasks: ($st.background_tasks // null), stop_ts: ($st.ts // null),
+       usage_epoch: (try ($st.usage_ts | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null)}'
 }
 
 cmd_task() {  # <state-dir> <task-id>
@@ -266,7 +270,7 @@ cmd_task() {  # <state-dir> <task-id>
   if ctx_session_ok "$sid"; then
     cmd_session "$state" "$sid"
   else
-    printf '%s\n' '{"source":null,"percent":null,"input_tokens":null,"window":null,"ts":null,"window_inferred":false,"session_id":null,"background_tasks":null,"stop_ts":null}'
+    printf '%s\n' '{"source":null,"percent":null,"input_tokens":null,"window":null,"ts":null,"window_inferred":false,"session_id":null,"background_tasks":null,"stop_ts":null,"usage_epoch":null}'
   fi
 }
 

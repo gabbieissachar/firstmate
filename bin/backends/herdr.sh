@@ -3372,14 +3372,18 @@ fm_backend_herdr_target_ready() {  # <target>
 # any error. Mirrors tmux's pane_current_path poll used for worktree-path
 # discovery after `treehouse get`.
 #
-# Verified pitfall: `pane get`'s `.result.pane.cwd` is the pane's cwd AT
-# CREATION TIME - the top-level shell's cwd - and does NOT update when that
-# shell `cd`s or enters a subshell (as `treehouse get` does). Reading it here
-# would make fm-spawn.sh's worktree-discovery poll never see the pane "leave"
-# the project directory, since `cwd` stays frozen at the original path forever.
+# Verified pitfall: `pane get`'s `.result.pane.cwd` is the folder of the pane's
+# OWN shell - the top-level shell, and the folder Herdr saves and reopens the
+# pane in after a host restart. It follows a `cd` typed into that shell but does
+# NOT move when a subshell sits in front of it, as the one `treehouse get`
+# enters does. Reading it here would make fm-spawn.sh's worktree-discovery poll
+# never see the pane "leave" the project directory, since `cwd` stays at the
+# original path for as long as that subshell runs.
 # `.result.pane.foreground_cwd` tracks the ACTUALLY RUNNING foreground
 # process's cwd instead, which is what changes when `treehouse get` enters its
 # worktree subshell - confirmed live against a real treehouse acquisition.
+# docs/verification/runtime-backends.md "Where a moved Claude worker comes back"
+# holds the measurement of both fields across a restart on Herdr 0.9.5.
 fm_backend_herdr_current_path() {  # <target>
   fm_backend_herdr_target_ready "$1" || return 0
   fm_backend_herdr_cli "$FM_BACKEND_HERDR_SESSION" pane get "$FM_BACKEND_HERDR_PANE" 2>/dev/null \

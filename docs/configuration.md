@@ -1751,11 +1751,16 @@ While a roll is under way, `state/.pending-handoff` in the mate's home names the
 The successor must then quote, from its session-start output, the last line of its `data/learnings.md` and `data/captain.md`.
 Every roll appends one record to `state/rollover/audit.log` and queues one `check:` wake that firstmate turns into a one-line notice for the captain.
 
-A crewmate or scout rolls only while it is idle on a trusted busy-state read, with no open decision, no unhandled steering message, and, for a ship, no no-mistakes validation run under way; a worker whose latest status is done or failed is not rolled.
+A crewmate or scout rolls only on a known busy-state read, with no open decision, no unhandled steering message, and, for a ship, no no-mistakes validation run under way; a worker whose latest status is done or failed is not rolled.
+Idle is not required to be asked: a worker that is busy is asked too, and its request waits in its steering inbox until its turn ends.
+An unknown or dead busy-state never passes, and a second mate must still read idle to be asked.
 Its request arrives through its steering inbox and asks it, at a safe stopping point, to commit what its instructions allow, write everything conversation-only down (a scout into its report too), and write a note for its successor to `data/<id>/handoffs/<UTC>.md`.
 A worker answers on its status log with a correlated `paused` line when it is ready or a correlated `working` line to decline; it never answers with done, which would mean its task is finished.
-It is relaunched through `bin/fm-control.sh <id> relaunch --note-file` with that note, which lands in its brief as a progress note, only after its own answer, a note that names every uncommitted path in its worktree, a scout's report written since the request, and a fresh quiet-state read.
-One that never answers is left running under the same stuck-recovery notice as a mate.
+It is relaunched through `bin/fm-control.sh <id> relaunch --note-file` with that note, which lands in its brief as a progress note, only after its own answer, a note that names every uncommitted path in its worktree, a scout's report written since the request, and a fresh quiet-state read, which for a worker that was busy when asked means a trusted idle.
+The wait for its answer has two clocks: up to `FM_ROLLOVER_BUSY_WAIT` for the worker to read the request, then `FM_ROLLOVER_ANSWER_WAIT` from the moment it read it.
+At either deadline, and when `config/rollover-off` appears, the request is withdrawn so that a worker reaching it late does not stop its work for a restart that is not coming: a request nobody read is moved to the inbox's `handled/` folder, and one that was read gets one message calling it off.
+A request never read ends as held, with the agent left as it was.
+A request read but never answered is left running under the same stuck-recovery notice as a mate.
 A worker that answered ready but is not restarted gets one message calling the roll off, so it does not wait for a restart that is not coming.
 
 ### Background tasks and the restart list
@@ -1778,12 +1783,29 @@ The optional local, gitignored `config/rollover` file holds one tunable per line
 | `threshold` | `35` for a second mate, `30` for a crewmate or scout | percent of the session's own context window at which it becomes eligible, 1 to 100; a line for every session sets both kinds |
 | `floor` | `87000` | restart floor in tokens; a session rolls only with at least twice this many, so a roll at least halves its context |
 | `min-interval` | `7200` | seconds since the session's last attempt |
-| `daily-cap` | `4` | attempts per session in any 24 hours |
+| `daily-cap` | `0` | attempts per session in any 24 hours; `0` means no daily limit, and a positive number is a cap |
 | `max-load` | 8 per CPU | 1-minute load average above which no session rolls; set for every session only |
 
 An attempt is any roll that sent its request, restarted or not, because writing everything down is the cost.
 Blank lines and lines starting with `#` are skipped, and any other malformed line stops every roll until it is fixed.
 None of the four files is inherited by secondmate homes.
+
+Without a daily limit, a session whose rolls do not shrink its context is stopped by a breaker instead.
+The floor, the minimum interval, the load bound, and the one roll per home at a time still apply.
+After each roll whose successor reports a size, the roll records the old and new token counts in `state/rollover/<id>.sizes`.
+When the last two rolls each ended above half the old size, rolls stop for that session, the pacing check says why, and one notice asks firstmate to tell the captain.
+`bin/fm-rollover.sh reset <id>` clears the breaker and the size history after someone has looked.
+The breaker covers second mates, crewmates, and scouts; the primary has none.
+
+### The cache clock
+
+The verdict that `bin/fm-rollover.sh check <id>` prints, the lines a pass logs, the line a roll writes when it sends its request, and the roll's audit record (`cache=`, `cache_age=`) say how long ago the session's last turn was and whether its prompt cache is warm.
+The age comes from the context gauge: the last model call its Stop record saw, else the gauge's newest write, and for a session that is busy now its newest write, since a running turn keeps the cache warm.
+Warm means an age under `FM_ROLLOVER_CACHE_SECS` (default 3300), an estimate of the cache's life: about an hour on a subscription, five minutes on an API key.
+A cold session's verdict adds how many tokens the next message re-sends.
+An unknown age stays unknown.
+The clock is status only and never gates, skips, or delays a session.
+When several live sessions are eligible in one pass, the one whose cache is warm but oldest rolls first, since waiting would let it go cold, and any other tie keeps the pass's order.
 
 ### The primary session
 
@@ -4434,7 +4456,9 @@ FM_SECONDMATE_LIVENESS_WINDOW_SECS=3600   # window the relaunch bound counts sta
 FM_ROLLOVER_SECS=300   # seconds between the watcher's context rollover passes (bin/fm-rollover.sh tick); zero or invalid values use 300
 FM_ROLLOVER_IDLE_WAIT=600   # seconds a rollover waits, once the session first answers, for its ready line and a trusted idle with nothing in flight before it holds the restart
 FM_ROLLOVER_VERIFY_WAIT=1200   # seconds a rollover waits for the successor to take the helm and answer its check
-FM_ROLLOVER_ANSWER_WAIT=900   # seconds a crewmate or scout rollover waits for the worker's first correlated answer before it reports the request unanswered
+FM_ROLLOVER_BUSY_WAIT=3600   # seconds a crewmate or scout rollover waits for the worker to read its request (a busy worker reads it when its turn ends) before it withdraws the request and holds the roll
+FM_ROLLOVER_ANSWER_WAIT=900   # seconds a crewmate or scout rollover waits for the worker's first correlated answer, counted from the moment it read the request, before it withdraws the request and reports it unanswered
+FM_ROLLOVER_CACHE_SECS=3300   # age of a session's last turn under which the rollover cache clock says warm; status only, never a gate
 FM_ROLLOVER_POLL=5   # poll interval for every rollover wait
 FM_WEDGE_DEMAND_INSPECT_COUNT=3    # consecutive provably-working stale escalations on the same unchanged pane before demand-deep-inspection is added
 FM_WEDGE_GUARD_TIMEOUT_SECS=5      # seconds one guard from config/wedge-evidence-guards may run before it counts as no answer; zero or invalid values use 5

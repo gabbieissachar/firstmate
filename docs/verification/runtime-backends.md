@@ -2623,6 +2623,73 @@ What this establishes:
 
 The `claude`, `herdr`, and `treehouse` binaries are required and an absent one fails the guard, which spends model tokens and so stays opt-in; run it after every Claude Code or Herdr upgrade.
 
+### Where a moved Claude worker comes back
+
+Measured 2026-12-14 against Claude Code 2.1.346, Herdr 0.9.5, and Treehouse v3.1.8 on macOS (Darwin 25.4.0), with the model `haiku`, in isolated `fm-lab-` Herdr sessions and lab homes, driving the real `bin/fm-spawn.sh`, `bin/fm-control.sh`, and `bin/fm-worker-cwd.sh`.
+The question was whether a worker that a host restart left in the project clone, and that `relaunch --resume` put back, comes back in its worktree after the next restart, or whether its tab, first opened in the clone, puts it back in the clone.
+It comes back in its worktree, so the relaunch needs no fresh tab ([Resuming a reopened Claude worker](../herdr-backend.md#resuming-a-reopened-claude-worker) owns the explanation).
+
+Every Claude worker started before the lease-first spawn has a tab opened in the project clone and a pane-typed `treehouse get`.
+The reproduction runs that spawn, the commit before "Open a Claude worker's Herdr tab inside a worktree leased first", extracted as plain files and not as a worktree, beside the current scripts:
+
+```sh
+git archive 'd28acdd9^' | tar -x -C <legacy-tree>
+<legacy-tree>/bin/fm-spawn.sh lg-a <project> --mode local-only --yolo off --backend herdr --harness claude --model haiku --effort low
+<legacy-tree>/bin/fm-spawn.sh lg-b <project> --mode local-only --yolo off --backend herdr --harness claude --model haiku --effort low
+bin/fm-spawn.sh fr-c <project> --mode local-only --yolo off --backend herdr --harness claude --model haiku --effort low
+bin/fm-control.sh lg-b relaunch --resume          # while lg-b is still inside its treehouse subshell, before any restart
+bin/fm-herdr-lab.sh stop <lab>; provision <lab>; viewer start <lab>     # the first host restart
+bin/fm-worker-cwd.sh <id>; bin/fm-control.sh <id> relaunch --resume     # for each worker the check names
+bin/fm-herdr-lab.sh stop <lab>; provision <lab>; viewer start <lab>     # the second host restart
+```
+
+Where each worker was at each step, from `herdr pane list` (`cwd` is the pane's saved folder, `foreground_cwd` the foreground process's), the agent's own process directory read with `lsof -d cwd`, and `bin/fm-worker-cwd.sh`; the projection layout and the flat layout (`config/herdr-presentation-spaces` `off`) gave identical rows:
+
+```text
+step                                     worker  cwd       foreground_cwd  agent process  fm-worker-cwd
+after the spawn                          lg-a    clone     worktree        worktree       silent
+after the spawn                          lg-b    clone     worktree        worktree       silent
+after the spawn                          fr-c    worktree  worktree        worktree       silent
+lg-b relaunch --resume, no restart       lg-b    clone     worktree        worktree       silent
+after the first restart                  lg-a    clone     clone           clone          WORKER_OUTSIDE_WORKTREE
+after the first restart                  lg-b    clone     clone           clone          WORKER_OUTSIDE_WORKTREE
+after the first restart                  fr-c    worktree  worktree        worktree       silent
+after relaunch --resume                  lg-a    worktree  worktree        worktree       silent
+after relaunch --resume                  lg-b    worktree  worktree        worktree       silent
+after the second restart                 lg-a    worktree  worktree        worktree       silent
+after the second restart                 lg-b    worktree  worktree        worktree       silent
+after the second restart                 fr-c    worktree  worktree        worktree       silent
+```
+
+What this establishes:
+
+- Herdr reopens a pane in one saved folder, the folder of the pane's own shell, and never in the foreground process's folder.
+  A probe in a lab session with no Claude opened a tab in the clone, typed `treehouse get` into it, and read the session's persisted `session.json` after a stop: it held one `cwd` per pane, the clone, and no foreground folder.
+  A second tab opened in the clone and given a plain `cd <other>` typed into its own shell reported `cwd` as `<other>` within seconds and was reopened there; the subshell `treehouse get` enters moved only `foreground_cwd`.
+- The trigger is the restart, which reopens each pane in its saved folder.
+  What masks it is that a running worker in a `treehouse get` subshell reports the worktree everywhere else: its process directory, `foreground_cwd`, and the misplaced-worker check all read the worktree while the saved folder is the clone.
+  The symptom is `WORKER_OUTSIDE_WORKTREE` after the restart, which is what the fleet showed.
+- A fresh spawn opens the tab in its leased worktree, so `fr-c` is in the worktree at every step.
+- `relaunch --resume` after a restart moved the saved folder: the relaunch finds the pane's shell in the clone and types `cd -- <worktree>` into it, and with no subshell in front, that `cd` moves `cwd` too.
+  The next restart reopened both workers in their worktree, in the tab they already had, with the same conversation and the check silent.
+- One shape was not moved: `lg-b` relaunched while still inside its spawn's `treehouse get` subshell.
+  The relaunch's `cd` reached the subshell, `cwd` stayed the clone, and the first restart put it in the clone like `lg-a`.
+  That shape exists only for a worker spawned the old way that no restart has reopened since.
+
+The guard `tests/fm-claude-worker-resume-live-e2e.test.sh` carries the moved-worker half, run on 2026-12-14 with the same versions in the projection layout and passing.
+Its worker E starts like the others, then is put in the shape the restart leaves a legacy worker in with the real `fm-control.sh exit`, a `cd` typed into the pane's shell, and the plain resume Herdr's restore types.
+It then restarts, runs the check, relaunches with `--resume`, restarts again, and fails when E is not reopened in its worktree:
+
+```text
+[rs-e] displaced: saved folder=<project clone> foreground=<project clone> agent cwd=<project clone> (worktree <worktree>)
+[rs-e] restored in the project clone: saved folder=<project clone> foreground=<project clone> agent cwd=<project clone>
+[rs-e] misplaced-worker check: WORKER_OUTSIDE_WORKTREE: task rs-e: agent process <pid> runs in <project clone>, outside its recorded worktree <worktree>, ... put the worker back with: bin/fm-control.sh rs-e relaunch --resume [eligible=yes: idle, empty composer, no captain typing]
+[rs-e] put back: saved folder=<worktree> foreground=<worktree> agent cwd=<worktree>; report: <session> ok
+[rs-e] second restore: saved folder=<worktree> foreground=<worktree> agent cwd=<worktree>
+```
+
+The portable counterpart, `tests/fm-control-relaunch.test.sh`, pins the relaunch's order against a stub Herdr that models the saved folder: exit, then `cd -- <worktree>` typed into the pane's own shell, then the resume launch, with the saved folder ending in the worktree and no tab created.
+
 ### Adopting a pane the agent moved to
 
 Measured on macOS arm64 against Herdr 0.9.5 (client protocol 22) in isolated `fm-lab-` sessions (`bin/fm-herdr-lab.sh`), on 2026-11-16 (the pre-change and post-change comparison) and 2026-11-17 (the registration probe and the lab suite).
