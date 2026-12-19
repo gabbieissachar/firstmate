@@ -1599,7 +1599,7 @@ EOF
 }
 
 test_endpoint_read_hang_is_bounded_and_reported() {
-  local rec root home fakebin out status=0 stray
+  local rec root home fakebin out status=0 stray stray_wait
   rec=$(new_world endpoint-hang)
   IFS='|' read -r root home fakebin <<EOF
 $rec
@@ -1628,14 +1628,22 @@ EOF
   assert_not_contains "$out" "STARTUP TRUNCATED - SESSION START" \
     "a bounded endpoint-read hang raised the whole-digest truncation banner"
 
+  # The killed read's process group takes a moment to leave (about a second here), so the
+  # check waits a bounded while for it instead of racing the kill.
   stray=$(pgrep -f "$fakebin/herdr" 2>/dev/null | wc -l | tr -d ' ')
+  stray_wait=0
+  while [ "$stray" -ne 0 ] && [ "$stray_wait" -lt 20 ]; do
+    sleep 0.5
+    stray_wait=$((stray_wait + 1))
+    stray=$(pgrep -f "$fakebin/herdr" 2>/dev/null | wc -l | tr -d ' ')
+  done
   [ "$stray" -eq 0 ] || fail "the per-task read bound left $stray hung herdr process(es) behind"
 
   pass "a hung per-task endpoint read hits its configured bound, reports the task, and leaves nothing stuck"
 }
 
 test_endpoint_bound_rejects_padded_zero() {
-  local rec root home fakebin out status=0 stray
+  local rec root home fakebin out status=0 stray stray_wait
   rec=$(new_world endpoint-padded-zero)
   IFS='|' read -r root home fakebin <<EOF
 $rec
@@ -1659,7 +1667,15 @@ EOF
   assert_contains "$out" "$(printf '\nCONTEXT\n')" \
     "a padded-zero bound cost the digest its context section"
 
+  # The killed read's process group takes a moment to leave (about a second here), so the
+  # check waits a bounded while for it instead of racing the kill.
   stray=$(pgrep -f "$fakebin/herdr" 2>/dev/null | wc -l | tr -d ' ')
+  stray_wait=0
+  while [ "$stray" -ne 0 ] && [ "$stray_wait" -lt 20 ]; do
+    sleep 0.5
+    stray_wait=$((stray_wait + 1))
+    stray=$(pgrep -f "$fakebin/herdr" 2>/dev/null | wc -l | tr -d ' ')
+  done
   [ "$stray" -eq 0 ] || fail "the fallback bound left $stray hung herdr process(es) behind"
 
   pass "a padded-zero per-read bound falls back to the 10s default instead of removing the bound"
