@@ -124,6 +124,10 @@ fm_secondmate_identity_decide() {  # <task-id> <session> <leader-label> <home>
   FM_SM_IDENT_VERDICT=unreadable FM_SM_IDENT_SESSION=$session FM_SM_IDENT_PANE=''
   FM_SM_IDENT_TAB='' FM_SM_IDENT_WS='' FM_SM_IDENT_MATCHES='' FM_SM_IDENT_SIG=''
 
+  # The adapter is sourced once per shell, and a caller that only reached it
+  # through a command substitution has not loaded it here.
+  declare -F fm_backend_herdr_cli >/dev/null 2>&1 || fm_backend_source herdr >/dev/null 2>&1 || true
+
   if ! panes=$(fm_backend_herdr_cli "$session" pane list 2>/dev/null) ||
     ! printf '%s' "$panes" | jq -e '(.result.panes | type) == "array"' >/dev/null 2>&1; then
     # A stopped server runs no agent, so there is nothing to duplicate.
