@@ -13,7 +13,7 @@ cd "$TMP_ROOT"
 run_guard() {
   local payload=$1 err=$TMP_ROOT/guard.err out status
   set +e
-  out=$(FM_MAIN_HOME="$HOME_DIR" FM_TASK_INBOX= \
+  out=$(FM_MAIN_HOME="$HOME_DIR" FM_TASK_INBOX='' \
     "$ROOT/bin/fm-sendmessage-guard.sh" --claude <<<"$payload" 2>"$err")
   status=$?
   set -e
