@@ -287,7 +287,7 @@ test_primary_budget_converges_with_exact_reread_and_safe_failures() {
     "budget propagation did not ring the durable inbox doorbell"
   # The doorbell sends the worker to its steering inbox through the worker's own
   # $FM_TASK_INBOX (which names this secondmate's inbox); it does not spell the path.
-  assert_contains "$(<"$log")" '"$FM_TASK_INBOX"/*.msg' \
+  assert_contains "$(<"$log")" "\"\$FM_TASK_INBOX\"/*.msg" \
     "budget propagation doorbell did not send the worker to its durable inbox"
 
   outside="$world/unsafe-budget"
