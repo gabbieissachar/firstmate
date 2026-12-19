@@ -5319,7 +5319,7 @@ spawn_slot_owner_is_live() {  # <worktree>
 # would stop that running worker, so it stays leased to this task and the abort
 # cleanup leaves it alone, as spawn_lease_worktree_first does.
 spawn_refuse_live_slot_owner() {  # <worktree>
-  local worktree=$1 closed="" tab_id= kept=""
+  local worktree=$1 closed="" tab_id="" kept=""
   spawn_slot_owner_is_live "$worktree" || return 0
   if [ "$HERDR_LEASED" = 1 ] || [ "$HC_KEEP_LEASED" = 1 ]; then
     HERDR_LEASED=0

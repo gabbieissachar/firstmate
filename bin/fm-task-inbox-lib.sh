@@ -420,6 +420,7 @@ fm_task_inbox_doorbell_line() {  # <record-path> [named]
     printf "%s read, act on and mv each '%s'/*.msg to handled/." "$FM_TASK_INBOX_DOORBELL_HEAD" "${abs//\'/\'\\\'\'}"
     return 0
   fi
+  # shellcheck disable=SC2016 # the worker's own shell expands the literal $FM_TASK_INBOX
   printf '%s read, act on and mv each "$FM_TASK_INBOX"/*.msg to handled/.' "$FM_TASK_INBOX_DOORBELL_HEAD"
 }
 
