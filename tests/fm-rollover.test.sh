@@ -31,6 +31,10 @@
 #      and a Stop record written since the answer.
 #   5. The session-start digest's first line names a pending pointer document
 #      and tells the successor to start its restart list again.
+#   6. The worker note shape does not touch a second mate: its pointer document
+#      needs no fixed headings and gets no wrapper or facts block, its audit
+#      record carries no note kind and no score, and `fresh-every` is a valid
+#      tunable that a mate's roll never reads.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -348,6 +352,25 @@ test_refuses_before_min_interval_and_past_a_configured_daily_cap() {
 
 # The cache clock is status only: a second mate's verdict carries it, an unknown
 # age stays unknown, and a cold cache never refuses the mate.
+# fresh-every is a tunable like the others: a number for every session or for
+# one, off at 0, and a non-number stops every roll like any malformed line.
+test_fresh_every_is_a_valid_tunable() {
+  local dir out rc
+  dir=$(new_case fresh-every)
+  printf 'fresh-every 5\n' > "$dir/home/config/rollover"
+  rollover "$dir" check sm1 >/dev/null || fail "fresh-every 5 must be a valid tunable"
+  printf 'fresh-every 0\nfresh-every sm1 3\n' > "$dir/home/config/rollover"
+  rollover "$dir" check sm1 >/dev/null || fail "fresh-every 0 and a per-session line must be valid"
+  printf 'fresh-every five\n' > "$dir/home/config/rollover"
+  out=$(rollover "$dir" check sm1); rc=$?
+  expect_code 1 "$rc" "a non-number must stop the roll"$'\n'"$out"
+  assert_contains "$out" "config-error: config/rollover line 1: 'five' is not a non-negative integer" "the error must name the line"
+  printf 'fresh-every 5 7 9\n' > "$dir/home/config/rollover"
+  out=$(rollover "$dir" check sm1); rc=$?
+  expect_code 1 "$rc" "a malformed line must stop the roll"$'\n'"$out"
+  pass "fresh-every is a valid tunable (a number for every session or one, 0 for off), and a non-number is a config error"
+}
+
 test_the_cache_clock_in_a_mates_verdict() {
   local dir out rc ctx
   dir=$(new_case cache)
@@ -559,6 +582,10 @@ test_live_roll_asks_waits_restarts_and_verifies() {
   assert_grep "and its successor passed the check" "$dir/home/state/.wake-queue" "the notice must report the successor check"
   assert_absent "$dir/sm1-home/state/.pending-handoff" "the pending-handoff marker outlived the roll"
   assert_equals victim "$(cat "$dir/victim")" "writing the marker followed a symlink"
+  printf '%s\n' "$audit" | grep -Eq ' secs=[0-9]+ note_bytes=[0-9]+ note=- score=- handoff=' \
+    || fail "a mate's audit record must carry its document's size and no note kind or score"$'\n'"$audit"
+  assert_equals 0 "$(find "$dir/sm1-home/data/handoffs" -name '*.final.md' | grep -c .)" "a mate's pointer document gets no wrapper or facts block"
+  assert_not_contains "$request" "## Pending asks" "a mate is not asked for the worker's headings"
   assert_grep "learnings: - planted learnings canary 7f3a" "${handoff%.md}.verify" "the successor must quote the planted learnings line"
   assert_grep "captain: - planted captain canary 9b2c" "${handoff%.md}.verify" "the successor must quote the planted captain line"
   pass "live: asks for the pointer document and the whole stow, waits for the answer, restarts, and verifies the successor"
@@ -680,6 +707,7 @@ test_refuses_with_hold_open
 test_refuses_with_pending_reply
 test_refuses_under_load
 test_refuses_before_min_interval_and_past_a_configured_daily_cap
+test_fresh_every_is_a_valid_tunable
 test_the_cache_clock_in_a_mates_verdict
 test_refuses_below_threshold_and_floor
 test_background_tasks_no_longer_block_eligibility

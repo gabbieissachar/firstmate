@@ -35,6 +35,13 @@
 #   8. The cache clock: the verdict, the logged lines and the audit record name
 #      the age of the last turn and warm or cold (status only), and of several
 #      eligible live sessions the one with the oldest warm cache rolls first.
+#   9. The hand-off note: the request names the fixed headings and asks for a
+#      first note, an update of the previous rollover note, or (every Nth roll,
+#      `fresh-every`, off by default) a note from scratch; the gate refuses an
+#      oversized or heading-less note once with one correction and then holds or
+#      accepts; the successor reads a wrapper line, the facts block read at
+#      restart time, and the note; and the audit record carries the note's size,
+#      how it was asked for, and a score read from the successor's first turns.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -61,6 +68,41 @@ make_stub() {  # <case-dir>
 #!/usr/bin/env bash
 set -u
 D=$FM_FAKE_DIR
+# A note in the fixed shape the request asks for.
+write_good_note() {  # <path> <corr>
+  cat > "$1" <<NOTE
+# Hand-off: toy task, the focused fixture
+
+## Pending asks
+
+- none
+
+## Done
+
+- done: wrote the fixture | evidence: abc1234
+
+## In progress
+
+The fixture runs but is not asserted yet.
+
+## Next
+
+1. Next step: rerun the focused fixture.
+
+## Constraints
+
+- never use rm
+
+## Exact ids
+
+- fixture: tests/focused.sh
+$([ ! -f "$D/note-tag" ] || printf -- '- tag: %s' "$(cat "$D/note-tag")")
+
+## Unverified
+
+- none
+NOTE
+}
 answer_inbox() {
   local msg corr body note mode status report cur
   status=$(cat "$D/answer-status")
@@ -76,18 +118,41 @@ answer_inbox() {
       *'Context rollover withdrawn:'*)
         printf '%s\n' "$body" | sed -n '/Context rollover withdrawn:/p' >> "$D/withdrawn"
         ;;
+      *'Context rollover correction:'*)
+        # The worker fixes its note as asked (or, with fix-mode never, answers
+        # again with the same fault), then answers once more.
+        note=$(printf '%s\n' "$body" | sed -n 's/.*your note \(\/[^ ]*\.md\) .*/\1/p' | head -1)
+        printf '%s\n' "$body" >> "$D/corrections"
+        if [ "$(cat "$D/fix-mode" 2>/dev/null)" != never ]; then
+          write_good_note "$note" "$corr"
+        fi
+        printf 'paused [%s] [at=%s]: note fixed at %s\n' "$corr" "$(date +%s)" "$note" >> "$status"
+        # The turn that fixed the note ends with its own Stop record.
+        cur=$(cat "$D/cur-sid" 2>/dev/null || echo old-w-1)
+        printf '{"v":1,"source":"stop","session_id":"%s","cwd":"%s","input_tokens":400000,"background_tasks":%s,"ts":%s}\n' \
+          "$cur" "$(cat "$D/cwd")" "$(cat "$D/bg-after" 2>/dev/null || echo 0)" "$(date +%s)" > "$(cat "$D/ctx-dir")/$cur.stop.json"
+        ;;
       *'Context rollover:'*)
         [ "$mode" != silent ] || continue
         if [ "$mode" = read-only ]; then
           mkdir -p "${msg%/*}/handled" && mv "$msg" "${msg%/*}/handled/"
           continue
         fi
-        note=$(printf '%s\n' "$body" | sed -n 's/.*note for your successor at \(\/[^:]*\.md\):.*/\1/p' | head -1)
+        note=$(printf '%s\n' "$body" | sed -n 's/.*note for your successor at \(\/[^ ,]*\.md\),.*/\1/p' | head -1)
         case "$mode" in
           decline) printf 'working [%s] [at=%s]: not ready for the context rollover: mid-edit\n' "$corr" "$(date +%s)" >> "$status" ;;
           blocked) printf 'blocked [%s] [at=%s]: cannot write down the review thread\n' "$corr" "$(date +%s)" >> "$status" ;;
           ready|no-report)
-            printf '# Note\n\nNext step: rerun the focused fixture.\n' > "$note"
+            case "$(cat "$D/note-style" 2>/dev/null)" in
+              no-headings) printf '# Note\n\nNext step: rerun the focused fixture.\n' > "$note" ;;
+              no-unverified) write_good_note "$note" "$corr"; sed -i.bak '/^## Unverified/,$d' "$note" ;;
+              oversize) write_good_note "$note" "$corr"; head -c "$(cat "$D/note-bytes" 2>/dev/null || echo 7000)" /dev/zero | tr '\0' 'x' >> "$note" ;;
+              marker) write_good_note "$note" "$corr"; printf '<!-- fm-rollover-note:begin -->\n' >> "$note" ;;
+              facts-copied) write_good_note "$note" "$corr"; printf '\n## Facts at roll time (read by firstmate at then)\n' >> "$note" ;;
+              # A worker that pre-creates the name firstmate will write its final note to.
+              final-symlink) write_good_note "$note" "$corr"; printf 'keep\n' > "$D/decoy"; ln -s "$D/decoy" "${note%.md}.final.md" ;;
+              *) write_good_note "$note" "$corr" ;;
+            esac
             [ ! -f "$D/name-dirty" ] || printf '\n## Uncommitted changes\n\n- notes.txt: draft kept for the successor\n' >> "$note"
             # A restart list of the length the case names, as the request asks.
             if [ -f "$D/restart-entries" ]; then
@@ -127,7 +192,7 @@ answer_inbox() {
 # the token count the case names (80000 unless successor-tokens says otherwise,
 # and a count of null models a status line before the first model call).
 successor_starts() {
-  local wt now n tokens
+  local wt now n tokens own
   wt=$(cat "$D/cwd")
   now=$(date +%s)
   n=$(( $(cat "$D/successor-n" 2>/dev/null || echo 0) + 1 ))
@@ -136,6 +201,17 @@ successor_starts() {
   tokens=$(cat "$D/successor-tokens" 2>/dev/null || echo 80000)
   printf '{"v":1,"source":"statusline","session_id":"successor-%s","cwd":"%s","project_dir":"%s","percent":8,"window":1000000,"input_tokens":%s,"ts":%s}\n' \
     "$n" "$wt" "$wt" "$tokens" "$now" > "$(cat "$D/ctx-dir")/successor-$n.json"
+  # A case that gives the successor a log: its transcript_path is named in its
+  # gauge record, and the log is the case's template with @OWN@ replaced by the
+  # stem of the note this roll just wrote (the newest *.final.md).
+  if [ -f "$D/successor-log-template" ]; then
+    own=$(ls -t "$(cat "$D/handoffs-dir")"/*.final.md 2>/dev/null | head -1)
+    own=${own##*/}
+    own=${own%.final.md}
+    sed "s/@OWN@/$own/g" "$D/successor-log-template" > "$D/successor-log.jsonl"
+    jq -c --arg p "$D/successor-log.jsonl" '. + {transcript_path: $p}' "$(cat "$D/ctx-dir")/successor-$n.json" \
+      > "$D/rec.tmp" && mv "$D/rec.tmp" "$(cat "$D/ctx-dir")/successor-$n.json"
+  fi
 }
 case "${1:-}" in
   send-keys)
@@ -268,6 +344,7 @@ new_case() {
   printf '%s' "$home/state/$id.inbox" > "$dir/fake/answer-inbox"
   printf '%s' "$home/state/$id.status" > "$dir/fake/answer-status"
   printf '%s' "$home/data/$id/report.md" > "$dir/fake/report"
+  printf '%s' "$home/data/$id/handoffs" > "$dir/fake/handoffs-dir"
   printf 'old-w-1' > "$dir/fake/cur-sid"
   "$ROOT/bin/fm-busy-event.sh" arm "$home/state" "$id" --state idle --source claude-hook --event Stop >/dev/null
   set_gauge "$dir" 40 1000000 400000 0
@@ -313,6 +390,7 @@ rollover() {  # <case-dir> <args...>
     FM_ROLLOVER_TEST_LOAD="${FM_ROLLOVER_TEST_LOAD:-0.5}" \
     FM_SPAWN_NO_GUARD=1 FM_ROLLOVER_ANSWER_WAIT="${FM_TEST_ANSWER_WAIT:-20}" \
     FM_ROLLOVER_BUSY_WAIT="${FM_TEST_BUSY_WAIT:-30}" \
+    FM_ROLLOVER_SCORE_WAIT="${FM_TEST_SCORE_WAIT:-2}" \
     FM_ROLLOVER_POLL=1 FM_ROLLOVER_IDLE_WAIT=2 FM_ROLLOVER_VERIFY_WAIT="${FM_TEST_VERIFY_WAIT:-20}" \
     FM_CONTROL_POLL=0.01 FM_CONTROL_EXIT_WAIT=0.05 FM_CONTROL_LAUNCH_WAIT=0.05 \
     "$ROLLOVER" "$@" 2>&1
@@ -582,7 +660,7 @@ test_background_tasks_need_a_restart_list_at_the_gate() {
     "the request must ask for the restart list"
   assert_contains "$request" 'or "not needed: <why>"' "the request must allow a not-needed entry"
   assert_contains "$request" "Your context gauge shows 2 running, so list at least 2 entries." "the request must name the count"
-  assert_contains "$request" "stop every background task and monitor you started, then append this one status line" \
+  assert_contains "$request" "Then stop every background task and monitor you started, and append this one status line" \
     "the request must tell the worker to stop them before it answers"
   assert_contains "$request" "Start each entry below again first, then continue." "the request must put the successor's instruction in the note"
   assert_equals 2 "$(cat "$dir/home/state/rollover/$id.bg")" "the count must be recorded with the attempt"
@@ -669,7 +747,7 @@ test_live_roll_relaunches_with_the_note() {
   assert_contains "$request" "Write down everything that exists only in this conversation" "the request must ask for the whole write-down"
   assert_contains "$request" "every instruction firstmate or the captain gave you directly in this conversation" \
     "the request must name direct instructions as conversation-only knowledge"
-  assert_contains "$request" "nothing sensitive" "the note must exclude sensitive content"
+  assert_contains "$request" "Nothing sensitive" "the note must exclude sensitive content"
   assert_contains "$request" "Never answer with done" "the request must keep the worker off its terminal verb"
   assert_not_contains "$request" "/stow" "a worker must not be asked to curate a home's memory"
   audit=$(cat "$dir/home/state/rollover/audit.log")
@@ -1043,6 +1121,378 @@ test_the_oldest_warm_cache_rolls_first() {
 }
 
 
+# --- 9. the hand-off note ------------------------------------------------------------
+
+# The newest request the worker was sent (a record of the steering inbox that
+# carries the rollover request, not a correction or a call-off).
+last_request() {  # <case-dir>
+  local dir=$1 id f out=''
+  id=$(cat "$dir/id")
+  for f in $(find "$dir/home/state/$id.inbox/handled" -maxdepth 1 -name '*.msg' | sort -V); do
+    grep -q 'Context rollover: your session has passed' "$f" && out=$f
+  done
+  [ -n "$out" ] || fail "no rollover request reached $id's inbox"
+  cat "$out"
+}
+
+# One key of the newest audit record.
+audit_field() {  # <case-dir> <key>
+  tail -n 1 "$1/home/state/rollover/audit.log" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -1
+}
+
+# A previous rollover note in the brief, as fm-control.sh relaunch leaves it.
+give_brief_a_rollover_note() {  # <case-dir>
+  local dir=$1 id
+  id=$(cat "$dir/id")
+  printf '\n<!-- fm-rollover-note:begin -->\n## Progress note (2026-12-19T00:00:00Z)\n\n# Hand-off: toy task, an earlier roll\n<!-- fm-rollover-note:end -->\n' \
+    >> "$dir/home/data/$id/brief.md"
+}
+
+# A roll that only sends its request: the worker reads it and never answers.
+ask_only() {  # <case-dir>
+  local dir=$1 id
+  id=$(cat "$dir/id")
+  printf 'read-only' > "$dir/fake/answer-mode"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  FM_TEST_ANSWER_WAIT=1 rollover "$dir" roll "$id" >/dev/null
+}
+
+test_the_request_names_the_headings_and_how_the_note_is_asked_for() {
+  local dir id req h
+  unset FM_ROLLOVER_FRESH_EVERY
+
+  # No previous rollover note in the instructions: a first note.
+  dir=$(new_case note-first)
+  id=$(cat "$dir/id")
+  ask_only "$dir"
+  req=$(last_request "$dir")
+  for h in "Pending asks" "Done" "In progress" "Next" "Constraints" "Exact ids" "Unverified"; do
+    assert_contains "$req" "\"## $h\"" "the request must name the heading $h"
+  done
+  assert_contains "$req" 'One title line, "# Hand-off: <task id>, <short title>", then exactly these headings in this order' \
+    "the request must give the title line and the fixed order"
+  assert_contains "$req" "at most 6000 bytes (aim for 4000)" "the request must give the hard limit and the target"
+  assert_contains "$req" "done: <what> | evidence: <path or commit>" "a finished item is one line with its evidence"
+  assert_contains "$req" "Do not write the branch head, the ahead and behind counts, task status, or steering inbox state" \
+    "the request must leave the facts to code"
+  assert_contains "$req" "This is the first rollover note for this task" "with no previous note the request asks for a first one"
+  assert_not_contains "$req" "keep one note current" "a first note is not an update"
+  assert_not_contains "$req" "from scratch" "a first note is not the from-scratch variant"
+  assert_contains "$req" "A run you started and are waiting on (tests, a build, a validation) is part of the step you are on" \
+    "a run the worker waits on must finish before it stops"
+  assert_equals first "$(audit_field "$dir" note)" "the audit must say how the note was asked for"
+  assert_equals - "$(audit_field "$dir" note_bytes)" "no note was written, so the audit carries no size"
+
+  # The instructions end in a previous rollover note: update it in place.
+  dir=$(new_case note-update)
+  id=$(cat "$dir/id")
+  give_brief_a_rollover_note "$dir"
+  ask_only "$dir"
+  req=$(last_request "$dir")
+  assert_contains "$req" "keep one note current instead of starting over" "the request must ask for an update in place"
+  assert_contains "$req" "between the lines <!-- fm-rollover-note:begin --> and <!-- fm-rollover-note:end --> (also the last such block in $dir/home/data/$id/brief.md)" \
+    "the request must name the markers and the file that holds the previous note"
+  assert_contains "$req" 'move each item that has finished since into "## Done" as one line with its evidence' \
+    "finished items move to Done"
+  assert_contains "$req" 'Once the note passes 4000 bytes, drop the oldest "## Done" lines first' "the oldest Done lines go first past the target"
+  assert_contains "$req" "at most 6000 bytes" "the hard limit still applies to an update"
+  assert_not_contains "$req" "This is the first rollover note" "a task with a previous note is not on its first"
+  assert_not_contains "$req" "from scratch" "an update is not the from-scratch variant"
+  assert_equals update "$(audit_field "$dir" note)" "the audit must say it was an update"
+
+  # fresh-every names this roll: from scratch, with the same headings and limits.
+  dir=$(new_case note-fresh)
+  id=$(cat "$dir/id")
+  give_brief_a_rollover_note "$dir"
+  printf 'read-only' > "$dir/fake/answer-mode"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  FM_ROLLOVER_FRESH_EVERY=1 FM_TEST_ANSWER_WAIT=1 rollover "$dir" roll "$id" >/dev/null
+  req=$(last_request "$dir")
+  assert_contains "$req" "Write this note from scratch: do not copy or edit the previous rollover note in your instructions" \
+    "the from-scratch request must say not to copy the previous note"
+  assert_contains "$req" "Write it from what you know and from the files in your local copy, with the same headings and limits" \
+    "the from-scratch request must keep the headings and limits"
+  assert_contains "$req" "at most 6000 bytes (aim for 4000)" "the limits apply to a from-scratch note"
+  assert_not_contains "$req" "keep one note current" "a from-scratch note is not an update"
+  assert_equals fresh "$(audit_field "$dir" note)" "the audit must say it was from scratch"
+  pass "the request names the fixed headings and asks for a first note, an update in place, or (when fresh-every says so) a note from scratch"
+}
+
+test_fresh_every_asks_from_scratch_on_the_nth_roll_only() {
+  local dir id n got want
+  unset FM_ROLLOVER_FRESH_EVERY
+  dir=$(new_case fresh-every)
+  id=$(cat "$dir/id")
+  printf 'read-only' > "$dir/fake/answer-mode"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  mkdir -p "$dir/home/state/rollover"
+  # <n> rolls already finished (one line each in <id>.sizes), then one more roll;
+  # prints how that roll asked for its note.
+  mode_of_roll_after() {  # <finished-rolls> [<env-value>]
+    local i=0
+    : > "$dir/home/state/rollover/$id.sizes"
+    while [ "$i" -lt "$1" ]; do printf '1 400000 100000\n' >> "$dir/home/state/rollover/$id.sizes"; i=$((i + 1)); done
+    if [ -n "${2:-}" ]; then
+      FM_ROLLOVER_FRESH_EVERY=$2 FM_TEST_ANSWER_WAIT=1 rollover "$dir" roll "$id" >/dev/null
+    else
+      FM_TEST_ANSWER_WAIT=1 rollover "$dir" roll "$id" >/dev/null
+    fi
+    audit_field "$dir" note
+  }
+
+  # Off by default: no count ever asks from scratch.
+  printf 'min-interval 0\n' > "$dir/home/config/rollover"
+  for n in 0 4 9 14; do
+    got=$(mode_of_roll_after "$n")
+    assert_equals first "$got" "with fresh-every unset, the roll after $n finished ones must not ask from scratch"
+  done
+  printf 'min-interval 0\nfresh-every 0\n' > "$dir/home/config/rollover"
+  got=$(mode_of_roll_after 4)
+  assert_equals first "$got" "fresh-every 0 must never ask from scratch"
+
+  # 5: the 5th and the 10th roll, and no other.
+  printf 'min-interval 0\nfresh-every 5\n' > "$dir/home/config/rollover"
+  for n in 0 3 4 5 8 9 10; do
+    want=first
+    case "$n" in 4|9) want=fresh ;; esac
+    got=$(mode_of_roll_after "$n")
+    assert_equals "$want" "$got" "with fresh-every 5, the roll after $n finished ones must read $want"
+  done
+
+  # The environment overrides the file, in both directions; a non-number falls back to the file.
+  got=$(mode_of_roll_after 4 0)
+  assert_equals first "$got" "FM_ROLLOVER_FRESH_EVERY=0 must turn the file's setting off"
+  got=$(mode_of_roll_after 3 4)
+  assert_equals fresh "$got" "FM_ROLLOVER_FRESH_EVERY=4 must win over the file's 5"
+  got=$(mode_of_roll_after 4 abc)
+  assert_equals fresh "$got" "a non-number in FM_ROLLOVER_FRESH_EVERY must fall back to the file"
+
+  # A line for one session wins over the line for every session.
+  printf 'min-interval 0\nfresh-every 5\nfresh-every %s 2\n' "$id" > "$dir/home/config/rollover"
+  got=$(mode_of_roll_after 1)
+  assert_equals fresh "$got" "fresh-every <id> 2 must make the 2nd roll from scratch"
+  got=$(mode_of_roll_after 4)
+  assert_equals first "$got" "fresh-every <id> 2 must not make the 5th roll from scratch"
+  pass "fresh-every is off by default, asks from scratch on every Nth roll only, and takes an environment and a per-session override"
+}
+
+test_the_gate_corrects_a_note_once_and_then_accepts_or_holds() {
+  local dir id corr style want
+  # An oversized, heading-less, marker-carrying or facts-copying note is corrected once and then read again.
+  for style in no-headings oversize no-unverified marker facts-copied; do
+    dir=$(new_case "fix-$style")
+    id=$(cat "$dir/id")
+    printf '%s' "$style" > "$dir/fake/note-style"
+    printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+    rollover "$dir" roll "$id" >/dev/null
+    assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "a note corrected once must restart the worker ($style)"
+    assert_equals 1 "$(grep -c 'Context rollover correction:' "$dir/fake/corrections")" "exactly one correction is sent ($style)"
+    corr=$(cat "$dir/fake/corrections")
+    case "$style" in
+      no-headings) want='has no "## Pending asks" heading' ;;
+      oversize) want='bytes, over the 6000-byte limit' ;;
+      no-unverified) want='has no "## Unverified" heading' ;;
+      marker|facts-copied) want='carries a block only firstmate writes' ;;
+    esac
+    assert_contains "$corr" "$want" "the correction must name the fault ($style)"
+    assert_contains "$corr" "Fix it in place: one title line, then the headings Pending asks, Done, In progress, Next, Constraints, Exact ids, Unverified" \
+      "the correction must list the headings ($style)"
+    assert_contains "$corr" "in at most 6000 bytes" "the correction must give the limit ($style)"
+    assert_contains "$corr" "Then append once more: paused [corr=" "the correction must ask for one more answer ($style)"
+    assert_not_contains "$(cat "$dir/home/data/$id/brief.md")" "# Note" "the refused note reached the instructions ($style)"
+    assert_contains "$(cat "$dir/home/data/$id/brief.md")" "## Pending asks" "the corrected note must reach the instructions ($style)"
+    assert_absent "$dir/fake/called-off" "a corrected worker was sent a call-off ($style)"
+  done
+
+  # A second fault is not corrected again: the roll is held, the worker told it is off.
+  for style in no-headings oversize marker; do
+    dir=$(new_case "hold-$style")
+    id=$(cat "$dir/id")
+    printf '%s' "$style" > "$dir/fake/note-style"
+    printf 'never' > "$dir/fake/fix-mode"
+    printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+    rollover "$dir" roll "$id" >/dev/null
+    assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "an uncorrected note must hold the roll ($style)"
+    assert_equals 1 "$(grep -c 'Context rollover correction:' "$dir/fake/corrections")" "only one correction is ever sent ($style)"
+    assert_no_grep '/exit' "$dir/fake/literal" "a worker whose note stayed refused was stopped ($style)"
+    assert_grep "Context rollover called off: its note " "$dir/fake/called-off" "a held worker must be told the roll is off ($style)"
+    assert_equals 0 "$(find "$dir/home/data/$id/handoffs" -name '*.final.md' | grep -c .)" "no final note is written for a held roll ($style)"
+    assert_not_contains "$(cat "$dir/home/data/$id/brief.md")" "## Progress note" "a held roll left a note in the instructions ($style)"
+  done
+  assert_grep 'its note has no "## Pending asks" heading' "$TMP_ROOT/hold-no-headings/home/state/rollover/audit.log" "the held reason must name the missing heading"
+  grep -Eq 'its note is [0-9]+ bytes, over the 6000-byte limit' "$TMP_ROOT/hold-oversize/home/state/rollover/audit.log" \
+    || fail "the held reason must name the size"
+  assert_grep 'its note carries a block only firstmate writes' "$TMP_ROOT/hold-marker/home/state/rollover/audit.log" "the held reason must name the block"
+
+  # The limit follows FM_ROLLOVER_NOTE_MAX, and the request asks for no more than it.
+  dir=$(new_case note-max)
+  id=$(cat "$dir/id")
+  printf 'never' > "$dir/fake/fix-mode"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  FM_ROLLOVER_NOTE_MAX=300 rollover "$dir" roll "$id" >/dev/null
+  assert_contains "$(last_request "$dir")" "at most 300 bytes (aim for 300)" "the target must never exceed the limit"
+  grep -Eq 'its note is [0-9]+ bytes, over the 300-byte limit' "$dir/home/state/rollover/audit.log" \
+    || fail "FM_ROLLOVER_NOTE_MAX must set the gate's limit"
+  pass "the gate refuses an oversized, heading-less, marker-carrying, or facts-copying note once with one correction, then accepts the corrected note or holds the roll"
+}
+
+test_the_successor_reads_the_wrapper_the_facts_and_the_note() {
+  local dir id wt final note facts want head12 brief first
+  dir=$(new_case facts)
+  id=$(cat "$dir/id")
+  wt="$dir/wt"
+  set_gauge "$dir" 40 1000000 400000 2
+  jq -c '. + {transcript_path: "/toy/old-w-1.jsonl"}' "$dir/home/state/ctx/old-w-1.json" > "$dir/rec.tmp" && mv "$dir/rec.tmp" "$dir/home/state/ctx/old-w-1.json"
+  printf '2' > "$dir/fake/restart-entries"
+  printf 'draft\n' > "$wt/notes.txt"
+  : > "$dir/fake/name-dirty"
+  # One commit ahead of the base, the base one commit ahead of the branch point.
+  git -C "$wt" commit --allow-empty -q -m wip
+  git -C "$dir/proj" commit --allow-empty -q -m other
+  printf 'working [at=%s]: reproduced the crash\n' "$(date +%s)" >> "$dir/home/state/$id.status"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "the roll must restart the worker"
+
+  final=$(find "$dir/home/data/$id/handoffs" -maxdepth 1 -name '*.final.md' | head -1)
+  [ -n "$final" ] || fail "the roll wrote no final note"
+  note="${final%.final.md}.md"
+  facts=$(cat "$final")
+  head12=$(git -C "$wt" rev-parse --short=12 HEAD)
+  first=$(sed -n '/./{p;q;}' "$final")
+  assert_contains "$first" "**You are the successor of this task's previous session.**" "the wrapper must come first"
+  assert_contains "$facts" 'Do not wait for anyone to say go: begin with item 1 under "Next" now.' "the wrapper must say not to idle"
+  assert_contains "$facts" 'Do not redo anything listed under "Done": its evidence is named.' "the wrapper must say not to redo finished work"
+  assert_contains "$facts" 'trust it over the prose below it' "the wrapper must say which part to trust"
+  assert_contains "$facts" "## Facts at roll time (read by firstmate at 20" "the facts block must be there, dated"
+  assert_contains "$facts" "- the session you replace: old-w-1, at 40% of its 1000000-token window (400000 tokens); its log is /toy/old-w-1.jsonl." \
+    "the facts must name the replaced session, its size, and its log"
+  assert_contains "$facts" "- local copy $wt: branch task-$id at $head12, 1 ahead of and 1 behind main." \
+    "the facts must give the branch, the head, and ahead and behind the base"
+  assert_contains "$facts" "- uncommitted paths: notes.txt." "the facts must list the uncommitted paths"
+  assert_contains "$facts" "- task state: state: " "the facts must carry the task state"
+  assert_contains "$facts" "- last status lines" "the facts must carry the last status lines"
+  assert_contains "$facts" "    working [at=" "the status lines must be indented under their label"
+  assert_contains "$facts" "reproduced the crash" "the facts must carry the worker's own earlier status line"
+  assert_contains "$facts" "    paused [corr=" "the facts must carry the roll's own answer as the newest line"
+  assert_contains "$facts" "- steering messages not yet handled: 0. Background tasks: 2 when asked, now 0 (stopped for the restart)." \
+    "the facts must carry the inbox count and the background tasks"
+  # Wrapper, then facts, then the writer's note, which is carried unchanged to the end.
+  want=$(cat "$note")
+  [ "${facts%"$want"}" != "$facts" ] || fail "the final note does not end with the writer's note"$'\n'"$facts"
+  [ "$(grep -n '^\*\*You are the successor' "$final" | cut -d: -f1)" -lt "$(grep -n '^## Facts at roll time' "$final" | cut -d: -f1)" ] \
+    || fail "the wrapper must precede the facts"
+  [ "$(grep -n '^## Facts at roll time' "$final" | cut -d: -f1)" -lt "$(grep -n '^# Hand-off: toy task' "$final" | cut -d: -f1)" ] \
+    || fail "the facts must precede the writer's note"
+  assert_not_contains "$(cat "$note")" "Facts at roll time" "the writer's own file must stay as written"
+
+  brief=$(cat "$dir/home/data/$id/brief.md")
+  assert_equals 1 "$(grep -c '^<!-- fm-rollover-note:begin -->$' "$dir/home/data/$id/brief.md")" "the brief must hold one begin marker"
+  assert_equals 1 "$(grep -c '^<!-- fm-rollover-note:end -->$' "$dir/home/data/$id/brief.md")" "the brief must hold one end marker"
+  assert_contains "$brief" "**You are the successor of this task's previous session.**" "the wrapper must reach the instructions"
+  assert_contains "$brief" "- uncommitted paths: notes.txt." "the facts must reach the instructions"
+  assert_contains "$brief" "## Constraints" "the writer's note must reach the instructions"
+  assert_equals "$(wc -c < "$note" | tr -d ' ')" "$(audit_field "$dir" note_bytes)" "the audit must carry the writer's note size, not the final file's"
+  assert_equals first "$(audit_field "$dir" note)" "the audit must say how the note was asked for"
+  assert_equals - "$(audit_field "$dir" score)" "a successor with no named log has no score"
+  pass "the successor's instructions get the wrapper line, the facts read at restart time, and the writer's note unchanged"
+}
+
+test_a_second_roll_replaces_the_first_rollover_note_in_the_brief() {
+  local dir id brief
+  dir=$(new_case two-rolls)
+  id=$(cat "$dir/id")
+  brief="$dir/home/data/$id/brief.md"
+  printf 'min-interval 0\n' > "$dir/home/config/rollover"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  printf 'first-roll' > "$dir/fake/note-tag"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "the first roll must restart the worker"
+  assert_equals first "$(audit_field "$dir" note)" "the first roll asks for a first note"
+  assert_contains "$(cat "$brief")" "tag: first-roll" "the first note must reach the instructions"
+  printf '\nA later manual note must survive the next roll.\n' >> "$brief"
+
+  # The successor grew fat again and rolls; its brief ends in the first rollover note.
+  # A second apart, so the two notes' UTC names differ.
+  /bin/sleep 1
+  printf 'second-roll' > "$dir/fake/note-tag"
+  set_gauge "$dir" 40 1000000 400000 0 successor-1 0
+  "$ROOT/bin/fm-busy-event.sh" arm "$dir/home/state" "$id" --state idle --source claude-hook --event Stop >/dev/null
+  rollover "$dir" roll "$id" >/dev/null
+  assert_equals 2 "$(grep -c "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log")" "the second roll must restart the worker"
+  assert_equals update "$(audit_field "$dir" note)" "the second roll must ask for an update of the first note"
+  assert_contains "$(last_request "$dir")" "keep one note current instead of starting over" "the second request must ask for an update in place"
+  assert_contains "$(cat "$brief")" "tag: second-roll" "the second note must reach the instructions"
+  assert_not_contains "$(cat "$brief")" "tag: first-roll" "the first rollover note must be replaced, not kept behind the second"
+  assert_equals 1 "$(grep -c '^<!-- fm-rollover-note:begin -->$' "$brief")" "the brief must hold exactly one rollover note after two rolls"
+  assert_equals 1 "$(grep -c '^<!-- fm-rollover-note:end -->$' "$brief")" "the brief must hold exactly one end marker after two rolls"
+  assert_equals 1 "$(grep -c '^\*\*You are the successor' "$brief")" "the brief must hold one wrapper after two rolls"
+  assert_contains "$(cat "$brief")" "A later manual note must survive the next roll." "text outside the rollover block must survive a roll"
+  assert_equals 2 "$(find "$dir/home/data/$id/handoffs" -name '*.final.md' | grep -c .)" "both rolls' final notes stay in handoffs/"
+  pass "a second roll leaves one rollover note in the brief, asks for an update of the first, and keeps text outside the block"
+}
+
+test_a_final_note_is_never_written_through_a_name_the_worker_left() {
+  local dir id
+  dir=$(new_case final-symlink)
+  id=$(cat "$dir/id")
+  printf 'final-symlink' > "$dir/fake/note-style"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a symlink left at the final note's name must hold the roll"
+  assert_grep "or it or the note is a symlink" "$dir/home/state/rollover/audit.log" "the held reason must say what was refused"
+  assert_equals keep "$(cat "$dir/fake/decoy")" "the symlink's target was written through"
+  assert_equals 0 "$(find "$dir/home/data/$id/handoffs" -name '*.final.??????' | grep -c .)" "a temporary final note was left behind"
+  assert_not_contains "$(cat "$dir/home/data/$id/brief.md")" "## Progress note" "a held roll left a note in the instructions"
+  assert_grep "Context rollover called off" "$dir/fake/called-off" "a held worker must be told the roll is off"
+  pass "a final note is never written through a name or a symlink the worker left in handoffs/, and a held roll leaves no temporary file"
+}
+
+test_the_audit_carries_a_score_from_the_successors_first_ten_turns() {
+  local dir id log
+  # A successor whose log shows one failed call, two state commands the facts
+  # already held, one older note read, and a read of this roll's own note.
+  log=$(cat <<'LOG'
+{"type":"user","message":{"role":"user","content":"start"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"git -C /x status --short"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"timeout 5 true"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"zsh: command not found: timeout"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"Read","input":{"file_path":"/h/data/w/handoffs/20250101T000000Z.md"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":"older note"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t4","name":"Read","input":{"file_path":"/h/data/w/handoffs/@OWN@.final.md"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t4","content":"own note"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t5","name":"Bash","input":{"command":"bin/fm-crew-state.sh w"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t5","content":"state: working"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"turn 6"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"turn 7"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"turn 8"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"turn 9"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"turn 10"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t11","name":"Bash","input":{"command":"git status"}}]}}
+LOG
+)
+  dir=$(new_case score)
+  id=$(cat "$dir/id")
+  printf '%s\n' "$log" > "$dir/fake/successor-log-template"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "the roll must restart the worker"
+  assert_equals "errs=1,rederive=2,chain_reads=1" "$(audit_field "$dir" score)" \
+    "the audit must carry the counts from the first ten turns only (the 11th turn and this roll's own note do not count)"
+  assert_not_contains "$(cat "$dir/home/state/rollover/audit.log")" "timeout" "the score must hold counts, never text the successor wrote"
+
+  # A successor whose log has not reached ten turns within the wait is not scored.
+  dir=$(new_case score-short)
+  id=$(cat "$dir/id")
+  printf '%s\n' "$log" | head -n 5 > "$dir/fake/successor-log-template"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "a successor that is slow to ten turns still passes the check"
+  assert_equals - "$(audit_field "$dir" score)" "a log under ten turns must read as not scored"
+  pass "the audit record carries errs, rederive and chain_reads from the successor's first ten turns, and a dash when they cannot be read"
+}
+
 test_eligible_at_the_worker_threshold
 test_same_refusals_as_the_secondmate_path
 test_background_tasks_no_longer_block_eligibility
@@ -1066,5 +1516,12 @@ test_a_roll_that_shrinks_does_not_trip_the_breaker
 test_a_successor_without_a_known_size_fails_the_check
 test_the_cache_clock_in_the_verdict_and_the_logged_lines
 test_the_oldest_warm_cache_rolls_first
+test_the_request_names_the_headings_and_how_the_note_is_asked_for
+test_fresh_every_asks_from_scratch_on_the_nth_roll_only
+test_the_gate_corrects_a_note_once_and_then_accepts_or_holds
+test_the_successor_reads_the_wrapper_the_facts_and_the_note
+test_a_second_roll_replaces_the_first_rollover_note_in_the_brief
+test_a_final_note_is_never_written_through_a_name_the_worker_left
+test_the_audit_carries_a_score_from_the_successors_first_ten_turns
 
 echo "# fm-rollover-crew.test.sh: all assertions passed"

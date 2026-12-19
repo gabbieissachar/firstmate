@@ -64,6 +64,14 @@ fm_control_verb_allowed() {  # <verb>
   return 1
 }
 
+# The two lines that wrap a context rollover's progress note in a worker's
+# brief. bin/fm-control.sh relaunch writes them when bin/fm-rollover.sh sets
+# FM_CONTROL_NOTE_KIND=rollover, and replaces the block between them at the next
+# rollover, so the brief holds one rollover note; bin/fm-rollover.sh names them
+# in its request so the worker can find the previous note.
+fm_rollover_note_begin() { printf '%s' '<!-- fm-rollover-note:begin -->'; }
+fm_rollover_note_end() { printf '%s' '<!-- fm-rollover-note:end -->'; }
+
 # The harnesses whose control mechanics are verified. Mirrors AGENTS.md
 # section 4's verified-adapter list; an unverified adapter is refused rather
 # than guessed at, exactly as a spawn on it would be.

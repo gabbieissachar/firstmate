@@ -86,7 +86,7 @@ data/                personal fleet records; LOCAL, gitignored as a whole
   secondmates.md      local and remote secondmate routing table; firstmate-private, maintained by the secondmate seed helpers (section 6)
   <id>/brief.md      per-task crewmate brief, or per-secondmate charter brief when kind=secondmate
   <id>/report.md     scout task deliverable, written by the crewmate; survives teardown
-  <id>/handoffs/     one <UTC>.md note per crewmate or scout context rollover, written by the worker before its relaunch and appended to its brief as a progress note; bin/fm-rollover.sh owns them
+  <id>/handoffs/     one <UTC>.md note per crewmate or scout context rollover, written by the worker before its relaunch, and a <UTC>.final.md beside it (wrapper, facts block, and that note) appended to its brief as the one rollover progress note; bin/fm-rollover.sh owns them
   <id>/status.log <id>/status.<N>.log <id>/children/<child>/...  optional teardown archives; see docs/architecture.md "Task status archives"
   pipeline-spend.jsonl  optional per-task no-mistakes pipeline spend, written only when config/pipeline-spend is present; bin/fm-pipeline-spend.sh owns the schema
   handoffs/          in a secondmate home: one <UTC>.md pointer document per context rollover, written by the mate before its restart, and the <UTC>.verify quotes its successor wrote; bin/fm-rollover.sh owns them

@@ -666,6 +666,73 @@ test_relaunch_appends_the_progress_note_to_the_instructions() {
   pass "fm-control relaunch: progress and the Firstmate-worktree worker identity reach the replacement"
 }
 
+# A context rollover (bin/fm-rollover.sh sets FM_CONTROL_NOTE_KIND=rollover)
+# replaces the previous rollover note in the instructions instead of piling
+# notes up, while a manual --note relaunch still appends and is never touched.
+test_a_rollover_note_replaces_the_previous_rollover_note_but_a_manual_note_appends() {
+  local dir out rc brief begin end
+  begin='<!-- fm-rollover-note:begin -->'
+  end='<!-- fm-rollover-note:end -->'
+  dir=$(new_case rollnote rl2r)
+  add_ship_task "$dir" rl2r claude
+  brief="$dir/home/data/rl2r/brief.md"
+
+  out=$(FM_CONTROL_NOTE_KIND=rollover run_control "$dir" rl2r relaunch --note "rollover note one"); rc=$?
+  expect_code 0 "$rc" "a rollover relaunch should succeed"$'\n'"$out"
+  assert_equals 1 "$(grep -c -x -F "$begin" "$brief")" "a rollover note must open a marked block"
+  assert_equals 1 "$(grep -c -x -F "$end" "$brief")" "a rollover note must close its marked block"
+  assert_equals 1 "$(grep -c '^## Progress note (' "$brief")" "one relaunch must add one progress note"
+  assert_grep "rollover note one" "$brief" "the rollover note text must reach the instructions"
+  assert_grep "Exercise relaunch behavior for rl2r." "$brief" "the original instructions must survive"
+  [ "$(grep -n -x -F "$begin" "$brief" | cut -d: -f1)" -lt "$(grep -n '^## Progress note (' "$brief" | cut -d: -f1)" ] \
+    || fail "the progress note must sit inside the marked block"
+
+  # A manual note appends after it, outside the block, and leaves it alone.
+  out=$(run_control "$dir" rl2r relaunch --note "manual note one"); rc=$?
+  expect_code 0 "$rc" "a manual relaunch should succeed"$'\n'"$out"
+  assert_equals 2 "$(grep -c '^## Progress note (' "$brief")" "a manual note must append, not replace"
+  assert_equals 1 "$(grep -c -x -F "$begin" "$brief")" "a manual note must not add a marker"
+  assert_grep "rollover note one" "$brief" "a manual note must keep the rollover note"
+  assert_grep "manual note one" "$brief" "the manual note must reach the instructions"
+
+  # The next rollover replaces only the marked block: the manual note stays.
+  chmod 640 "$brief"
+  out=$(FM_CONTROL_NOTE_KIND=rollover run_control "$dir" rl2r relaunch --note "rollover note two"); rc=$?
+  expect_code 0 "$rc" "a second rollover relaunch should succeed"$'\n'"$out"
+  assert_no_grep "rollover note one" "$brief" "the previous rollover note must be replaced"
+  assert_grep "rollover note two" "$brief" "the new rollover note must reach the instructions"
+  assert_grep "manual note one" "$brief" "a manual note outside the block must survive a rollover"
+  assert_grep "Exercise relaunch behavior for rl2r." "$brief" "the original instructions must survive"
+  assert_equals 1 "$(grep -c -x -F "$begin" "$brief")" "two rollover notes must leave one block"
+  assert_equals 1 "$(grep -c -x -F "$end" "$brief")" "two rollover notes must leave one block"
+  assert_equals 2 "$(grep -c '^## Progress note (' "$brief")" "the manual note and the one rollover note remain"
+  assert_grep "rollover note one" "$dir/home/state/rl2r.control-relaunch.brief-prior" \
+    "the replaced note must stay in the prior copy of the instructions"
+  [ -n "$(find "$brief" -perm 640)" ] || fail "replacing the block must keep the instructions' mode"
+  assert_equals 0 "$(find "$dir/home/data/rl2r" -maxdepth 1 -name 'brief.md.*' | grep -c .)" "replacing the block left a temporary file beside the instructions"
+
+  # A block whose end marker is missing is kept, never swallowed with what follows it.
+  printf '%s\nan unterminated block\nand text after it\n' "$begin" >> "$brief"
+  out=$(FM_CONTROL_NOTE_KIND=rollover run_control "$dir" rl2r relaunch --note "rollover note three"); rc=$?
+  expect_code 0 "$rc" "a rollover relaunch over an unterminated block should succeed"$'\n'"$out"
+  assert_grep "an unterminated block" "$brief" "an unterminated block must be kept"
+  assert_grep "and text after it" "$brief" "text after an unterminated block must be kept"
+  assert_grep "rollover note three" "$brief" "the new note must still be appended"
+  assert_no_grep "rollover note two" "$brief" "the complete earlier block must still be replaced"
+
+  # Instructions that are a symlink are refused, not written through or replaced.
+  dir=$(new_case rollsym rl2s)
+  add_ship_task "$dir" rl2s claude
+  mv "$dir/home/data/rl2s/brief.md" "$dir/home/data/rl2s/real.md"
+  ln -s real.md "$dir/home/data/rl2s/brief.md"
+  out=$(FM_CONTROL_NOTE_KIND=rollover run_control "$dir" rl2s relaunch --note "rollover note"); rc=$?
+  [ "$rc" -ne 0 ] || fail "a rollover relaunch must refuse instructions that are a symlink"$'\n'"$out"
+  assert_contains "$out" "are a symlink" "the refusal must say why"
+  assert_no_grep "## Progress note" "$dir/home/data/rl2s/real.md" "a refused rollover relaunch wrote a note through the symlink"
+  [ -L "$dir/home/data/rl2s/brief.md" ] || fail "a refused rollover relaunch replaced the symlink"
+  pass "fm-control relaunch: a rollover note replaces the previous rollover note, a manual note appends, an unterminated block is kept, and a symlinked brief is refused"
+}
+
 test_relaunch_note_inbox_listing_is_safe_on_empty_inbox() {
   local dir out rc brief cmd inbox shell_name status
   dir=$(new_case notelist rl2b)
@@ -3334,6 +3401,7 @@ test_traced_relaunch_keeps_an_armed_pr_poll_authenticated
 test_relaunch_serializes_concurrent_durable_metadata_publication
 test_disabled_relaunch_clears_prior_trace_context
 test_relaunch_appends_the_progress_note_to_the_instructions
+test_a_rollover_note_replaces_the_previous_rollover_note_but_a_manual_note_appends
 test_relaunch_note_inbox_listing_is_safe_on_empty_inbox
 test_relaunch_requires_a_note_for_a_ship_task
 test_harness_switch_moves_the_record_and_clears_prior_wiring

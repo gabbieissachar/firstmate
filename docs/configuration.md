@@ -1261,14 +1261,41 @@ Every roll appends one record to `state/rollover/audit.log` and queues one `chec
 A crewmate or scout rolls only on a known busy-state read, with no open decision, no unhandled steering message, and, for a ship, no no-mistakes validation run under way; a worker whose latest status is done or failed is not rolled.
 Idle is not required to be asked: a worker that is busy is asked too, and its request waits in its steering inbox until its turn ends.
 An unknown or dead busy-state never passes, and a second mate must still read idle to be asked.
-Its request arrives through its steering inbox and asks it, at a safe stopping point, to commit what its instructions allow, write everything conversation-only down (a scout into its report too), and write a note for its successor to `data/<id>/handoffs/<UTC>.md`.
+Its request arrives through its steering inbox and asks it, at a safe stopping point, to commit what its instructions allow, write everything conversation-only down (a scout into its report too), and write a note for its successor to `data/<id>/handoffs/<UTC>.md` in the shape "The hand-off note" below describes.
 A worker answers on its status log with a correlated `paused` line when it is ready or a correlated `working` line to decline; it never answers with done, which would mean its task is finished.
-It is relaunched through `bin/fm-control.sh <id> relaunch --note-file` with that note, which lands in its brief as a progress note, only after its own answer, a note that names every uncommitted path in its worktree, a scout's report written since the request, and a fresh quiet-state read, which for a worker that was busy when asked means a trusted idle.
+It is relaunched through `bin/fm-control.sh <id> relaunch --note-file` with that note, behind a wrapper and a facts block, which lands in its brief as a progress note, only after its own answer, a note that names every uncommitted path in its worktree, a scout's report written since the request, and a fresh quiet-state read, which for a worker that was busy when asked means a trusted idle.
 The wait for its answer has two clocks: up to `FM_ROLLOVER_BUSY_WAIT` for the worker to read the request, then `FM_ROLLOVER_ANSWER_WAIT` from the moment it read it.
 At either deadline, and when `config/rollover-off` appears, the request is withdrawn so that a worker reaching it late does not stop its work for a restart that is not coming: a request nobody read is moved to the inbox's `handled/` folder, and one that was read gets one message calling it off.
 A request never read ends as held, with the agent left as it was.
 A request read but never answered is left running under the same stuck-recovery notice as a mate.
 A worker that answered ready but is not restarted gets one message calling the roll off, so it does not wait for a restart that is not coming.
+
+### The hand-off note for crewmates and scouts
+
+The note is one note kept current, under fixed headings, with the facts that code can read written by code, so the worker writes only what code cannot know.
+The worker writes a title line, then `## Pending asks`, `## Done`, `## In progress`, `## Next`, `## Constraints`, `## Exact ids`, and `## Unverified`, plus `## Restart list` and `## Uncommitted changes` where they apply.
+Each finished item is one line, `done: <what> | evidence: <path or commit>`, and `## Next` holds at most six numbered steps with item 1 runnable now.
+The request asks for at most 4000 bytes.
+The gate refuses a note over `FM_ROLLOVER_NOTE_MAX` (6000 bytes by default), a note missing one of the seven headings, and a note carrying a line only firstmate writes (a marker line below, or the `Facts at roll time` block).
+A refused note gets one correction message and one more answer, and the gate then reads the corrected note again; a second fault holds the roll, and the worker is told the roll is off.
+
+The request has the worker start from its previous rollover note, the last block between two marker lines at the end of its instructions, and edit it in place.
+Finished items move to `## Done` as one line each with their evidence, and once the note passes 4000 bytes the oldest `## Done` lines go first.
+With no previous rollover note the worker writes a first note under the same headings.
+When `fresh-every` (below) names the roll, the request instead tells the worker not to copy the previous note and to write it from scratch, from what it knows and from the files, under the same headings and limits.
+That switch is off by default and nothing in firstmate sets it.
+
+After the gate, `bin/fm-rollover.sh` writes `data/<id>/handoffs/<UTC>.final.md` beside the worker's own file: a wrapper paragraph, a `Facts at roll time` block, and the worker's note unchanged.
+The file is built in a private temporary file and moved into place, and a final name or a note that is already a symlink, or a final name that already exists, holds the roll.
+The wrapper tells the successor that it replaces a session whose context was full, that the facts are current and the prose below them may not be, that nothing under `## Done` is to be redone, and that it starts on item 1 under `## Next` without waiting for a go.
+The facts block is read at the moment of the restart: the replaced session with its size and log, the branch, the head, and the commits ahead of and behind the base branch, the uncommitted paths, the task state, the last three status lines, the steering messages not yet handled, and the background tasks.
+`bin/fm-control.sh <id> relaunch --note-file` appends that file to the brief between the lines `<!-- fm-rollover-note:begin -->` and `<!-- fm-rollover-note:end -->`, after removing the previous block between them, so the brief holds one rollover note however many rolls there were.
+The replaced note stays in its own `.final.md` and in the relaunch journal's prior copy of the brief, and a manual `relaunch --note` still appends and is never touched.
+
+Once the successor has run ten turns, the roll reads them from its session log and writes `score=errs,rederive,chain_reads` in the audit record.
+Those are counts and never text: tool calls that failed or were refused, state commands the facts block already held, and other hand-off notes the successor read.
+The score reads `-` when no gauge record names the successor's log or the log is short of ten turns after `FM_ROLLOVER_SCORE_WAIT` seconds (900 by default, waited while the roll still holds its lock).
+The record also carries `note_bytes=`, the size of the worker's note, and `note=`, which is `first`, `update`, or `fresh` for how the note was asked for.
 
 ### Background tasks and the restart list
 
@@ -1291,6 +1318,7 @@ The optional local, gitignored `config/rollover` file holds one tunable per line
 | `floor` | `87000` | restart floor in tokens; a session rolls only with at least twice this many, so a roll at least halves its context |
 | `min-interval` | `7200` | seconds since the session's last attempt |
 | `daily-cap` | `0` | attempts per session in any 24 hours; `0` means no daily limit, and a positive number is a cap |
+| `fresh-every` | `0` | `0` is off; with N above 0, every Nth roll of a crewmate or scout asks for a note written from scratch instead of an update (5 is the value to try first, and nothing sets it); the roll count is the number of finished rolls in `state/rollover/<id>.sizes`, so `reset <id>` starts it again, and `FM_ROLLOVER_FRESH_EVERY`, when it is a number, overrides every line |
 | `max-load` | 8 per CPU | 1-minute load average above which no session rolls; set for every session only |
 
 An attempt is any roll that sent its request, restarted or not, because writing everything down is the cost.
@@ -1299,7 +1327,7 @@ None of the four files is inherited by secondmate homes.
 
 Without a daily limit, a session whose rolls do not shrink its context is stopped by a breaker instead.
 The floor, the minimum interval, the load bound, and the one roll per home at a time still apply.
-After each roll whose successor reports a size, the roll records the old and new token counts in `state/rollover/<id>.sizes`.
+After each roll whose successor reports a size, the roll records the old and new token counts in `state/rollover/<id>.sizes`; `fresh-every` counts its lines.
 When the last two rolls each ended above half the old size, rolls stop for that session, the pacing check says why, and one notice asks firstmate to tell the captain.
 `bin/fm-rollover.sh reset <id>` clears the breaker and the size history after someone has looked.
 The breaker covers second mates, crewmates, and scouts; the primary has none.
@@ -3635,6 +3663,9 @@ FM_ROLLOVER_IDLE_WAIT=600   # seconds a rollover waits, once the session first a
 FM_ROLLOVER_VERIFY_WAIT=1200   # seconds a rollover waits for the successor to take the helm and answer its check
 FM_ROLLOVER_BUSY_WAIT=3600   # seconds a crewmate or scout rollover waits for the worker to read its request (a busy worker reads it when its turn ends) before it withdraws the request and holds the roll
 FM_ROLLOVER_ANSWER_WAIT=900   # seconds a crewmate or scout rollover waits for the worker's first correlated answer, counted from the moment it read the request, before it withdraws the request and reports it unanswered
+FM_ROLLOVER_NOTE_MAX=6000   # largest crewmate or scout hand-off note in bytes the rollover gate accepts; the request asks for 4000
+FM_ROLLOVER_SCORE_WAIT=900   # seconds a crewmate or scout rollover waits, holding its lock, for the successor's first ten turns before it records no score
+FM_ROLLOVER_FRESH_EVERY=   # unset by default; a number overrides every `fresh-every` line of config/rollover (0 is off)
 FM_ROLLOVER_CACHE_SECS=3300   # age of a session's last turn under which the rollover cache clock says warm; status only, never a gate
 FM_ROLLOVER_POLL=5   # poll interval for every rollover wait
 FM_WEDGE_DEMAND_INSPECT_COUNT=3    # consecutive provably-working stale escalations on the same unchanged pane before demand-deep-inspection is added

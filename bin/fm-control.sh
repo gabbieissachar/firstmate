@@ -1247,7 +1247,7 @@ safe_checkpoint() {
 # never rewritten: a secondmate reconciles its own home's records at startup,
 # so the note stays parent-side audit evidence.
 record_note() {
-  local stamp inbox_q
+  local stamp inbox_q brief_new
   [ -n "$NOTE" ] || return 0
   stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   printf '%s\n' "$NOTE" > "$NOTE_FILE"
@@ -1255,8 +1255,33 @@ record_note() {
     ship|scout)
       cp -p "$RELAUNCH_BRIEF" "$BRIEF_PRIOR" \
         || die "could not preserve task $ID's instructions before recording the progress note"
+      # A context rollover's note (bin/fm-rollover.sh sets FM_CONTROL_NOTE_KIND)
+      # replaces the previous rollover note instead of piling up behind it, so
+      # the instructions a successor reads hold one rollover note. A block whose
+      # end marker is missing is kept. The replaced note stays in $BRIEF_PRIOR
+      # and in the rollover's own handoffs/ folder; a manual --note still appends.
+      if [ "${FM_CONTROL_NOTE_KIND:-}" = rollover ]; then
+        # The new text goes to a fresh private file beside the brief (mktemp, never
+        # a name another process can guess) with the brief's mode (cp -p), then
+        # replaces the brief; a brief that is a symlink is refused, not followed.
+        [ ! -L "$RELAUNCH_BRIEF" ] \
+          || die "task $ID's instructions are a symlink; refusing to replace the previous rollover note through it"
+        brief_new=$(mktemp "$RELAUNCH_BRIEF.XXXXXX") \
+          || die "could not replace the previous rollover note in task $ID's instructions"
+        if ! { cp -p "$RELAUNCH_BRIEF" "$brief_new" \
+          && awk -v begin="$(fm_rollover_note_begin)" -v end="$(fm_rollover_note_end)" '
+            $0 == begin { if (held != "") printf "%s", held; held = $0 "\n"; inblock = 1; next }
+            inblock { held = held $0 "\n"; if ($0 == end) { held = ""; inblock = 0 } next }
+            { print }
+            END { if (inblock) printf "%s", held }' "$RELAUNCH_BRIEF" > "$brief_new" \
+          && mv -f "$brief_new" "$RELAUNCH_BRIEF"; }; then
+          rm -f "$brief_new"
+          die "could not replace the previous rollover note in task $ID's instructions"
+        fi
+      fi
       {
         echo
+        if [ "${FM_CONTROL_NOTE_KIND:-}" = rollover ]; then fm_rollover_note_begin; echo; fi
         echo "## Progress note ($stamp)"
         echo
         echo "This task was relaunched. Continue from here; the local copy and every"
@@ -1269,6 +1294,7 @@ record_note() {
         echo "'$inbox_q/handled/'. A steer sent before the relaunch survives there."
         echo
         printf '%s\n' "$NOTE"
+        if [ "${FM_CONTROL_NOTE_KIND:-}" = rollover ]; then fm_rollover_note_end; echo; fi
       } >> "$RELAUNCH_BRIEF" \
         || die "could not append the progress note to task $ID's instructions"
       ;;
