@@ -1144,6 +1144,8 @@ test_local_only_delivery_pending_on_captain_conflict() {
     "project=$fleet_clone" "harness=codex" "kind=ship" "mode=local-only" \
     "spawn_gen=fixture-$id"
 
+  # Landing refuses without the readiness head the worker latched.
+  printf 'local_done_head=%s\n' "$(git -C "$wt" rev-parse HEAD)" >> "$home/state/$id.meta"
   out=$(FM_HOME="$home" "$ROOT/bin/fm-merge-local.sh" "$id" 2>&1)
   status=$?
   [ "$status" -eq 0 ] || fail "delivery reported failure instead of pending: $out"
@@ -1307,6 +1309,8 @@ test_local_only_delivery_skips_merge_on_destination_mismatch() {
     "project=$fleet_clone" "harness=codex" "kind=ship" "mode=local-only" \
     "spawn_gen=fixture-$id"
 
+  # Landing refuses without the readiness head the worker latched.
+  printf 'local_done_head=%s\n' "$(git -C "$wt" rev-parse HEAD)" >> "$home/state/$id.meta"
   out=$(FM_HOME="$home" "$ROOT/bin/fm-merge-local.sh" "$id" 2>&1)
   status=$?
   [ "$status" -eq 0 ] || fail "delivery reported failure instead of pending: $out"

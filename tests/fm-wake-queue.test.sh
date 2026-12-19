@@ -2300,22 +2300,25 @@ test_recovery_mint_and_delivery_log_avoid_sibling_subst() {
 # keeps bash's 64-bit counter contract whatever the counter's state; the drain
 # compares sequences as awk numbers, so presentation and acknowledgement are
 # exercised through the largest exactly representable one (2^53).
+# The fixture rows use a non-inbox key: the drain keeps a `check inbox:<id>` row queued
+# until that note is handled (state/inbox/handled/<id>.note), which is not what this
+# test measures.
 test_large_sequences_stay_exact_decimal_identifiers() {
   local start counter dir state queued expected new_seq sequence generation
   for start in 2147483647 9007199254740991 9223372036854775806; do
     for counter in intact missing malformed; do
       dir=$(make_case "large-sequence-$start-$counter")
       state="$dir/state"
-      queued=$(printf '1700000000\t%s\tcheck\tinbox:queued\tcheck: queued large row' "$start")
+      queued=$(printf '1700000000\t%s\tcheck\tlarge:queued\tcheck: queued large row' "$start")
       printf '%s\n' "$queued" > "$state/.wake-queue"
       case "$counter" in
         intact) printf '%s\n' "$start" > "$state/.wake-queue.seq" ;;
         malformed) printf 'not-a-sequence\n' > "$state/.wake-queue.seq" ;;
       esac
-      append_wake "$state" check inbox:next 'check: appended after large row' \
+      append_wake "$state" check large:next 'check: appended after large row' \
         || fail "append after sequence $start ($counter counter) failed"
       expected=$((start + 1))
-      new_seq=$(awk -F '\t' '$4 == "inbox:next" { print $2 }' "$state/.wake-queue")
+      new_seq=$(awk -F '\t' '$4 == "large:next" { print $2 }' "$state/.wake-queue")
       [ "$new_seq" = "$expected" ] \
         || fail "sequence $start ($counter counter) advanced to '$new_seq', not $expected"
       [ "$(cat "$state/.wake-queue.seq")" = "$expected" ] \
@@ -2325,7 +2328,7 @@ test_large_sequences_stay_exact_decimal_identifiers() {
         || fail "drain failed after sequence $expected"
       grep -F "$queued" "$dir/drain.out" >/dev/null \
         || fail "drain did not present the queued row at sequence $start"
-      grep -F "$(printf '\t%s\tcheck\tinbox:next\t' "$expected")" "$dir/drain.out" >/dev/null \
+      grep -F "$(printf '\t%s\tcheck\tlarge:next\t' "$expected")" "$dir/drain.out" >/dev/null \
         || fail "drain did not present the appended row at sequence $expected"
       sequence=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through \([0-9][0-9]*\) --recovery-generation [A-Za-z0-9._-][A-Za-z0-9._-]*$/\1/p' "$dir/drain.err")
       generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$dir/drain.err")

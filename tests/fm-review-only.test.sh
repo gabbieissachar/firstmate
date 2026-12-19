@@ -37,7 +37,11 @@ new_home() {
 run_cli() {  # <home> <args...>
   local home=$1
   shift
-  env -u FM_CONFIG_OVERRIDE -u FM_STATE_OVERRIDE -u FM_DATA_OVERRIDE FM_HOME="$home" "$REVIEW_ONLY" "$@" 2>&1
+  # The backlog fixture dates its rows early November 2026, so the snapshot clock
+  # is pinned beside them: against the real clock an undated hold ages past
+  # FM_SNAPSHOT_UNDATED_HOLD_AGE_DAYS and leaves NEEDS YOU for PARKED.
+  env -u FM_CONFIG_OVERRIDE -u FM_STATE_OVERRIDE -u FM_DATA_OVERRIDE FM_SNAPSHOT_NOW=2026-11-12T00:00:00Z \
+    FM_HOME="$home" "$REVIEW_ONLY" "$@" 2>&1
 }
 
 # A backlog with one row in every review section.

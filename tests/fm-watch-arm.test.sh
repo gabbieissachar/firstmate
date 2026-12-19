@@ -538,12 +538,15 @@ test_slow_rearm_recovery_is_still_surfaced() {
   # Removing the dead watcher's beacon makes the delay start exactly when the
   # re-armed watcher publishes its own, so its startup and the arm's confirmation
   # stay at full speed and only the work after confirmation is slowed.
+  # The lock and state reads run without a process (fm_read_file_to, the -ef lock test),
+  # so only a handful of mktemp and readlink calls remain after confirmation; 2.5
+  # seconds each keeps the cycle past the 12 s floor asserted below.
   rm -f "$state/.last-watcher-beat"
   for tool in mktemp readlink; do
     real=$(command -v "$tool") || fail "no $tool to delay"
     cat > "$fakebin/$tool" <<SH
 #!/bin/sh
-[ -e "$state/.last-watcher-beat" ] && sleep 0.6
+[ -e "$state/.last-watcher-beat" ] && sleep 2.5
 exec "$real" "\$@"
 SH
     chmod +x "$fakebin/$tool"
@@ -953,6 +956,13 @@ test_append_wakes_handling_successor() {
   state="$dir/state"
   fakebin="$dir/fakebin"
   mkdir -p "$home/data"
+  # A captain inbox row stays queued until its note is handled (bin/fm-wake-drain.sh
+  # keeps an inbox: row whose state/inbox/handled/<id>.note is absent), so the notes
+  # these rows stand for are already handled for the acknowledgement below to consume them.
+  mkdir -p "$state/inbox/handled"
+  : > "$state/inbox/handled/zeroth.note"
+  : > "$state/inbox/handled/first.note"
+  : > "$state/inbox/handled/second.note"
   append_wake "$state" check inbox:zeroth 'check: captain inbox note zeroth'
   append_wake "$state" check inbox:first 'check: captain inbox note first'
   inherited_row=$(head -n 1 "$state/.wake-queue")

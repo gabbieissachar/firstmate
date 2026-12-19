@@ -140,7 +140,7 @@ case "${1:-}" in
           cat "$D/becomes" > "$D/command.$target"
           successor_starts
           ;;
-        ': Firstmate instruction waiting: list '*)
+        ': Firstmate instruction waiting:'*)
           printf 'doorbell\n' >> "$D/rings"
           answer_inbox
           ;;

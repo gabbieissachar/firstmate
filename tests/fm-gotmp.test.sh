@@ -54,6 +54,15 @@ make_fake_root() {
   # test cannot depend on or mutate a host tmux server. Teardown still refuses
   # unless every sibling the real tmux adapter sources is present.
   ln -s "$ROOT/bin/fm-backend.sh" "$fake/bin/fm-backend.sh"
+  # Siblings the teardown of this tree sources beyond upstream's: the worker label rule
+  # (fm-backend.sh), the captain-driven mark (fm-classify-lib.sh), the supervision engine,
+  # remote job reaping and the home summary refresh.
+  ln -s "$ROOT/bin/fm-worker-label-lib.sh" "$fake/bin/fm-worker-label-lib.sh"
+  ln -s "$ROOT/bin/fm-driver-lib.sh" "$fake/bin/fm-driver-lib.sh"
+  ln -s "$ROOT/bin/fm-supervision-engine-lib.sh" "$fake/bin/fm-supervision-engine-lib.sh"
+  ln -s "$ROOT/bin/fm-remote-job-lib.sh" "$fake/bin/fm-remote-job-lib.sh"
+  ln -s "$ROOT/bin/fm-remote-job-reap-orphans.sh" "$fake/bin/fm-remote-job-reap-orphans.sh"
+  ln -s "$ROOT/bin/fm-home-summary-refresh.sh" "$fake/bin/fm-home-summary-refresh.sh"
   cat > "$fake/bin/backends/tmux.sh" <<'SH'
 fm_backend_tmux_kill() { return 0; }
 SH
@@ -171,6 +180,15 @@ test_teardown_skips_gracefully_without_tasktmp() {
   mkdir -p "$fake/bin/backends" "$fake/state" "$fake/data"
   ln -s "$TEARDOWN" "$fake/bin/fm-teardown.sh"
   ln -s "$ROOT/bin/fm-backend.sh" "$fake/bin/fm-backend.sh"
+  # Siblings the teardown of this tree sources beyond upstream's: the worker label rule
+  # (fm-backend.sh), the captain-driven mark (fm-classify-lib.sh), the supervision engine,
+  # remote job reaping and the home summary refresh.
+  ln -s "$ROOT/bin/fm-worker-label-lib.sh" "$fake/bin/fm-worker-label-lib.sh"
+  ln -s "$ROOT/bin/fm-driver-lib.sh" "$fake/bin/fm-driver-lib.sh"
+  ln -s "$ROOT/bin/fm-supervision-engine-lib.sh" "$fake/bin/fm-supervision-engine-lib.sh"
+  ln -s "$ROOT/bin/fm-remote-job-lib.sh" "$fake/bin/fm-remote-job-lib.sh"
+  ln -s "$ROOT/bin/fm-remote-job-reap-orphans.sh" "$fake/bin/fm-remote-job-reap-orphans.sh"
+  ln -s "$ROOT/bin/fm-home-summary-refresh.sh" "$fake/bin/fm-home-summary-refresh.sh"
   cat > "$fake/bin/backends/tmux.sh" <<'SH'
 fm_backend_tmux_kill() { return 0; }
 SH

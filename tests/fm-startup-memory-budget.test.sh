@@ -283,10 +283,12 @@ test_primary_budget_converges_with_exact_reread_and_safe_failures() {
     || fail "budget reread payload was not the exact destination bytes"
   assert_contains "$(inbox_record_body "$home/state/sm.inbox/001.msg")" "CONFIG_REREAD: $instruction" \
     "budget propagation did not enqueue the pointer to its exact reread generation"
-  assert_contains "$(<"$log")" "Firstmate instruction waiting: list " \
+  assert_contains "$(<"$log")" "Firstmate instruction waiting:" \
     "budget propagation did not ring the durable inbox doorbell"
-  assert_contains "$(<"$log")" "'sm.inbox' steering inbox" \
-    "budget propagation doorbell did not identify the durable inbox"
+  # The doorbell sends the worker to its steering inbox through the worker's own
+  # $FM_TASK_INBOX (which names this secondmate's inbox); it does not spell the path.
+  assert_contains "$(<"$log")" '"$FM_TASK_INBOX"/*.msg' \
+    "budget propagation doorbell did not send the worker to its durable inbox"
 
   outside="$world/unsafe-budget"
   printf '555\n' > "$outside"

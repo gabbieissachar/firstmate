@@ -126,7 +126,14 @@ phase_spawn() {
   assert_grep "FM_HOME='$SUB_ABS'" "$LOG" "secondmate launch did not set FM_HOME to the subhome"
   assert_grep 'FM_ROOT_OVERRIDE= FM_STATE_OVERRIDE= FM_DATA_OVERRIDE= FM_PROJECTS_OVERRIDE=' "$LOG" "launch did not clear operational overrides"
   assert_grep 'FM_CONFIG_OVERRIDE=' "$LOG" "launch did not clear the config override"
-  assert_grep "$SUB_ABS/data/charter.md" "$LOG" "launch did not use the persistent charter"
+  # The charter reaches the secondmate either as a path on the launch command or,
+  # as in this home, as the body of the recorded operational input whose doorbell
+  # the launch types (the .msg named in the log).
+  charter_launch=0
+  grep -F "$SUB_ABS/data/charter.md" "$LOG" >/dev/null && charter_launch=1
+  opmsg=$(grep -o "$SUB_ABS/state/operational-inbox/[^' ]*\.msg" "$LOG" | head -n 1)
+  [ -z "$opmsg" ] || ! grep -F 'customer onboarding charter' "$opmsg" >/dev/null || charter_launch=1
+  [ "$charter_launch" -eq 1 ] || fail "launch did not use the persistent charter"
   assert_no_grep 'notify=' "$LOG" "secondmate codex launch included the parent turn-end notify hook"
   assert_no_grep 'turn-ended' "$LOG" "secondmate codex launch referenced a parent turn-ended signal"
   assert_no_grep 'treehouse get' "$LOG" "secondmate spawn ran a project treehouse get"

@@ -539,6 +539,10 @@ test_local_merge_uses_the_recorded_ship_branch() {
   git -C "$proj" commit -qm change || fail "could not commit recorded branch fixture"
   fix=$(git -C "$proj" rev-parse HEAD)
   git -C "$proj" checkout -q "$main" || fail "could not restore fixture default branch"
+  # A local-only project's origin is the captain's own working clone, which
+  # fm-merge-local delivers into before it lands (a project with no origin is refused).
+  git clone -q "$proj" "${proj%/proj}/captain" || fail "could not clone the captain's working clone fixture"
+  git -C "$proj" remote add origin "${proj%/proj}/captain" || fail "could not point the project at its captain clone"
   cat > "$home/data/projects.md" <<EOF
 - $(basename "$proj") [local-only branch=contrib/] - changed after task intake (added 2026-01-01)
 EOF
@@ -587,6 +591,10 @@ test_local_merge_lands_on_the_recorded_base_branch() {
   git -C "$proj" update-ref "refs/remotes/origin/$main" "$main_tip"
   git -C "$proj" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$main"
   git -C "$proj" checkout -q "$main" || fail "could not restore the fixture default branch"
+  # A local-only project's origin is the captain's own working clone, which
+  # fm-merge-local delivers into before it lands (a project with no origin is refused).
+  git clone -q "$proj" "${proj%/proj}/captain" || fail "could not clone the captain's working clone fixture"
+  git -C "$proj" remote add origin "${proj%/proj}/captain" || fail "could not point the project at its captain clone"
   cat > "$home/data/projects.md" <<EOF
 - $(basename "$proj") [local-only] - based work (added 2026-01-01)
 EOF
