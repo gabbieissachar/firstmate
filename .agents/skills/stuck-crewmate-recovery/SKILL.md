@@ -14,6 +14,7 @@ A context-rollover notice that a second mate, crewmate, or scout never answered 
 A stale or dead-endpoint report for a worker whose pull request has already landed is not a recovery case: the work is finished, so close the task through ordinary teardown (`AGENTS.md` section 7 for firstmate, the landed-work rule in `bin/fm-branch-prompt.sh` for the supervision branch) instead of this playbook, never with `--force`.
 
 A captain-driven crew (`bin/fm-driver.sh show <id>`) is not a recovery case while the captain has engaged it within a day: its idle window is the conversation, so send no recovery steer, relaunch, or rollover, and recover only a failure or a window that is gone.
+A lane parked on review (`bin/fm-crew-state.sh` reads `source: review-park`) stopped its agent on purpose and is not a recovery case; relaunch it only through `bin/fm-park.sh resume`.
 
 Follow the crew-hosted Lavish board contract in [`docs/configuration.md`](../../../docs/configuration.md#crew-hosted-lavish-review-boards) when recovering a worker that hosts a board.
 

@@ -4,8 +4,8 @@
 #
 # Reports whether a firstmate home needs supervision (fm_supervision_status
 # below is the single owner of that condition set), and whether its watcher has
-# a fresh liveness beacon (state/.last-watcher-beat, touched every poll cycle,
-# within the grace window).
+# a fresh liveness beacon (state/.last-watcher-beat, touched every poll cycle and
+# at step boundaries within it, within the grace window).
 # A home in the review-only posture (config/review-only, owned by
 # bin/fm-review-only-lib.sh) never needs supervision, so every guard, auto-arm,
 # and plugin that asks this predicate stands down there.

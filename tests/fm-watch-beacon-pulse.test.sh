@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Behavior tests for the watcher's liveness-beacon pulses (bin/fm-watch.sh
-# beacon_pulse): a slow but healthy cycle keeps state/.last-watcher-beat fresh,
+# watcher_checkpoint): a slow but healthy cycle keeps state/.last-watcher-beat fresh,
 # a killed or taken-over watcher does not.
 #
 # The beacon used to be touched once at the top of each loop iteration, and an
@@ -90,7 +90,7 @@ start_slow_watcher() {  # <dir> <pulse-secs> <capture-sleep>
     FM_FAKE_TMUX_CAPTURE="$dir/pane.txt" FM_FAKE_TMUX_CAPTURE_SLEEP="$nap" \
     FM_FAKE_TMUX_CAPTURE_COUNT_FILE="$dir/captures" \
     FM_FAKE_TMUX_CURRENT_COMMAND=grok FM_FAKE_CREW_STATE='state: working · source: run · fixture' \
-    FM_WATCH_BEACON_PULSE_SECS="$pulse" FM_STATE_OVERRIDE="$dir/state" \
+    FM_WATCHER_CHECKPOINT_SECS="$pulse" FM_STATE_OVERRIDE="$dir/state" \
     FM_CREW_STATE_BIN="$dir/fakebin/fm-crew-state.sh" \
     FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
     FM_SECONDMATE_LIVENESS_SECS=99999999 "$WATCH" > "$dir/watch.out" &
@@ -128,12 +128,12 @@ test_signal_grace_pulses_the_beacon() {
     # An unseen status file triggers the grace sleep before classification.
     printf 'working: step\n' > "$state/g.status"
   done
-  PATH="$pulsed/fakebin:$PATH" FM_WATCH_BEACON_PULSE_SECS=2 FM_STATE_OVERRIDE="$pulsed/state" \
+  PATH="$pulsed/fakebin:$PATH" FM_WATCHER_CHECKPOINT_SECS=2 FM_STATE_OVERRIDE="$pulsed/state" \
     FM_CREW_STATE_BIN="$pulsed/fakebin/fm-crew-state.sh" FM_FAKE_CREW_STATE='state: working · source: run · fixture' \
     FM_POLL=1 FM_SIGNAL_GRACE=20 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
     FM_SECONDMATE_LIVENESS_SECS=99999999 "$WATCH" > "$pulsed/watch.out" &
   pid_a=$!
-  PATH="$control/fakebin:$PATH" FM_WATCH_BEACON_PULSE_SECS=3600 FM_STATE_OVERRIDE="$control/state" \
+  PATH="$control/fakebin:$PATH" FM_WATCHER_CHECKPOINT_SECS=3600 FM_STATE_OVERRIDE="$control/state" \
     FM_CREW_STATE_BIN="$control/fakebin/fm-crew-state.sh" FM_FAKE_CREW_STATE='state: working · source: run · fixture' \
     FM_POLL=1 FM_SIGNAL_GRACE=20 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
     FM_SECONDMATE_LIVENESS_SECS=99999999 "$WATCH" > "$control/watch.out" &

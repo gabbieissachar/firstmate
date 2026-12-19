@@ -34,9 +34,12 @@
 //     feed adds nothing, and a feed that cannot be read exits 3 with no
 //     prompt, so the host hands the wake to main. --away appends the away tail with the
 //     record read-back from <path>; a missing or empty read-back prints the
-//     tail's fixed unavailable notice instead. While any crew carries the
-//     captain-driven mark (bin/fm-driver.sh), a CAPTAIN-DRIVEN TASKS line names
-//     them just before the away tail; with none marked the prompt is unchanged.
+//     tail's fixed unavailable notice instead.
+//     The tail names the opt-in standing-order dispatch only when this home has
+//     config/away-standing-dispatch (docs/configuration.md).
+//     While any crew carries the captain-driven mark (bin/fm-driver.sh), a
+//     CAPTAIN-DRIVEN TASKS line names them just before the away tail; with none
+//     marked the prompt is unchanged.
 //
 // The state directory is FM_STATE_OVERRIDE, else $FM_HOME/state, else the
 // repository's own state/. Exit 0 on success, 2 on invalid use, 3 when a
@@ -60,6 +63,12 @@ function stateDir() {
   if (process.env.FM_STATE_OVERRIDE) return process.env.FM_STATE_OVERRIDE;
   const home = process.env.FM_HOME || process.env.FM_ROOT_OVERRIDE || root;
   return path.join(home, "state");
+}
+
+function configDir() {
+  if (process.env.FM_CONFIG_OVERRIDE) return process.env.FM_CONFIG_OVERRIDE;
+  const home = process.env.FM_HOME || process.env.FM_ROOT_OVERRIDE || root;
+  return path.join(home, "config");
 }
 
 function scopeLines(scope, heartbeat) {
@@ -126,7 +135,7 @@ if (command === "scope") {
       process.exit(3);
     }
   }
-  const tail = away ? dispatch.awayPostureTailFor(readOptional(readbackFile)) : "";
+  const tail = away ? dispatch.awayPostureTailFor(readOptional(readbackFile), dispatch.awayStandingDispatchEnabled(configDir())) : "";
   const drivenTail = dispatch.captainDrivenTailFor(dispatch.captainDrivenTasks(stateDir()));
   process.stdout.write(`${dispatch.branchWakePrompt(message, report, tail, mirror, drivenTail)}\n`);
 } else {
