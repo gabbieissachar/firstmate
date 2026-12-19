@@ -32,8 +32,10 @@ ack_stopped_cycle() {  # <state>
   generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$err")
   rm -f "$err"
   [ -n "$sequence" ] && [ -n "$generation" ] || return 1
+  # The acknowledgement ends its stdout with a WAKE_ACK marker line; a caller that
+  # builds a case inside $(...) must not read that line as part of its result.
   FM_STATE_OVERRIDE="$state" "$DRAIN" --ack-through "$sequence" \
-    --recovery-generation "$generation"
+    --recovery-generation "$generation" >/dev/null
 }
 
 # Common watcher knobs: tight poll/grace, no check or heartbeat cadence unless a
@@ -295,6 +297,14 @@ run_hold() {  # <dir> <args...>
   shift
   FM_HOME="$dir" FM_STATE_OVERRIDE="$dir/state" FM_DATA_OVERRIDE="$dir/data" \
     FM_CONFIG_OVERRIDE="$dir/config" "$ROOT/bin/fm-captain-hold.sh" "$@" >/dev/null 2>&1
+}
+
+# reconcile writes the episode marker ("<episode> <nonce>") before it queues the
+# launch-failed row, and removes it when a later cycle finds the source owned.
+# The watcher only wakes for an episode whose marker still stands.
+open_launch_episode() {  # <state> <source-id> <episode> <nonce>
+  mkdir -p "$1/procevent"
+  printf '%s %s\n' "$3" "$4" > "$1/procevent/.$2.launch-failed"
 }
 
 # --- the away-posture record: captain-held items are never rechecked ----------

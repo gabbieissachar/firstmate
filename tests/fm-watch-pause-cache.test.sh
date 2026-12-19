@@ -41,7 +41,7 @@ paused_worker_case() {  # <name> -> dir
   printf 'window=%s\nkind=ship\n' "$window" > "$state/held.meta"
   printf 'paused: holding for the upstream tool release\n' > "$state/held.status"
   printf '%s' "$(seen_sig "$state/held.status")" > "$state/.seen-held_status"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   pane_hash=$(hash_text "idle, holding for upstream")
   printf '%s' "$pane_hash" > "$state/.hash-$key"
   printf '1\n' > "$state/.count-$key"
@@ -76,7 +76,7 @@ test_declared_pause_is_evaluated_once_then_cached() {
   wait_for_evaluations "$state" 1 || { reap "$pid"; fail "the watcher never evaluated the declared pause"; }
   quiet_cycles "$state" "$pid" 6 1 \
     || { reap "$pid"; fail "a declared pause was evaluated again on later polls ($(paused_evaluations "$state") evaluations): $(cat "$state/.watch-triage.log")"; }
-  [ -s "$state/.pause-verdict-test_fm-held" ] || { reap "$pid"; fail "no verdict was cached for the declared pause"; }
+  [ -s "$state/.pause-verdict-$(watch_window_key test:fm-held)" ] || { reap "$pid"; fail "no verdict was cached for the declared pause"; }
   [ ! -s "$dir/watch.out" ] || { reap "$pid"; fail "the cached pause woke firstmate: $(cat "$dir/watch.out")"; }
   reap "$pid"
   pass "a declared pause is evaluated once and then skipped while nothing moves"

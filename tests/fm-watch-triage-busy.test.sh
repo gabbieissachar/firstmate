@@ -1414,6 +1414,7 @@ test_procevent_headlines_classify_queue_keys() {
 test_procevent_launch_failed_episodes_are_each_delivered() {
   local dir state out status
   dir=$(make_case procevent-launch-failed-episodes); state="$dir/state"; out="$dir/watch.out"
+  open_launch_episode "$state" lf-src 1-2-100 7
   append_wake "$state" check "procevent:lf-src:launch-failed:1-2-100-7" \
     "check: process-event source lf-src is registered but its launch did not prove it took the claim"
   surface_once "$dir" "$out" || fail "a launch-failed key was not surfaced: $(cat "$out")"
@@ -1453,6 +1454,7 @@ test_procevent_launch_failed_episodes_are_each_delivered() {
 
   # A later episode of the same registration carries the same identity under a
   # fresh suffix, and that one must be delivered.
+  open_launch_episode "$state" lf-src 1-2-160 9
   append_wake "$state" check "procevent:lf-src:launch-failed:1-2-160-9" \
     "check: process-event source lf-src is registered but its launch did not prove it took the claim"
   : > "$out"

@@ -1083,6 +1083,10 @@ test_local_only_landed_check_uses_recorded_base_branch() {
     wt_head=$(git -C "$case_dir/wt" rev-parse HEAD)
     if [ "$landed" = base ]; then
       git -C "$case_dir/project" update-ref refs/heads/feature/hub "$wt_head"
+      # fm-merge-local delivers the work to the captain's own clone as it lands
+      # it, and a local-only teardown requires that delivery.
+      git -C "$case_dir/wt" push -q origin "HEAD:refs/heads/fm-delivery/task-x1" \
+        || fail "local-base: could not deliver the fixture work to the captain's clone"
     else
       git -C "$case_dir/project" update-ref refs/heads/main "$wt_head"
     fi
@@ -1097,7 +1101,7 @@ test_local_only_landed_check_uses_recorded_base_branch() {
       assert_absent "$case_dir/state/task-x1.meta" "local-base: teardown kept the record of landed work"
     else
       expect_code 1 "$rc" "local-base: work only on the default branch should not count as landed for a task based on feature/hub"
-      grep -q 'not yet merged into feature/hub' "$case_dir/stderr" \
+      grep -q 'into local feature/hub' "$case_dir/stderr" \
         || fail "local-base: the refusal did not name the recorded base branch: $(cat "$case_dir/stderr")"
       assert_present "$case_dir/state/task-x1.meta" "local-base: a refused teardown removed the task record"
     fi
@@ -1128,6 +1132,8 @@ test_teardown_leaves_the_merge_cleanup_request_to_its_cleanup() {
   wt_commit "$case_dir" "merged work"
   wt_head=$(git -C "$case_dir/wt" rev-parse HEAD)
   git -C "$case_dir/project" update-ref refs/heads/main "$wt_head"
+  # A local-only teardown asks the captain's own clone (this project's origin).
+  git -C "$case_dir/project" push -q origin main
   printf 'pr=https://github.com/example/repo/pull/7\n' > "$case_dir/state/task-x1.review-park-land"
   set +e
   run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
@@ -1346,8 +1352,11 @@ test_hung_fetch_is_bounded_and_refuses() {
   local case_dir rc started elapsed
   case_dir=$(make_case hung-fetch)
   write_meta "$case_dir" local-only ship
+  # The work reaches no captain clone, so the refusal is the one this test reads
+  # for the refresh: a hung refresh is cut off at its bound and named in it. (A
+  # local-only teardown whose work the captain's clone already holds never needs
+  # the refresh at all.)
   wt_commit_file "$case_dir" feature.txt landed
-  land_task_commits_from_other_clone "$case_dir" release
   add_fetch_logging_git "$case_dir"
 
   started=$(date +%s)

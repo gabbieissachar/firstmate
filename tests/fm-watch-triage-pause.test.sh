@@ -21,6 +21,10 @@ export FM_CREW_STATE_BIN
 
 mkdir -p "$TMP_ROOT/opt-in-config"
 : > "$TMP_ROOT/opt-in-config/pause-cadence"
+# The parked-wait wake gate (default on) holds a recheck of an unchanged declared
+# wait until its status or the backstop tick moves; these cases measure the
+# cadence's own rechecks, so the opted-in home also switches the gate off.
+: > "$TMP_ROOT/opt-in-config/parked-wake-gate-off"
 
 test_pause_cadence_default_keeps_liveness_gate() {
   local settings command cached dir state fakebin out capture_file window key sig pid flag class
@@ -211,7 +215,7 @@ driven_stale_case() {  # <name> <crew-state-line> [extra meta lines...]
   shift 2
   dir=$(make_case "$name"); state="$dir/state"
   DRIVEN_WINDOW="test:fm-driven"
-  DRIVEN_KEY=$(printf '%s' "$DRIVEN_WINDOW" | tr ':/.' '___')
+  DRIVEN_KEY=$(watch_window_key "$DRIVEN_WINDOW")
   printf 'idle prompt, waiting for the captain' > "$dir/pane.txt"
   printf 'window=%s\nkind=ship\ndriver=captain\ndriver_by=captain\n' "$DRIVEN_WINDOW" > "$state/driven.meta"
   for sig in "$@"; do printf '%s\n' "$sig" >> "$state/driven.meta"; done
@@ -863,7 +867,7 @@ parked_watch_round() {  # <state> <fakebin> <out> <capture> <window> <exit|absor
     FM_FAKE_CREW_STATE='state: paused · source: status-log · parked' \
     FM_WATCH_HANDLING_SUCCESSOR=1 \
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
-    FM_CONFIG_OVERRIDE="${state%/*}/config" \
+    FM_CONFIG_OVERRIDE="${FM_CONFIG_OVERRIDE:-${state%/*}/config}" \
     FM_PAUSE_RESURFACE_SECS="${FM_TEST_PAUSE_RESURFACE:-999}" FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" >> "$out" &
   pid=$!
@@ -2528,7 +2532,7 @@ test_paused_bg_job_until_timeout_rechecks_after_the_job_ends() {
 # by backdating the re-surface throttle first, so a quiet round is the gate's
 # decision and not the cadence's.
 PARKED_GATE_WINDOW=test:fm-parked
-PARKED_GATE_KEY=test_fm-parked
+PARKED_GATE_KEY=$(watch_window_key "$PARKED_GATE_WINDOW")
 
 parked_gate_case() {  # <name> <status-line> [kind] [harness] -> dir
   local dir state statusf
@@ -2740,8 +2744,8 @@ test_parked_backstop_wakes_every_due_wait_once_together() {
   printf 'captain-held [key=sketch]: awaiting the captain on the sketch pick\n' > "$statusf2"
   set_mtime "$(( $(date +%s) - 500 ))" "$statusf2"
   printf '%s' "$(seen_sig "$statusf2")" > "$state/.seen-parked2_status"
-  printf '%s' "$(hash_text 'idle, parked')" > "$state/.hash-test_fm-parked2"
-  printf '1\n' > "$state/.count-test_fm-parked2"
+  printf '%s' "$(hash_text 'idle, parked')" > "$state/.hash-$(watch_window_key test:fm-parked2)"
+  printf '1\n' > "$state/.count-$(watch_window_key test:fm-parked2)"
   PARKED_WINDOWS=$(printf 'fm-parked\nfm-parked2')
   export PARKED_WINDOWS
 
@@ -2827,7 +2831,7 @@ make_superseded_pause_case() {  # <name> <status-line> [armed|unarmed]
   printf 'window=%s\nkind=ship\nharness=grok\nbackend=tmux\n' "$window" > "$state/paused.meta"
   printf '%s\n' "$status_line" > "$state/paused.status"
   sig=$(seen_sig "$state/paused.status"); printf '%s' "$sig" > "$state/.seen-paused_status"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   printf '%s' "$(hash_text 'idle at declared wait')" > "$state/.hash-$key"
   printf '1\n' > "$state/.count-$key"
   printf '%s\n' "$dir"
@@ -3019,6 +3023,10 @@ test_control_park_bound_is_off_without_the_switch() {
       grep -q 'by fm-control exit' "$state/.wake-queue" \
         && fail "[$name] without the switch the wake used park wording: $(cat "$state/.wake-queue")"
       ack_stopped_cycle "$state" || fail "[$name] could not acknowledge round $round"
+      # The local bare-stale repeat bound (default on, covered by
+      # fm-watch-stale-repeat.test.sh) would absorb the next redraw of an unchanged
+      # log; this case measures the park bound's own absence.
+      rm -f "$state"/.stale-status-*
       round=$((round + 1))
     done
     grep -q 'parked by fm-control exit' "$state/.watch-triage.log" 2>/dev/null \
