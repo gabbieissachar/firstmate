@@ -5196,10 +5196,9 @@ test_send_text_submit_preexisting_working_pending_is_queued_enter() {
   # current turn ends. Footer transition is not the confirmation path here
   # because the pre-Enter native status is already working.
   printf '{"result":{"agent":{"agent_status":"working"}}}\n' > "$resp/2.out"
-  printf '  ready\n' > "$resp/4.out"
-  printf '  \xe2\x9d\xaf hello captain\n' > "$resp/6.out"
-  printf '{"result":{"agent":{"agent_status":"working"}}}\n' > "$resp/7.out"
-  printf '{"result":{"pane":{"scroll":{"viewport_rows":40}}}}\n' > "$resp/3.out"
+  printf '  ready\n' > "$resp/3.out"
+  printf '  \xe2\x9d\xaf hello captain\n' > "$resp/5.out"
+  printf '{"result":{"agent":{"agent_status":"working"}}}\n' > "$resp/6.out"
   herdr_submit_identity_prefix "$resp" codex
   fb=$(make_herdr_fakebin "$dir")
   out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" \
@@ -5214,11 +5213,10 @@ test_send_text_submit_preexisting_working_does_not_confirm_failed_enter() {
   local dir log resp fb out enter_count
   dir="$TMP_ROOT/submit-preexisting-working-enter-failed"; mkdir -p "$dir/responses"; log="$dir/log"; resp="$dir/responses"; : > "$log"
   printf '{"result":{"agent":{"agent_status":"working"}}}\n' > "$resp/2.out"
-  printf '  ready\n' > "$resp/4.out"
-  printf '1\n' > "$resp/5.exit"
-  printf '  \xe2\x9d\xaf hello captain\n' > "$resp/6.out"
-  printf '{"result":{"agent":{"agent_status":"working"}}}\n' > "$resp/7.out"
-  printf '{"result":{"pane":{"scroll":{"viewport_rows":40}}}}\n' > "$resp/3.out"
+  printf '  ready\n' > "$resp/3.out"
+  printf '1\n' > "$resp/4.exit"
+  printf '  \xe2\x9d\xaf hello captain\n' > "$resp/5.out"
+  printf '{"result":{"agent":{"agent_status":"working"}}}\n' > "$resp/6.out"
   herdr_submit_identity_prefix "$resp" codex
   fb=$(make_herdr_fakebin "$dir")
   out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" \
@@ -5274,8 +5272,7 @@ test_send_text_submit_idle_native_pending_plus_rendered_busy_is_queued() {
   printf '{"result":{"agent":{"agent_status":"idle"}}}\n' > "$resp/4.out"
   printf '  \xe2\x9d\xaf hello captain\n' > "$resp/5.out"
   printf '{"result":{"agent":{"agent_status":"idle"}}}\n' > "$resp/6.out"
-  printf 'thinking... esc to interrupt\n' > "$resp/8.out"
-  printf '{"result":{"pane":{"scroll":{"viewport_rows":40}}}}\n' > "$resp/7.out"
+  printf 'thinking... esc to interrupt\n' > "$resp/7.out"
   herdr_submit_identity_prefix "$resp" codex
   fb=$(make_herdr_fakebin "$dir")
   out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" FM_BACKEND_HERDR_SUBMIT_POLLS=1 \
@@ -5332,12 +5329,9 @@ test_composer_state_cursor_midturn_row_reads_pending() {
 test_rendered_busy_state_reads_the_cursor_busy_token() {
   local dir log resp fb idle_out busy_out fail_out
   dir="$TMP_ROOT/rendered-busy"; mkdir -p "$dir/responses"; log="$dir/log"; resp="$dir/responses"; : > "$log"
-  printf '{"result":{"pane":{"scroll":{"viewport_rows":40}}}}\n' > "$resp/1.out"
-  herdr_cursor_idle_plain > "$resp/2.out"
-  cp "$resp/1.out" "$resp/3.out"
-  herdr_cursor_midturn_plain > "$resp/4.out"
-  cp "$resp/1.out" "$resp/5.out"
-  printf '1\n' > "$resp/6.exit"
+  herdr_cursor_idle_plain > "$resp/1.out"
+  herdr_cursor_midturn_plain > "$resp/2.out"
+  printf '1\n' > "$resp/3.exit"
   fb=$(make_herdr_fakebin "$dir")
   idle_out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" \
     bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_rendered_busy_state default:w1:p2' "$ROOT" )
@@ -5361,20 +5355,16 @@ test_send_text_submit_confirms_never_idle_native_state_via_footer_transition() {
   # 1: send-text
   # 2: agent get - cursor is `blocked` even while idle, so the native
   #    idle-baseline path is unreachable and the composer branch runs
-  # 3: pane get - viewport dimensions for the baseline capture
-  # 4: pane read - rendered footer baseline: no busy token, so the pane was NOT
+  # 3: pane read - rendered footer baseline: no busy token, so the pane was NOT
   #    mid-turn before our Enter
-  # 5: send-keys enter
-  # 6: pane read - composer content mid-turn: placeholder plus busy token
-  # 7: pane get - viewport dimensions for the follow-up capture
-  # 8: pane read - rendered footer now busy: an idle-to-busy transition ACROSS
+  # 4: send-keys enter
+  # 5: pane read - composer content mid-turn: placeholder plus busy token
+  # 6: pane read - rendered footer now busy: an idle-to-busy transition ACROSS
   #    our Enter, which is the submission proof
   printf '{"result":{"agent":{"agent_status":"blocked"}}}\n' > "$resp/2.out"
-  herdr_cursor_idle_plain > "$resp/4.out"
-  herdr_cursor_midturn_ansi > "$resp/6.out"
-  herdr_cursor_midturn_plain > "$resp/8.out"
-  printf '{"result":{"pane":{"scroll":{"viewport_rows":40}}}}\n' > "$resp/3.out"
-  printf '{"result":{"pane":{"scroll":{"viewport_rows":40}}}}\n' > "$resp/7.out"
+  herdr_cursor_idle_plain > "$resp/3.out"
+  herdr_cursor_midturn_ansi > "$resp/5.out"
+  herdr_cursor_midturn_plain > "$resp/6.out"
   herdr_submit_identity_prefix "$resp" codex
   fb=$(make_herdr_fakebin "$dir")
   out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" \
@@ -5396,10 +5386,9 @@ test_send_text_submit_never_idle_native_state_keeps_pending_without_a_transition
   # evidence about OUR message: the verdict must stay pending rather than
   # borrowing someone else's turn as proof of our delivery.
   printf '{"result":{"agent":{"agent_status":"blocked"}}}\n' > "$resp/2.out"
-  herdr_cursor_midturn_plain > "$resp/4.out"
-  herdr_cursor_midturn_ansi > "$resp/6.out"
-  herdr_cursor_midturn_ansi > "$resp/8.out"
-  printf '{"result":{"pane":{"scroll":{"viewport_rows":40}}}}\n' > "$resp/3.out"
+  herdr_cursor_midturn_plain > "$resp/3.out"
+  herdr_cursor_midturn_ansi > "$resp/5.out"
+  herdr_cursor_midturn_ansi > "$resp/7.out"
   herdr_submit_identity_prefix "$resp" codex
   fb=$(make_herdr_fakebin "$dir")
   out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" \
