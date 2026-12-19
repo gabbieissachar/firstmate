@@ -452,7 +452,7 @@ EXPECTED_LABEL=$(fm_worker_label_of_meta "$META")
 pane_readable() {  # <target>
   case "$TASK_BACKEND" in
     tmux) fm_backend_target_exists tmux "$1" ;;
-    *) fm_backend_target_exists "$TASK_BACKEND" "$1" "$EXPECTED_LABEL" ;;
+    *) fm_backend_current_capture "$TASK_BACKEND" "$1" 1 "$EXPECTED_LABEL" >/dev/null 2>&1 ;;
   esac
 }
 # crew_busy_verdict: the crew's semantic busy state from the one contract
