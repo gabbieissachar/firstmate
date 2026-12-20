@@ -13,7 +13,8 @@ set -u
 . "$(dirname "${BASH_SOURCE[0]}")/watch-triage-helpers.sh"
 
 TMP_ROOT=$(fm_test_tmproot fm-watch-stale-repeat)
-KEY=test_fm-done
+# The watcher keys every per-window marker by the shared endpoint key.
+KEY=$(watch_window_key test:fm-done)
 
 finished_worker_case() {  # <name> -> dir
   local name=$1 dir state

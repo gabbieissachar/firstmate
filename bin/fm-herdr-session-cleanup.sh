@@ -144,6 +144,12 @@ fm_herdr_cleanup_journal_matches() { # <title> <session> <home-real>
     id=${journal##*/}
     id=${id%"$FM_BACKEND_HERDR_PRESENTATION_JOURNAL_SUFFIX"}
     fm_task_id_creation_valid "$id" || continue
+    # The index pairs this journal with the title's token, so the full label
+    # can match only if the filename produces it too. Reject impossible
+    # filenames before reading the whole journal; keep checking every
+    # plausible alias (e.g. task and fm-task) on every scan.
+    expected=$(fm_backend_herdr_projection_workspace_label "$id" "$token")
+    [ "$expected" = "$title" ] || continue
     fm_backend_herdr_projection_journal_snapshot "$journal" "$id" || continue
     if [ "$FM_BACKEND_HERDR_JOURNAL_VERSION" = 2 ]; then
       journal_home=$(fm_backend_herdr_projection_home_identity \
@@ -410,6 +416,8 @@ fm_herdr_session_cleanup() {
     return 0
   }
   fm_herdr_cleanup_budget_init
+  # Every sweep builds its own journal index on its first lookup.
+  FM_HERDR_CLEANUP_TOKEN_INDEX_BUILT=0
   session=$(fm_backend_herdr_session)
   fm_herdr_cleanup_substage "listing workspaces in session $session"
   list=$(fm_backend_herdr_cli "$session" workspace list 2>/dev/null) || {

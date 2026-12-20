@@ -32,8 +32,10 @@ ack_stopped_cycle() {  # <state>
   generation=$(sed -n 's/^WAKE_ACK_REQUIRED:.*--ack-through [0-9][0-9]* --recovery-generation \([A-Za-z0-9._-][A-Za-z0-9._-]*\)$/\1/p' "$err")
   rm -f "$err"
   [ -n "$sequence" ] && [ -n "$generation" ] || return 1
+  # The acknowledgement ends its stdout with a WAKE_ACK marker line; a caller that
+  # builds a case inside $(...) must not read that line as part of its result.
   FM_STATE_OVERRIDE="$state" "$DRAIN" --ack-through "$sequence" \
-    --recovery-generation "$generation"
+    --recovery-generation "$generation" >/dev/null
 }
 
 # Common watcher knobs: tight poll/grace, no check or heartbeat cadence unless a
@@ -61,14 +63,15 @@ watch_bg() {  # <state> <fakebin> <out> [extra env assignments...]
 # (some poll's top), then waits for that one to advance (the next poll's top) -
 # and the whole cycle in between is what the caller's assertions describe.
 # That only holds while the beacon moves once per poll. A running watcher also
-# pulses it from inside a long cycle (FM_WATCH_BEACON_PULSE_SECS, default 10 s),
-# and on a loaded host a pulse inside the first cycle reads as the next poll's top,
+# checkpoints it from inside a long cycle (FM_WATCHER_CHECKPOINT_SECS, default 30 s),
+# and on a loaded host a checkpoint inside the first cycle reads as the next poll's top,
 # so the caller's assertions run before the window was ever evaluated. Suites that
-# source this file therefore launch their watchers with pulses off; the pulses
-# themselves are pinned in fm-watch-beacon-pulse.test.sh, which sets the interval
-# explicitly on every launch it asserts on.
+# source this file therefore launch their watchers with checkpoints off; the
+# checkpoints themselves are pinned in fm-watch-beacon-pulse.test.sh and
+# fm-watch-beacon-progress.test.sh, which set the interval explicitly on every
+# launch they assert on.
 # 0 if the watcher is still alive after a completed cycle, 1 if it exited.
-export FM_WATCH_BEACON_PULSE_SECS=${FM_WATCH_BEACON_PULSE_SECS:-3600}
+export FM_WATCHER_CHECKPOINT_SECS=${FM_WATCHER_CHECKPOINT_SECS:-3600}
 wait_poll_cycle() {  # <state> <pid> [limit-ticks]
   local state=$1 pid=$2 limit=${3:-300} beat first now i=0
   beat="$state/.last-watcher-beat"
@@ -267,7 +270,7 @@ wedge_threshold_fixture() {  # <name> <status-log> <status-age-secs> [<wedge-tim
   back=$(( $(date +%s) - age ))
   set_mtime "$back" "$statusf"
   printf '%s' "$(seen_sig "$statusf")" > "$state/.seen-wedge_status"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   printf '%s' "$(hash_text "$text")" > "$state/.hash-$key"
   printf '1\n' > "$state/.count-$key"
   # Already surfaced once, as it is after the supervision turn that handled the
@@ -296,6 +299,14 @@ run_hold() {  # <dir> <args...>
     FM_CONFIG_OVERRIDE="$dir/config" "$ROOT/bin/fm-captain-hold.sh" "$@" >/dev/null 2>&1
 }
 
+# reconcile writes the episode marker ("<episode> <nonce>") before it queues the
+# launch-failed row, and removes it when a later cycle finds the source owned.
+# The watcher only wakes for an episode whose marker still stands.
+open_launch_episode() {  # <state> <source-id> <episode> <nonce>
+  mkdir -p "$1/procevent"
+  printf '%s %s\n' "$3" "$4" > "$1/procevent/.$2.launch-failed"
+}
+
 # --- the away-posture record: captain-held items are never rechecked ----------
 # While state/.afk-contract exists (bin/fm-afk-contract.sh) nobody is there to
 # answer a captain-held item and the return brief lists it, so every stale path
@@ -318,4 +329,35 @@ write_away_record() {  # <state>
 archive_away_record() {  # <state>
   FM_HOME="$(dirname "$1")" FM_STATE_OVERRIDE="$1" "$ROOT/bin/fm-afk-contract.sh" archive >/dev/null 2>&1 \
     || fail "could not archive the away-posture record in $1"
+}
+
+# Wait up to <limit> 0.1s ticks while <pid> stays alive; 0 if still alive, 1 if it died.
+wait_live() {
+  local pid=$1 limit=${2:-30} i=0
+  while [ "$i" -lt "$limit" ]; do
+    kill -0 "$pid" 2>/dev/null || return 1
+    sleep 0.1
+    i=$((i + 1))
+  done
+  return 0
+}
+
+# Prime <file>'s .seen-* suppressor to its CURRENT signature, so the per-poll
+# no-verb signal scan (which watches every *.turn-ended for a size:mtime change)
+# treats a just-created or just-backdated turn-ended marker as already seen.
+# Busy-turn-age fixtures create/backdate turn-ended directly (there is no real
+# harness touching it), so without this the marker's own first sighting would
+# fire an unrelated "signal:" wake and mask the busy-turn-age assertion under
+# test. Call again after any further touch/set_mtime on the same file.
+prime_turnend_seen() {  # <file>
+  local f=$1 base
+  base=$(basename "$f" | tr '.' '_')
+  printf '%s' "$(seen_sig "$f")" > "$(dirname "$f")/.seen-$base"
+}
+
+record_pi_busy() {  # <state-dir> <id>
+  local state=$1 id=$2 gen
+  gen=$("$ROOT/bin/fm-busy-event.sh" arm "$state" "$id")
+  "$ROOT/bin/fm-busy-event.sh" apply "$state" "$id" busy --gen "$gen" \
+    --source pi-ext --event agent-start
 }

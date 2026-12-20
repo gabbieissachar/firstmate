@@ -16,7 +16,8 @@
 #       refuse with no tab opened and leave the lease in place, because returning
 #       it would stop or discard someone else's work
 #   (e) a failed base refresh on a clean slot returns the lease
-#   (f) a harness other than Claude keeps the pane-typed `treehouse get`
+#   (f) a harness other than Claude opens its tab in the project and takes
+#       Herdr's ordinary durable lease after it, from the same home-pinned pool
 #   (g) the worker's per-task settings carry the SessionStart hook that reports its
 #       own resume command to Herdr (bin/fm-claude-resume-report.sh), with the
 #       home's permission mode, and config/herdr-resume-report=off withdraws it
@@ -337,20 +338,22 @@ test_a_failed_base_refresh_on_a_clean_slot_returns_the_lease() {
   pass "lease-first: a failed base refresh on a clean slot returns the lease and opens no tab"
 }
 
-test_other_harnesses_keep_the_pane_typed_treehouse_get() {
+test_other_harnesses_lease_after_a_project_rooted_tab() {
   local rec id out status
   id='lease-first-codex'
   rec=$(make_case codex "$id" codex)
   read_case "$rec"
-  # The fake pane reports the worktree as its foreground folder once the typed
-  # `treehouse get` has run; the second typed command (the cd) then fails.
-  out=$(FM_FAKE_HERDR_MOVED_CWD="$SLOT_DIR" FM_FAKE_HERDR_FAIL_RUN_AT=2 run_spawn "$id")
+  # Another harness opens its tab in the project and only then takes Herdr's
+  # ordinary durable lease; the first typed command (the cd into the leased
+  # copy) then fails, which ends the spawn right after the lease.
+  out=$(FM_FAKE_HERDR_FAIL_RUN_AT=1 run_spawn "$id")
   status=$?
-  [ "$status" -ne 0 ] || fail "the spawn should stop at the failing second typed command: $out"
-  assert_not_contains "$(treehouse_log)" $'get\x1f--lease' "a Codex worker must not take the durable lease"
-  assert_contains "$(typed_log)" "treehouse get" "a Codex worker's treehouse get was not typed into its tab"
+  [ "$status" -ne 0 ] || fail "the spawn should stop at the failing first typed command: $out"
+  assert_contains "$(treehouse_log)" "root=$HOME_DIR/state"$'\x1f''get'$'\x1f''--lease'$'\x1f''--lease-holder'$'\x1f'"$id" \
+    "a Codex worker did not take the durable lease from this home's own pool"
+  assert_not_contains "$(typed_log)" "treehouse get" "a treehouse get was typed into a Codex worker's tab"
   assert_contains "$(herdr_log)" $'--cwd\x1f'"$PROJECT_DIR"$'\x1f' "a Codex worker's tab should still open in the project"
-  pass "lease-first: a harness other than Claude keeps the pane-typed treehouse get and a project-rooted tab"
+  pass "lease-first: a harness other than Claude opens its tab in the project, then takes the durable lease from this home's pool"
 }
 
 # The settings file the successful spawn left in the leased worktree.
@@ -403,7 +406,7 @@ test_pool_full_refuses_with_its_own_message_and_opens_no_tab
 test_a_slot_a_running_task_claims_keeps_its_lease_and_opens_no_tab
 test_a_slot_with_uncommitted_work_keeps_its_lease_and_opens_no_tab
 test_a_failed_base_refresh_on_a_clean_slot_returns_the_lease
-test_other_harnesses_keep_the_pane_typed_treehouse_get
+test_other_harnesses_lease_after_a_project_rooted_tab
 test_the_worker_reports_its_own_resume_command_to_herdr
 test_an_auto_mode_home_reports_auto_and_the_hook_can_be_withdrawn
 

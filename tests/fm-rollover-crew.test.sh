@@ -241,7 +241,7 @@ case "${1:-}" in
           cat "$D/becomes" > "$D/command.$target"
           successor_starts
           ;;
-        ': Firstmate instruction waiting: '*)
+        ': Firstmate instruction waiting:'*)
           printf 'doorbell\n' >> "$D/rings"
           # A worker that is mid-turn leaves the doorbell unread until the case
           # ends its turn (defer-read back to 0, then a doorbell again).

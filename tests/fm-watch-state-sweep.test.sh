@@ -16,6 +16,8 @@ set -u
 
 TMP_ROOT=$(fm_test_tmproot fm-watch-state-sweep)
 DAY=86400
+# The sweep compares each marker against the shared endpoint key of the recorded windows.
+LIVE_KEY=$(watch_window_key test:fm-live)
 
 age_path() {  # <path> <seconds>: set the mtime that many seconds into the past
   set_mtime "$(( $(date +%s) - $2 ))" "$1"
@@ -33,7 +35,7 @@ sweep_case() {  # <name>
   # Per-window markers: a live window's (old but kept), an orphan's (old, gone),
   # an orphan's that is still young (kept), across the prefixes where one starts
   # with another.
-  for live in .hash-test_fm-live .stale-since-test_fm-live .stale-status-test_fm-live .paused-test_fm-live .pause-verdict-test_fm-live; do
+  for live in .hash-$LIVE_KEY .stale-since-$LIVE_KEY .stale-status-$LIVE_KEY .paused-$LIVE_KEY .pause-verdict-$LIVE_KEY; do
     : > "$state/$live"; age_path "$state/$live" $((2 * DAY))
   done
   for live in .hash-gone_fm-x .count-gone_fm-x .stale-gone_fm-x .stale-since-gone_fm-x .stale-status-gone_fm-x \
@@ -100,7 +102,7 @@ test_the_sweep_removes_only_what_is_dead() {
   assert_present "$state/.meta-live.lock" "a live lock must stay"
   assert_present "$state/.meta-alive.lock.owner.CCCCCC" "an unlinked owner directory with a live pid must stay"
   assert_present "$state/.meta-young.lock.owner.DDDDDD" "a young owner directory a process may be staging must stay"
-  for name in .hash-test_fm-live .stale-since-test_fm-live .stale-status-test_fm-live .paused-test_fm-live .pause-verdict-test_fm-live; do
+  for name in .hash-$LIVE_KEY .stale-since-$LIVE_KEY .stale-status-$LIVE_KEY .paused-$LIVE_KEY .pause-verdict-$LIVE_KEY; do
     assert_present "$state/$name" "a live window's marker must stay however old"
   done
   for name in .hash-gone_fm-x .count-gone_fm-x .stale-gone_fm-x .stale-since-gone_fm-x .stale-status-gone_fm-x \
@@ -147,7 +149,7 @@ test_a_new_watcher_sweeps_on_its_first_iteration() {
   assert_present "$state/.last-state-sweep" "the watcher never ran its sweep"
   assert_gone "$state/.meta-leak.lock.owner.AAAAAA" "the watcher's sweep must remove a leaked owner directory"
   assert_gone "$state/.hash-gone_fm-x" "the watcher's sweep must remove an orphaned marker"
-  assert_present "$state/.hash-test_fm-live" "the watcher's sweep must keep a live window's marker"
+  assert_present "$state/.hash-$LIVE_KEY" "the watcher's sweep must keep a live window's marker"
   assert_present "$state/.meta-live.lock.owner.BBBBBB" "the watcher's sweep must keep a live lock owner"
   stop_alive "$dir"
   pass "a new watcher sweeps leaked state on its first iteration and keeps live state"
