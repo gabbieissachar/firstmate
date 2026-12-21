@@ -1049,7 +1049,7 @@ test_two_rolls_that_do_not_shrink_trip_the_breaker() {
   rollover "$dir" check "$id" >/dev/null || fail "the session should be eligible again after a reset"
   out=$(rollover "$dir" reset "$id"); rc=$?
   expect_code 0 "$rc" "a second reset should be harmless"
-  assert_contains "$out" "no breaker is set for $id" "reset with no breaker must say so"
+  assert_contains "$out" "no breaker or retry clock is set for $id" "reset with no breaker must say so"
   out=$(rollover "$dir" reset 'bad/id'); rc=$?
   expect_code 2 "$rc" "reset must refuse a malformed id"
   pass "two rolls that end above half the old size trip the breaker, which stops the session and tells firstmate until reset clears it"
