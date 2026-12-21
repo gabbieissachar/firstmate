@@ -2561,6 +2561,13 @@ test_claude_task_settings_file_carries_the_launch_setup() {
     and (.hooks.Stop[0].hooks | map(select(.asyncRewake == true))[0].command | startswith("FM_TASK_INBOX=\u0027" + $inbox + "\u0027 bash "))
     and (.hooks.PreToolUse[0].matcher == "SendMessage") and (.hooks.UserPromptSubmit | length == 1) and (.statusLine.type == "command")' \
     "$settings" >/dev/null || fail "settings hooks do not match the per-task wiring with the inbox baked into the waker: $(jq -c .hooks "$settings")"
+  # A worker held in one long turn never reaches the Stop waiter, so it also
+  # carries the mid-turn inbox step for every tool, with its inbox baked in.
+  jq -e --arg inbox "$state_real/$id.inbox" '
+    (.hooks.PreToolUse | length == 2) and (.hooks.PreToolUse[1].matcher == "*")
+    and (.hooks.PreToolUse[1].hooks | length == 1)
+    and (.hooks.PreToolUse[1].hooks[0].command | startswith("FM_TASK_INBOX=\u0027" + $inbox + "\u0027 bash ") and contains("/bin/fm-task-inbox-pretool.sh"))' \
+    "$settings" >/dev/null || fail "settings carry no mid-turn inbox step with the inbox baked in: $(jq -c .hooks.PreToolUse "$settings")"
   pass "a claude ship worker's settings file carries the launch environment, folders, policy keys, and an inbox-aware waker"
 }
 

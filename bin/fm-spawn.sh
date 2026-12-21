@@ -7606,7 +7606,17 @@ CLAUDE_TASK_HOOKS_JSON=
       stop_entry="\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$j_stop\"},$gauge_stop_hook,$inbox_wake_hook]}],"
     fi
     j_sendmessage=$(json_escape "$(shell_quote "$FM_ROOT/bin/fm-sendmessage-guard.sh") --claude")
-    sendmessage_entry="\"PreToolUse\":[{\"matcher\":\"SendMessage\",\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sendmessage\"}]}],"
+    # A ship or scout worker also carries the mid-turn inbox step
+    # (bin/fm-task-inbox-pretool.sh owns why): a worker held in one long turn
+    # never reaches the Stop waiter above, so a context-rollover request is
+    # surfaced at its next tool call. Its inbox is baked into the command, like
+    # the waiter's, for a session resumed without the launch environment.
+    pretool_inbox=
+    if [ "$KIND" != secondmate ]; then
+      j_inbox_pretool=$(json_escape "FM_TASK_INBOX=$(shell_quote "$STATE_REAL/$ID.inbox") bash $(shell_quote "$FM_ROOT/bin/fm-task-inbox-pretool.sh")")
+      pretool_inbox=",{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"$j_inbox_pretool\",\"timeout\":10}]}"
+    fi
+    sendmessage_entry="\"PreToolUse\":[{\"matcher\":\"SendMessage\",\"hooks\":[{\"type\":\"command\",\"command\":\"$j_sendmessage\"}]}${pretool_inbox}],"
     # The typing detector (bin/fm-captain-typed.sh) rides the same event as a
     # second command. It reads the submitted prompt from the hook's stdin, only
     # ever touches state/<id>.captain-typed, and prints nothing, because a

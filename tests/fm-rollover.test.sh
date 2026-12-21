@@ -26,9 +26,10 @@
 #      one audit record and one captain notice, including a successor that
 #      misquotes its memory.
 #      A background task does not block: its count is allowed, an unknown one is
-#      not, and the request asks the mate to stop its tasks and list each under
-#      "## Restart list"; the gate needs that list, a 0 count after the answer,
-#      and a Stop record written since the answer.
+#      not, and the request asks the mate to stop the tasks it can and list each
+#      under "## Restart list"; the gate needs that list, a Stop record written
+#      since the answer, and an entry for every task that record counts as still
+#      running.
 #   5. The session-start digest's first line names a pending pointer document
 #      and tells the successor to start its restart list again.
 #   6. The worker note shape does not touch a second mate: its pointer document
@@ -413,9 +414,11 @@ test_background_tasks_no_longer_block_eligibility() {
   set_gauge "$dir" 40 1000000 400000 2
   out=$(rollover "$dir" check sm1); rc=$?
   expect_code 0 "$rc" "a known background-task count must not make a session ineligible"$'\n'"$out"
-  assert_contains "$out" 'it has 2 background tasks it would be asked to stop and list under "## Restart list"' \
+  assert_contains "$out" 'it has 2 background tasks it would be asked to stop or list under "## Restart list"' \
     "the verdict must say how many tasks it would be asked to stop"
-  # An unknown count, with no Stop record at all, still fails.
+  # An unknown count, with no Stop record at all, still fails for a second mate
+  # (a worker held in one long turn is the case that is let through; a mate must
+  # read idle, so it always has one).
   rm -f "$dir/home/state/ctx/old-session-1.stop.json"
   expect_refusal "$dir" "background-task count is unknown" "a session with no Stop record must not roll"
   pass "a known background-task count is eligible and an unknown one is not"
@@ -591,8 +594,9 @@ test_live_roll_asks_waits_restarts_and_verifies() {
   pass "live: asks for the pointer document and the whole stow, waits for the answer, restarts, and verifies the successor"
 }
 
-# A session with background tasks is asked to stop and list them; the gate then
-# needs the list, and a count of 0 from a Stop record written since the answer.
+# A session with background tasks is asked to stop what it can and list them; the
+# gate then needs a list with at least as many entries as the count when it was
+# asked.
 test_background_tasks_need_a_restart_list_at_the_gate() {
   local dir request handoff
   dir=$(new_case list-ok)
@@ -605,7 +609,10 @@ test_background_tasks_need_a_restart_list_at_the_gate() {
     "the request must ask for the restart list"
   assert_contains "$request" 'or "not needed: <why>"' "the request must allow a not-needed entry"
   assert_contains "$request" "Your context gauge shows 2 running, so list at least 2 entries." "the request must name the count"
-  assert_contains "$request" "3. Stop every background task and monitor you started, then reply" "the second-mate request must tell the mate to stop them"
+  assert_contains "$request" "3. Stop the background tasks and monitors you can stop without losing work (any still running when you reply ends with the restart, so it must be on the restart list), then reply" \
+    "the second-mate request must tell the mate to stop what it can and list the rest"
+  assert_contains "$request" "any still running when you answer ends with the restart, so each of those needs an entry" \
+    "the restart-list paragraph must say a running task needs an entry"
   assert_equals 2 "$(cat "$dir/home/state/rollover/sm1.bg")" "the count must be recorded with the attempt"
   assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "a full list and a fresh 0 must pass the gate"
   handoff=$(sed -n 's/.*handoff=\([^ ]*\).*/\1/p' "$dir/home/state/rollover/audit.log")
@@ -639,17 +646,29 @@ test_background_tasks_need_a_restart_list_at_the_gate() {
   pass "a session with background tasks owes a restart list with at least that many entries, and none otherwise"
 }
 
-test_gate_needs_a_fresh_zero_after_the_answer() {
+test_gate_lets_running_tasks_ride_on_the_list_and_needs_a_fresh_record() {
   local dir
+  # A task still running when the mate answers ends with the restart, so a list
+  # with an entry for it passes.
   dir=$(new_case still-running)
   set_gauge "$dir" 40 1000000 400000 1
   printf '1' > "$dir/fake/restart-entries"
   printf '1' > "$dir/fake/bg-after"
   : > "$dir/home/config/rollover-live"
   rollover "$dir" roll sm1 >/dev/null
-  assert_no_grep '/exit' "$dir/fake/literal" "a mate still running a background task was restarted"
-  assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a task still running after the answer must hold the restart"
-  assert_grep "its background tasks are '1' after its answer" "$dir/home/state/rollover/audit.log" "the held reason must name the count"
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" \
+    "a task still running after the answer must not hold a roll whose list covers it"
+
+  dir=$(new_case running-unlisted)
+  set_gauge "$dir" 40 1000000 400000 1
+  printf '1' > "$dir/fake/restart-entries"
+  printf '2' > "$dir/fake/bg-after"
+  : > "$dir/home/config/rollover-live"
+  rollover "$dir" roll sm1 >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a mate with a running task and no list entry for it was restarted"
+  assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a running task with no list entry must hold the restart"
+  assert_grep '2 background tasks were still running when it answered, and its pointer document has 1 entries under "## Restart list"' \
+    "$dir/home/state/rollover/audit.log" "the held reason must name the shortfall"
 
   # The mate's Stop record from before its answer reads 0, but it is stale.
   dir=$(new_case stale-stop)
@@ -659,7 +678,7 @@ test_gate_needs_a_fresh_zero_after_the_answer() {
   assert_no_grep '/exit' "$dir/fake/literal" "a stale Stop record let the mate be restarted"
   assert_grep "no gauge Stop record since its answer, so its background-task count is not current" \
     "$dir/home/state/rollover/audit.log" "a Stop record older than the answer must hold the restart"
-  pass "the gate refuses a background task still running and a Stop record older than the answer"
+  pass "the gate lets a running task ride on the restart list, refuses one with no entry, and refuses a Stop record older than the answer"
 }
 
 test_live_roll_reports_a_misquoting_successor() {
@@ -718,7 +737,7 @@ test_blocked_answer_is_held
 test_dirty_home_must_be_named
 test_live_roll_asks_waits_restarts_and_verifies
 test_background_tasks_need_a_restart_list_at_the_gate
-test_gate_needs_a_fresh_zero_after_the_answer
+test_gate_lets_running_tasks_ride_on_the_list_and_needs_a_fresh_record
 test_live_roll_reports_a_misquoting_successor
 test_digest_first_line_names_pending_handoff
 

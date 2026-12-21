@@ -27,7 +27,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-secondmate-restart-lib.sh` | Shared second-mate restart capability and persistence-request contract |
 | `fm-review-only.sh`      | Switch the review-only posture on or off and print the review of open and held items; `fm-review-only-lib.sh` owns the posture predicate |
 | `fm-ctx-gauge.sh`        | Record each Claude session's context usage from its status line and Stop hook, and report it per session |
-| `fm-rollover.sh`         | Judge Claude second mates, crewmates, scouts, and the primary for an automatic context rollover and run one: persist, then restart a mate or worker or clear the primary, and check the successor; a worker's note has fixed headings, a facts block and wrapper read by code, and one rollover note kept in its brief; `reset <id>` clears a stopped session's breaker |
+| `fm-rollover.sh`         | Judge Claude second mates, crewmates, scouts, and the primary for an automatic context rollover and run one: persist, then restart a mate or worker or clear the primary, and check the successor; a worker's note has fixed headings, a facts block and wrapper read by code, and one rollover note kept in its brief; `reset <id>` clears a stopped session's breaker and retry clock, and `report` lists each session over its threshold with its blocker, since when, and its next try |
 | `fm-primary-control.sh`  | Control plane for the primary's context rollover: its pane and session record, busy-state hook, request and answer, compaction checks, and the one verified `/clear` |
 | `fm-on.sh`               | Execute one tracked Firstmate command in a configured remote secondmate home, using its job worker except for the doctor bootstrap |
 | `fm-remote-job-lib.sh`   | Shared bounded remote job queue, worker readiness, LaunchAgent contract, and filesystem-composed PATH |
@@ -115,6 +115,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-review-diff.sh`      | Review a crewmate branch or resolved PR head against the authoritative base          |
 | `fm-marker-lib.sh`       | Compatibility entry point for the from-firstmate carrier owned by `fm-operational-input.sh` |
 | `fm-task-inbox-lib.sh`   | Single owner of durable steering-inbox records, acknowledgement, doorbells, and the delivery-attempt ladder |
+| `fm-task-inbox-pretool.sh` | Claude `PreToolUse` step for a crewmate or scout: surfaces a waiting context-rollover request, once, at the worker's next tool call, so a worker held in one long turn still reads it |
 | `fm-task-inbox-ack.sh`   | Validating acknowledgement a hook-woken Claude worker runs for one inbox record (a record number, filed into `handled/`); the spawner allow-lists exactly this command |
 | `fm-pending-reply-lib.sh` | Parent-owned secondmate pending-reply expectations, recovery, and keyed escalation lifecycle |
 | `fm-secondmate-report.sh` | Optional helper that resolves the parent channel itself and appends a correlated status or document-pointer report, with opt-in child results ([configuration](configuration.md#correlated-reply-child-state-configreply-child-state)) |

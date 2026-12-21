@@ -393,7 +393,7 @@ family_for_basename() {
     fm-bearings-board-lavish-live-e2e.test.sh|\
     fm-claude-stop-autoarm-live-e2e.test.sh|\
     fm-claude-resume-rearm-live-e2e.test.sh|fm-who-presence-live-e2e.test.sh|\
-    fm-session-hook-live-e2e.test.sh|\
+    fm-session-hook-live-e2e.test.sh|fm-task-inbox-pretool-live-e2e.test.sh|\
     fm-cmux-claude-composer-live-e2e.test.sh|\
     fm-composer-matrix-live-e2e.test.sh|\
     fm-composer-codex-idle-live-e2e.test.sh|\

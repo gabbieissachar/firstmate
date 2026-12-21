@@ -275,6 +275,9 @@ test_spawn_wires_gauge_for_crewmate_and_secondmate() {
   jq -e '(.hooks.Stop | length) == 1 and (.hooks.Stop[0].hooks | length) == 2 and .hooks.Stop[0].hooks[0].async == true and .hooks.Stop[0].hooks[1].asyncRewake == true' \
     "$settings" >/dev/null || fail "secondmate settings must carry the gauge and task-inbox rewake Stop steps: $(cat "$settings")"
   assert_ack_rule_covers_waiter "$settings" sm-gauge "$state"
+  # A second mate rolls only idle, so it gets no mid-turn inbox step.
+  jq -e '.hooks.PreToolUse | length == 1 and .[0].matcher == "SendMessage"' "$settings" >/dev/null \
+    || fail "a secondmate must not carry the worker's mid-turn inbox step: $(jq -c .hooks.PreToolUse "$settings")"
   cmd=$(jq -r '.statusLine.command' "$settings")
   printf '%s' "$STATUS_FULL" | sh -c "$cmd" >/dev/null
   assert_present "$state/ctx/sess-a.json" "secondmate statusLine did not record into the parent home"

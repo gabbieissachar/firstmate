@@ -346,6 +346,7 @@ tests/fm-t3-mcp.test.sh	27453
 tests/fm-tangle-guard.test.sh	10361
 tests/fm-task-created.test.sh	7546
 tests/fm-task-delivery.test.sh	58740
+tests/fm-task-inbox-pretool-live-e2e.test.sh	50
 tests/fm-task-inbox-wake.test.sh	7403
 tests/fm-task-inbox.test.sh	80253
 tests/fm-tasks-axi.test.sh	2999

@@ -12,10 +12,11 @@
 #      open decision, the worker analog of an owed reply (an unhandled steering
 #      message), host load, the minimum interval and daily cap, the threshold
 #      and the restart-floor guard, and no gauge record. A background task does
-#      not block: its count is allowed, an unknown one is not, and a roll asks
-#      the worker to stop its tasks and list each under "## Restart list" in its
-#      note; the gate needs that list, a 0 count after the answer, and a Stop
-#      record written since the answer.
+#      not block: its count is allowed, an unknown one is allowed too (a worker
+#      held in one long turn has no Stop record), and a roll asks the worker to
+#      stop the tasks it can and list each under "## Restart list" in its note;
+#      the gate needs that list, a Stop record written since the answer, and an
+#      entry for every task that record counts as still running.
 #   3. The worker-specific refusals: a ship mid-pipeline, a worker whose task is
 #      over, and, at the gate, a scout whose report is unwritten (it is told
 #      the roll is off, so it does not sit waiting).
@@ -467,12 +468,16 @@ test_background_tasks_no_longer_block_eligibility() {
   set_gauge "$dir" 40 1000000 400000 2
   out=$(rollover "$dir" check "$id"); rc=$?
   expect_code 0 "$rc" "a known background-task count must not make a worker ineligible"$'\n'"$out"
-  assert_contains "$out" 'it has 2 background tasks it would be asked to stop and list under "## Restart list"' \
+  assert_contains "$out" 'it has 2 background tasks it would be asked to stop or list under "## Restart list"' \
     "the verdict must say how many tasks it would be asked to stop"
-  # An unknown count, with no Stop record at all, still fails.
+  # No Stop record at all is a worker held in one long turn: still eligible, its
+  # count unknown until it answers (the gate then reads it from a Stop record).
   rm -f "$dir/home/state/ctx/old-w-1.stop.json"
-  expect_refusal "$dir" "background-task count is unknown" "a worker with no Stop record must not roll"
-  pass "a known background-task count is eligible and an unknown one is not"
+  out=$(rollover "$dir" check "$id"); rc=$?
+  expect_code 0 "$rc" "a worker with no Stop record must still be asked"$'\n'"$out"
+  assert_contains "$out" "its background-task count is unknown (it has not ended a turn, so there is no gauge Stop record)" \
+    "the verdict must say the count is unknown and why"
+  pass "a known background-task count is eligible, and so is an unknown one for a worker held in one long turn"
 }
 
 # --- 3. worker-specific refusals ---------------------------------------------------
@@ -588,7 +593,7 @@ test_no_answer_means_no_restart() {
   pass "without the answer nothing is restarted, the worker is told the request is withdrawn, and the notice hands it to stuck recovery"
 }
 
-test_blocked_declined_and_unnamed_dirty_are_held() {
+test_blocked_and_declined_are_held_and_an_unnamed_path_is_not() {
   local dir id request
   dir=$(new_case blocked)
   id=$(cat "$dir/id")
@@ -614,15 +619,19 @@ test_blocked_declined_and_unnamed_dirty_are_held() {
   printf 'draft\n' > "$dir/wt/notes.txt"
   : > "$dir/home/config/rollover-crew-live"
   rollover "$dir" roll "$id" >/dev/null
+  # The code lists the uncommitted paths for the successor, so a note that omits
+  # one is not held: the request says so, and the facts block carries the path.
   request=$(cat "$dir/home/state/$id.inbox/handled/001.msg")
-  assert_contains "$request" 'name each of these paths and why it stays uncommitted: notes.txt' \
-    "the request must list the uncommitted paths"
-  assert_grep "its note does not name the uncommitted path notes.txt" "$dir/home/state/rollover/audit.log" \
-    "the held reason must name the unnamed path"
-  for dir in "$TMP_ROOT/blocked" "$TMP_ROOT/decline" "$TMP_ROOT/dirty"; do
+  assert_contains "$request" 'Your local copy has uncommitted changes (notes.txt). Firstmate lists their paths for your successor in the facts block, so do not copy the paths.' \
+    "the request must show the uncommitted paths and say firstmate lists them"
+  assert_contains "$request" 'say why they stay uncommitted' "the request must ask only for why they stay uncommitted"
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "a note that names no uncommitted path must not hold the roll"
+  assert_contains "$(cat "$dir/home/data/$id/brief.md")" "    ?? notes.txt" "the successor's instructions must list the path from the facts block"
+  assert_present "$dir/wt/notes.txt" "the relaunch lost an uncommitted change"
+  for dir in "$TMP_ROOT/blocked" "$TMP_ROOT/decline"; do
     assert_no_grep '/exit' "$dir/fake/literal" "a held worker was stopped ($dir)"
   done
-  pass "a blocked answer, a decline, and an unnamed dirty worktree hold the roll with the worker running"
+  pass "a blocked answer and a decline hold the roll with the worker running, and a note that omits an uncommitted path does not"
 }
 
 test_refused_relaunch_calls_the_roll_off() {
@@ -644,9 +653,9 @@ test_refused_relaunch_calls_the_roll_off() {
   pass "a relaunch refused before the agent stopped is reported, and the waiting worker is told the roll is off"
 }
 
-# A worker with background tasks is asked to stop and list them; the gate then
-# needs the list in its note, and a count of 0 from a Stop record written since
-# its answer.
+# A worker with background tasks is asked to stop what it can and list them; the
+# gate then needs a list in its note with at least as many entries as the count
+# when it was asked.
 test_background_tasks_need_a_restart_list_at_the_gate() {
   local dir id request brief
   dir=$(new_case list-ok)
@@ -660,8 +669,10 @@ test_background_tasks_need_a_restart_list_at_the_gate() {
     "the request must ask for the restart list"
   assert_contains "$request" 'or "not needed: <why>"' "the request must allow a not-needed entry"
   assert_contains "$request" "Your context gauge shows 2 running, so list at least 2 entries." "the request must name the count"
-  assert_contains "$request" "Then stop every background task and monitor you started, and append this one status line" \
-    "the request must tell the worker to stop them before it answers"
+  assert_contains "$request" "Then stop the background tasks and monitors you can stop without losing work (any still running when you answer ends with the restart, so it must be on your restart list), and append this one status line" \
+    "the request must tell the worker to stop what it can and list the rest before it answers"
+  assert_contains "$request" "any still running when you answer ends with the restart, so each of those needs an entry" \
+    "the restart-list paragraph must say a running task needs an entry"
   assert_contains "$request" "Start each entry below again first, then continue." "the request must put the successor's instruction in the note"
   assert_equals 2 "$(cat "$dir/home/state/rollover/$id.bg")" "the count must be recorded with the attempt"
   assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "a full list and a fresh 0 must pass the gate"
@@ -701,8 +712,10 @@ test_background_tasks_need_a_restart_list_at_the_gate() {
   pass "a worker with background tasks owes a restart list with at least that many entries, and none otherwise"
 }
 
-test_gate_needs_a_fresh_zero_after_the_answer() {
-  local dir id
+test_gate_lets_running_tasks_ride_on_the_list_and_needs_a_fresh_record() {
+  local dir id facts
+  # A task still running when the worker answers ends with the restart, so the
+  # gate accepts it when the restart list has an entry for it.
   dir=$(new_case still-running)
   id=$(cat "$dir/id")
   set_gauge "$dir" 40 1000000 400000 1
@@ -710,9 +723,26 @@ test_gate_needs_a_fresh_zero_after_the_answer() {
   printf '1' > "$dir/fake/bg-after"
   printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
   rollover "$dir" roll "$id" >/dev/null
-  assert_no_grep '/exit' "$dir/fake/literal" "a worker still running a background task was restarted"
-  assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a task still running after the answer must hold the restart"
-  assert_grep "its background tasks are '1' after its answer" "$dir/home/state/rollover/audit.log" "the held reason must name the count"
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" \
+    "a task still running after the answer must not hold a roll whose list covers it"
+  facts=$(cat "$(find "$dir/home/data/$id/handoffs" -maxdepth 1 -name '*.final.md' | head -1)")
+  assert_contains "$facts" "Background tasks: 1 when asked, 1 still running when it answered (they ended with the restart" \
+    "the facts must say what was still running when the worker answered"
+
+  # Two running when it answers but one entry: held, naming the shortfall.
+  dir=$(new_case running-unlisted)
+  id=$(cat "$dir/id")
+  set_gauge "$dir" 40 1000000 400000 1
+  printf '1' > "$dir/fake/restart-entries"
+  printf '2' > "$dir/fake/bg-after"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a worker with a running task and no list entry for it was restarted"
+  assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a running task with no list entry must hold the restart"
+  assert_grep '2 background tasks were still running when it answered, and its note has 1 entries under "## Restart list"' \
+    "$dir/home/state/rollover/audit.log" "the held reason must name the shortfall"
+  assert_grep "Context rollover called off: 2 background tasks were still running" "$dir/fake/called-off" \
+    "a worker that stopped for the roll must be told it is off"
 
   # The worker's Stop record from before its answer reads 0, but it is stale.
   dir=$(new_case stale-stop)
@@ -723,7 +753,41 @@ test_gate_needs_a_fresh_zero_after_the_answer() {
   assert_no_grep '/exit' "$dir/fake/literal" "a stale Stop record let the worker be restarted"
   assert_grep "no gauge Stop record since its answer, so its background-task count is not current" \
     "$dir/home/state/rollover/audit.log" "a Stop record older than the answer must hold the restart"
-  pass "the gate refuses a background task still running and a Stop record older than the answer"
+  pass "the gate lets a running task ride on the restart list, refuses one with no entry, and refuses a Stop record older than the answer"
+}
+
+# A worker held in one long turn has no Stop record, so its count is unknown when
+# it is asked. It is asked anyway, the request says every task must be listed,
+# and the gate reads the count from the Stop record its turn end writes.
+test_a_worker_with_no_stop_record_is_asked_and_the_gate_reads_the_count_after_its_answer() {
+  local dir id request
+  dir=$(new_case no-stop)
+  id=$(cat "$dir/id")
+  rm -f "$dir/home/state/ctx/old-w-1.stop.json"
+  printf '1' > "$dir/fake/restart-entries"
+  printf '1' > "$dir/fake/bg-after"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  request=$(cat "$dir/home/state/$id.inbox/handled/001.msg")
+  assert_contains "$request" "Your context gauge has no count yet, so list every one you started." \
+    "a request sent with no count must say the worker has to list every task"
+  assert_equals - "$(cat "$dir/home/state/rollover/$id.bg")" "an unknown count must be recorded as unknown, never as 0"
+  assert_grep "an unknown number of background tasks" "$dir/home/state/rollover/log" "the roll line must say the count was unknown"
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" \
+    "the Stop record written at its answer must satisfy the gate"
+  assert_contains "$(cat "$(find "$dir/home/data/$id/handoffs" -maxdepth 1 -name '*.final.md' | head -1)")" \
+    "Background tasks: unknown when asked, 1 still running when it answered" "the facts must say the count was unknown when asked"
+
+  # Never answered with a Stop record: the gate waits for one and then holds.
+  dir=$(new_case no-stop-held)
+  id=$(cat "$dir/id")
+  rm -f "$dir/home/state/ctx/old-w-1.stop.json"
+  : > "$dir/fake/stale-stop"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_no_grep '/exit' "$dir/fake/literal" "a worker with no Stop record after its answer was restarted"
+  assert_grep "no gauge Stop record since its answer" "$dir/home/state/rollover/audit.log" "the gate must hold when no Stop record follows the answer"
+  pass "a worker with no Stop record is asked and listed, restarts on the count its turn end records, and is held when none arrives"
 }
 
 test_live_roll_relaunches_with_the_note() {
@@ -1369,13 +1433,15 @@ test_the_successor_reads_the_wrapper_the_facts_and_the_note() {
     "the facts must name the replaced session, its size, and its log"
   assert_contains "$facts" "- local copy $wt: branch task-$id at $head12, 1 ahead of and 1 behind main." \
     "the facts must give the branch, the head, and ahead and behind the base"
-  assert_contains "$facts" "- uncommitted paths: notes.txt." "the facts must list the uncommitted paths"
+  assert_contains "$facts" "- uncommitted paths (1, git status --porcelain read now; the note says why they are uncommitted):" \
+    "the facts must say how the uncommitted paths were read"
+  assert_contains "$facts" "    ?? notes.txt" "the facts must list the uncommitted paths with their git status"
   assert_contains "$facts" "- task state: state: " "the facts must carry the task state"
   assert_contains "$facts" "- last status lines" "the facts must carry the last status lines"
   assert_contains "$facts" "    working [at=" "the status lines must be indented under their label"
   assert_contains "$facts" "reproduced the crash" "the facts must carry the worker's own earlier status line"
   assert_contains "$facts" "    paused [corr=" "the facts must carry the roll's own answer as the newest line"
-  assert_contains "$facts" "- steering messages not yet handled: 0. Background tasks: 2 when asked, now 0 (stopped for the restart)." \
+  assert_contains "$facts" "- steering messages not yet handled: 0. Background tasks: 2 when asked, 0 still running when it answered (they ended with the restart" \
     "the facts must carry the inbox count and the background tasks"
   # Wrapper, then facts, then the writer's note, which is carried unchanged to the end.
   want=$(cat "$note")
@@ -1390,7 +1456,7 @@ test_the_successor_reads_the_wrapper_the_facts_and_the_note() {
   assert_equals 1 "$(grep -c '^<!-- fm-rollover-note:begin -->$' "$dir/home/data/$id/brief.md")" "the brief must hold one begin marker"
   assert_equals 1 "$(grep -c '^<!-- fm-rollover-note:end -->$' "$dir/home/data/$id/brief.md")" "the brief must hold one end marker"
   assert_contains "$brief" "**You are the successor of this task's previous session.**" "the wrapper must reach the instructions"
-  assert_contains "$brief" "- uncommitted paths: notes.txt." "the facts must reach the instructions"
+  assert_contains "$brief" "    ?? notes.txt" "the facts must reach the instructions"
   assert_contains "$brief" "## Constraints" "the writer's note must reach the instructions"
   assert_equals "$(wc -c < "$note" | tr -d ' ')" "$(audit_field "$dir" note_bytes)" "the audit must carry the writer's note size, not the final file's"
   assert_equals first "$(audit_field "$dir" note)" "the audit must say how the note was asked for"
@@ -1493,6 +1559,264 @@ LOG
   pass "the audit record carries errs, rederive and chain_reads from the successor's first ten turns, and a dash when they cannot be read"
 }
 
+# --- 10. the retry clock, the urgent load bound, the stale gauge, the report ---------
+
+# An attempt that ended held or unanswered has its own, shorter retry clock with
+# a back-off and a cap, measured from the end of that attempt; the long minimum
+# interval is kept for a roll that restarted.
+test_a_held_attempt_has_its_own_retry_clock_with_a_back_off() {
+  local dir id att out
+  ago() { printf '%s' "$(( $(date +%s) - $1 ))"; }
+  dir=$(new_case retry)
+  id=$(cat "$dir/id")
+  printf 'decline' > "$dir/fake/answer-mode"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a decline must hold the roll"
+  set -- $(cat "$dir/home/state/rollover/$id.retry")
+  att=$2
+  assert_equals 1 "$3" "the first held attempt in a row must record a count of 1"
+  assert_equals "$att" "$(tail -n 1 "$dir/home/state/rollover/$id.attempts")" "the retry record must name the attempt it describes"
+  out=$(rollover "$dir" check "$id")
+  assert_contains "$out" "its last attempt ended without a restart" "a held attempt must read as the retry clock"
+  assert_contains "$out" "(1 in a row)" "the verdict must count the attempts in a row"
+  assert_contains "$out" "retry clock holds it 600s from the end of that attempt (back-off 600s, doubled per repeat, capped at 3600s)" \
+    "the verdict must say what each number is"
+  assert_not_contains "$out" "minimum interval" "a held attempt must not wait out the long interval"
+
+  # 601 s after the attempt ended it is due again, though the 7200 s interval is not.
+  printf '%s %s 1\n' "$(ago 601)" "$att" > "$dir/home/state/rollover/$id.retry"
+  rollover "$dir" check "$id" >/dev/null || fail "a held attempt must be tried again 600 s after it ended"
+  # The second failure in a row waits twice as long, the next four times.
+  printf '%s %s 2\n' "$(ago 601)" "$att" > "$dir/home/state/rollover/$id.retry"
+  expect_refusal "$dir" "holds it 1200s from the end of that attempt" "the second failure in a row must wait 1200 s"
+  printf '%s %s 2\n' "$(ago 1201)" "$att" > "$dir/home/state/rollover/$id.retry"
+  rollover "$dir" check "$id" >/dev/null || fail "the second failure must be due after 1200 s"
+  # The back-off is capped.
+  printf '%s %s 9\n' "$(ago 3500)" "$att" > "$dir/home/state/rollover/$id.retry"
+  expect_refusal "$dir" "holds it 3600s from the end of that attempt" "the back-off must stop at the cap"
+  printf '%s %s 9\n' "$(ago 3601)" "$att" > "$dir/home/state/rollover/$id.retry"
+  rollover "$dir" check "$id" >/dev/null || fail "a capped back-off must be due after the cap"
+  # The retry clock never outlasts the minimum interval.
+  printf 'min-interval 300\n' > "$dir/home/config/rollover"
+  printf '%s %s 9\n' "$(ago 400)" "$att" > "$dir/home/state/rollover/$id.retry"
+  rollover "$dir" check "$id" >/dev/null || fail "a retry clock longer than the minimum interval must not outlast it"
+  # The two tunables, per session or for every session.
+  printf 'retry-base 60\nretry-cap 120\n' > "$dir/home/config/rollover"
+  printf '%s %s 1\n' "$(ago 61)" "$att" > "$dir/home/state/rollover/$id.retry"
+  rollover "$dir" check "$id" >/dev/null || fail "retry-base must set the first back-off"
+  printf '%s %s 5\n' "$(ago 60)" "$att" > "$dir/home/state/rollover/$id.retry"
+  expect_refusal "$dir" "holds it 120s from the end of that attempt" "retry-cap must cap the back-off"
+  printf 'retry-base 60\nretry-cap 120\nretry-cap %s 30\n' "$id" > "$dir/home/config/rollover"
+  rollover "$dir" check "$id" >/dev/null || fail "a per-session retry-cap must win over the line for every session"
+  rm -f "$dir/home/config/rollover"
+
+  # A newer attempt under way is judged by the minimum interval from its start.
+  printf '%s %s 1\n' "$(ago 5000)" "$att" > "$dir/home/state/rollover/$id.retry"
+  printf '%s\n' "$(ago 30)" >> "$dir/home/state/rollover/$id.attempts"
+  expect_refusal "$dir" "under the 7200s minimum interval" "an attempt the retry record does not describe keeps the long interval"
+
+  # reset clears the retry clock too.
+  printf '%s %s 1\n' "$(ago 0)" "$(tail -n 1 "$dir/home/state/rollover/$id.attempts")" > "$dir/home/state/rollover/$id.retry"
+  expect_refusal "$dir" "its last attempt ended without a restart" "the fixture must hold it"
+  out=$(rollover "$dir" reset "$id")
+  assert_contains "$out" "cleared the retry clock for $id" "reset must clear the retry clock"
+  assert_absent "$dir/home/state/rollover/$id.retry" "reset must remove the retry record"
+  out=$(rollover "$dir" reset "$id")
+  assert_contains "$out" "no breaker or retry clock is set for $id" "a second reset must say there is nothing to clear"
+  pass "a held attempt waits a back-off that doubles to a cap from its own end, a newer attempt keeps the long interval, and reset clears it"
+}
+
+test_a_restart_ends_the_retry_clock_and_keeps_the_long_interval() {
+  local dir id
+  dir=$(new_case retry-restart)
+  id=$(cat "$dir/id")
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  # A held attempt, then a successful one once the retry clock has run out.
+  printf 'decline' > "$dir/fake/answer-mode"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_present "$dir/home/state/rollover/$id.retry" "a held attempt must start the retry clock"
+  printf '%s %s 1\n' "$(( $(date +%s) - 700 ))" "$(tail -n 1 "$dir/home/state/rollover/$id.attempts")" > "$dir/home/state/rollover/$id.retry"
+  printf 'ready' > "$dir/fake/answer-mode"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "the second attempt must restart"
+  assert_absent "$dir/home/state/rollover/$id.retry" "a restart must end the retry clock"
+  set_gauge "$dir" 45 1000000 450000 0 successor-9 0
+  rm -f "$dir/home/state/ctx/old-w-1.json" "$dir/home/state/ctx/old-w-1.stop.json" "$dir/home/state/ctx/successor-1.json"
+  expect_refusal "$dir" "under the 7200s minimum interval" "after a restart the long interval applies"
+  pass "a restart ends the retry clock, and the long minimum interval then applies"
+}
+
+test_an_unanswered_attempt_also_starts_the_retry_clock() {
+  local dir id
+  dir=$(new_case retry-unanswered)
+  id=$(cat "$dir/id")
+  printf 'read-only' > "$dir/fake/answer-mode"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  FM_TEST_ANSWER_WAIT=1 rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=unanswered" "$dir/home/state/rollover/audit.log" "a request read but not answered must be unanswered"
+  assert_present "$dir/home/state/rollover/$id.retry" "an unanswered attempt must start the retry clock"
+  pass "an unanswered attempt starts the retry clock like a held one"
+}
+
+# A session at or above the high-water mark (60% by default) rolls at the urgent
+# load bound, three times the normal one by default and never below it.
+test_a_session_above_the_high_water_mark_rolls_at_the_urgent_load_bound() {
+  local dir id out
+  dir=$(new_case urgent)
+  id=$(cat "$dir/id")
+  printf 'max-load 10\n' > "$dir/home/config/rollover"
+  FM_ROLLOVER_TEST_LOAD=25 expect_refusal "$dir" "host 1-minute load 25 is above the 10 load bound" "a session under the high-water mark keeps the normal bound"
+  set_gauge "$dir" 70 1000000 700000 0
+  out=$(FM_ROLLOVER_TEST_LOAD=25 rollover "$dir" check "$id") || fail "a session at 70% must roll at the urgent bound, which is three times 10"$'\n'"$out"
+  out=$(FM_ROLLOVER_TEST_LOAD=31 rollover "$dir" check "$id")
+  assert_contains "$out" "host 1-minute load 31 is above the 30 urgent load bound (it is at 70%, past the high-water mark)" \
+    "the urgent bound must be named, with why it applies"
+  printf 'max-load 10\nmax-load-urgent 50\n' > "$dir/home/config/rollover"
+  FM_ROLLOVER_TEST_LOAD=31 rollover "$dir" check "$id" >/dev/null || fail "max-load-urgent must set the urgent bound"
+  printf 'max-load 10\nhigh-water 80\n' > "$dir/home/config/rollover"
+  FM_ROLLOVER_TEST_LOAD=25 expect_refusal "$dir" "above the 10 load bound" "high-water must move the mark"
+  printf 'max-load 10\nmax-load-urgent 5\n' > "$dir/home/config/rollover"
+  FM_ROLLOVER_TEST_LOAD=11 expect_refusal "$dir" "above the 10 urgent load bound" "an urgent bound below the normal one must never be stricter"
+  set_gauge "$dir" 60 1000000 600000 0
+  rm -f "$dir/home/config/rollover"
+  printf 'max-load 10\n' > "$dir/home/config/rollover"
+  FM_ROLLOVER_TEST_LOAD=25 rollover "$dir" check "$id" >/dev/null || fail "a session exactly at the high-water mark must roll at the urgent bound"
+  # Malformed values stop every roll until fixed, like the other keys.
+  printf 'high-water 0\n' > "$dir/home/config/rollover"
+  out=$(rollover "$dir" check "$id")
+  assert_contains "$out" "config-error: config/rollover line 1: high-water must be 1 to 100" "a zero high-water mark must be a config error"
+  printf 'high-water %s 50\n' "$id" > "$dir/home/config/rollover"
+  assert_contains "$(rollover "$dir" check "$id")" "high-water applies to every session" "high-water is not per session"
+  printf 'max-load-urgent 0\n' > "$dir/home/config/rollover"
+  assert_contains "$(rollover "$dir" check "$id")" "max-load-urgent must be at least 1" "a zero urgent bound must be a config error"
+  printf 'retry-base 0\n' > "$dir/home/config/rollover"
+  assert_contains "$(rollover "$dir" check "$id")" "retry-base must be at least 1 second" "a zero back-off must be a config error"
+  pass "a session at or above the high-water mark rolls at the urgent load bound, which is never below the normal one"
+}
+
+# A gauge that stopped being written while the session went on working does not
+# describe it: its percent and counts are the last ones written.
+test_a_gauge_that_stopped_while_the_session_went_on_is_not_trusted() {
+  local dir id
+  dir=$(new_case stale-gauge)
+  id=$(cat "$dir/id")
+  # The task spawned a day ago, so a gauge record two hours old still belongs to it.
+  sed -i.bak "s/^spawn_gen=.*/spawn_gen=s$(( $(date +%s) - 90000 )).1.1/" "$dir/home/state/$id.meta"
+  set_gauge "$dir" 40 1000000 400000 0 old-w-1 8000
+  printf 'paused [at=%s]: waiting for the captain in this window\n' "$(date +%s)" > "$dir/home/state/$id.status"
+  expect_refusal "$dir" "its newest gauge record is 2h old, yet its status log was written" "a gauge older than the status log by over an hour is not trusted"
+  expect_refusal "$dir" "so the gauge does not describe the session running now" "the verdict must say why"
+  set_gauge "$dir" 40 1000000 400000 0 old-w-1 300
+  rollover "$dir" check "$id" >/dev/null || fail "a gauge written within an hour of the status log must be trusted"
+  # A task that is over is reported as over, not as a stale gauge.
+  set_gauge "$dir" 40 1000000 400000 0 old-w-1 8000
+  printf 'done [at=%s]: ready in branch x\n' "$(date +%s)" >> "$dir/home/state/$id.status"
+  expect_refusal "$dir" "its latest status is done" "a finished task must read as over"
+  pass "a gauge much older than the session's status log is refused, with the reason, and a finished task reads as over"
+}
+
+# --- 11. the report and the stuck notice ------------------------------------------------
+
+test_the_report_names_the_blocker_since_when_and_the_next_try() {
+  local dir id out line now
+  dir=$(new_case report)
+  id=$(cat "$dir/id")
+  now=$(date +%s)
+  out=$(rollover "$dir" report)
+  assert_contains "$out" "rollover report, 20" "the report must open with a header line"
+  assert_contains "$out" "1 over their threshold, 0 rolled in the last day" "the header must count both groups"
+  assert_contains "$out" "$id | ship | 40% of 30% | blocker: it is eligible, but dry-run (config/rollover-crew-live does not cover it), so nothing is sent | held - | next try: never while it is dry-run | last attempt: no attempt yet" \
+    "an eligible dry-run session must say so, with no blocker held"
+
+  # A held attempt: the blocker is the retry clock, held since the pass that logged it, next try at its end.
+  printf 'decline' > "$dir/fake/answer-mode"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  rollover "$dir" tick >/dev/null
+  printf '%s\n' "$((now - 3700))" > "$dir/home/state/rollover/$id.since"
+  out=$(rollover "$dir" report)
+  line=$(printf '%s\n' "$out" | grep "^$id | ship | 40% of 30% | blocker: its last attempt ended without a restart")
+  [ -n "$line" ] || fail "the report must name the retry clock as the blocker"$'\n'"$out"
+  assert_contains "$line" "| held for 1h |" "the report must say since when the blocker has held"
+  assert_contains "$line" "| next try: in " "a pacing blocker must say when it lifts"
+  assert_contains "$line" "Z) | last attempt: held " "the next try must carry a clock time, and the last attempt its outcome"
+
+  # A finished task is not listed.
+  printf 'done [at=%s]: ready in branch x\n' "$(date +%s)" >> "$dir/home/state/$id.status"
+  out=$(rollover "$dir" report)
+  assert_contains "$out" "0 over their threshold, 0 rolled in the last day" "a finished task must not be reported"
+  pass "the report gives each over-threshold session its blocker, since when, the next try and its last attempt, and leaves a finished task out"
+}
+
+test_the_report_shows_a_session_rolled_in_the_last_day() {
+  local dir id out
+  dir=$(new_case report-rolled)
+  id=$(cat "$dir/id")
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "the fixture roll must restart"
+  set_gauge "$dir" 8 1000000 80000 0 successor-1 0
+  rm -f "$dir/home/state/ctx/old-w-1.json" "$dir/home/state/ctx/old-w-1.stop.json"
+  out=$(rollover "$dir" report)
+  assert_contains "$out" "0 over their threshold, 1 rolled in the last day" "a rolled session under its threshold must be counted"
+  assert_contains "$out" "$id | ship | 8% of 30% | under its threshold now | last attempt: restarted " "its last attempt must be shown"
+  pass "a session rolled in the last day shows its last attempt under its threshold"
+}
+
+# A live session at or above its threshold for over two hours with no restart
+# queues one check: notice per blocker; a dry-run session and one back under its
+# threshold queue none.
+test_a_session_over_its_threshold_for_two_hours_is_reported_once_per_blocker() {
+  local dir id now
+  queued() { cat "$1/home/state/.wake-queue" 2>/dev/null || true; }
+  stuck_notices() { queued "$1" | grep -c "has stayed at" || true; }
+  dir=$(new_case stuck)
+  id=$(cat "$dir/id")
+  now=$(date +%s)
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  printf 'needs-decision [key=q1] [at=1]: which shape?\n' > "$dir/home/state/$id.status"
+  rollover "$dir" tick >/dev/null
+  assert_present "$dir/home/state/rollover/$id.over" "the first pass over the threshold must start the clock"
+  assert_equals 0 "$(stuck_notices "$dir")" "the first pass must queue no notice"
+  printf '%s\n' "$((now - 3000))" > "$dir/home/state/rollover/$id.over"
+  rollover "$dir" tick >/dev/null
+  assert_equals 0 "$(stuck_notices "$dir")" "under two hours must queue no notice"
+  printf '%s\n' "$((now - 7300))" > "$dir/home/state/rollover/$id.over"
+  rollover "$dir" tick >/dev/null
+  assert_grep "check: rollover $id has stayed at 40% of its context, over its 30% threshold, for 2h with no successful roll; ineligible: it has an open decision or captain hold on its status log (key q1) - run bin/fm-rollover.sh report and tell the captain" \
+    "$dir/home/state/.wake-queue" "two hours over the threshold must queue one notice naming the blocker"
+  rollover "$dir" tick >/dev/null
+  assert_equals 1 "$(stuck_notices "$dir")" "the same blocker must be reported once"
+  # A different blocker is a new notice.
+  printf 'resolved [key=q1] [at=2]: answered\n' >> "$dir/home/state/$id.status"
+  mkdir -p "$dir/home/state/$id.inbox"
+  printf 'schema=fm-task-inbox.v1\nat=x\n--\nplease also check Y\n' > "$dir/home/state/$id.inbox/001.msg"
+  rollover "$dir" tick >/dev/null
+  assert_equals 2 "$(stuck_notices "$dir")" "a new blocker must be reported once more"
+  assert_grep "has not handled the steering message 001.msg yet" "$dir/home/state/.wake-queue" "the second notice must name its own blocker"
+  # Back under the threshold: the record ends.
+  set_gauge "$dir" 10 1000000 100000 0
+  rollover "$dir" tick >/dev/null
+  assert_absent "$dir/home/state/rollover/$id.over" "a session under its threshold must end the record"
+  assert_absent "$dir/home/state/rollover/$id.notified" "and the notified blockers"
+
+  # A dry-run session queues nothing, and neither does a finished task.
+  dir=$(new_case stuck-dry)
+  id=$(cat "$dir/id")
+  printf 'needs-decision [key=q1] [at=1]: which shape?\n' > "$dir/home/state/$id.status"
+  rollover "$dir" tick >/dev/null
+  printf '%s\n' "$(( $(date +%s) - 9000 ))" > "$dir/home/state/rollover/$id.over"
+  rollover "$dir" tick >/dev/null
+  assert_equals 0 "$(stuck_notices "$dir")" "a dry-run session is not expected to roll, so it is not reported"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  printf 'stuck-after 60\n' > "$dir/home/config/rollover"
+  printf '%s\n' "$(( $(date +%s) - 100 ))" > "$dir/home/state/rollover/$id.over"
+  rollover "$dir" tick >/dev/null
+  assert_grep "for 1m with no successful roll" "$dir/home/state/.wake-queue" "stuck-after must set the bound"
+  pass "a live session over its threshold for two hours is reported once per blocker, and a dry-run session or one back under its threshold is not"
+}
+
 test_eligible_at_the_worker_threshold
 test_same_refusals_as_the_secondmate_path
 test_background_tasks_no_longer_block_eligibility
@@ -1501,10 +1825,11 @@ test_captain_driven_worker_is_skipped_while_the_captain_is_engaged
 test_scout_with_unwritten_report_is_held_and_told
 test_worker_live_switch_is_separate
 test_no_answer_means_no_restart
-test_blocked_declined_and_unnamed_dirty_are_held
+test_blocked_and_declined_are_held_and_an_unnamed_path_is_not
 test_refused_relaunch_calls_the_roll_off
 test_background_tasks_need_a_restart_list_at_the_gate
-test_gate_needs_a_fresh_zero_after_the_answer
+test_gate_lets_running_tasks_ride_on_the_list_and_needs_a_fresh_record
+test_a_worker_with_no_stop_record_is_asked_and_the_gate_reads_the_count_after_its_answer
 test_live_roll_relaunches_with_the_note
 test_a_busy_worker_is_asked_but_an_unknown_or_dead_one_is_not
 test_the_restart_still_waits_for_a_trusted_idle_after_the_answer
@@ -1523,5 +1848,13 @@ test_the_successor_reads_the_wrapper_the_facts_and_the_note
 test_a_second_roll_replaces_the_first_rollover_note_in_the_brief
 test_a_final_note_is_never_written_through_a_name_the_worker_left
 test_the_audit_carries_a_score_from_the_successors_first_ten_turns
+test_a_held_attempt_has_its_own_retry_clock_with_a_back_off
+test_a_restart_ends_the_retry_clock_and_keeps_the_long_interval
+test_an_unanswered_attempt_also_starts_the_retry_clock
+test_a_session_above_the_high_water_mark_rolls_at_the_urgent_load_bound
+test_a_gauge_that_stopped_while_the_session_went_on_is_not_trusted
+test_the_report_names_the_blocker_since_when_and_the_next_try
+test_the_report_shows_a_session_rolled_in_the_last_day
+test_a_session_over_its_threshold_for_two_hours_is_reported_once_per_blocker
 
 echo "# fm-rollover-crew.test.sh: all assertions passed"

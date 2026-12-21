@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Portable checks for the Claude task-inbox Stop-hook waiter.
+# Portable checks for the Claude task-inbox Stop-hook waiter and the PreToolUse step
+# that surfaces a waiting rollover request mid-turn.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 WAKE="$ROOT/bin/fm-task-inbox-wake.sh"
+PRETOOL="$ROOT/bin/fm-task-inbox-pretool.sh"
 INBOX_LIB="$ROOT/bin/fm-task-inbox-lib.sh"
 ACK="$ROOT/bin/fm-task-inbox-ack.sh"
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/fm-task-inbox-wake.XXXXXX")
@@ -316,8 +318,61 @@ test_spaced_paths() {
   pass "a spaced inbox works as is, and a tree path needing quotes gets a quoted command and no allow rule"
 }
 
+# The mid-turn step: a worker held in one long turn never reaches the Stop-hook
+# waiter, so a PreToolUse step surfaces a waiting context-rollover request at its
+# next tool call, once, and leaves every other record to the turn boundary.
+test_pretool_surfaces_a_rollover_request_once() {
+  local state="$TMP_ROOT/pretool/state" inbox out head rc
+  head='Context rollover: your session has passed its context threshold, so firstmate will restart you to save tokens.'
+  mkdir -p "$state"
+  inbox="$state/t1.inbox"
+  : | FM_TASK_INBOX="$inbox" bash "$PRETOOL" || fail "a missing inbox must exit 0"
+  mkdir -p "$inbox"
+  out=$(: | FM_TASK_INBOX="$inbox" bash "$PRETOOL") || fail "an empty inbox must exit 0"
+  [ -z "$out" ] || fail "an empty inbox printed something: $out"
+  out=$(: | FM_TASK_INBOX= bash "$PRETOOL") || fail "no inbox named must exit 0"
+  [ -z "$out" ] || fail "no inbox named printed something: $out"
+
+  write_record "$state" t1 'please also check Y'
+  out=$(printf '{"tool_name":"Bash"}' | FM_TASK_INBOX="$inbox" bash "$PRETOOL") || fail "an ordinary steer must exit 0"
+  [ -z "$out" ] || fail "an ordinary steer must wait for the turn boundary, not be surfaced mid-turn: $out"
+  [ "$(cat "$inbox/.pretool-seen")" = 001.msg ] || fail "the ordinary steer must be recorded as looked at"
+
+  write_record "$state" t1 "$head
+Finish the step you are on, then do these in order."
+  out=$(printf '{"tool_name":"Bash"}' | FM_TASK_INBOX="$inbox" bash "$PRETOOL"); rc=$?
+  [ "$rc" -eq 0 ] || fail "surfacing a request must exit 0, got $rc"
+  [ "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.hookEventName')" = PreToolUse ] || fail "the output must be PreToolUse hook output: $out"
+  printf '%s' "$out" | jq -r '.hookSpecificOutput.additionalContext' > "$TMP_ROOT/pretool/ctx"
+  grep -qF 'reached your inbox while you were in the middle of a turn' "$TMP_ROOT/pretool/ctx" || fail "the notice must say it arrived mid-turn: $out"
+  grep -qxF ': Firstmate instruction waiting: read, act on and mv each "$FM_TASK_INBOX"/*.msg to handled/.' "$TMP_ROOT/pretool/ctx" \
+    || fail "the notice must carry the constant doorbell line: $out"
+  [ "$(grep -c "^$ACK " "$TMP_ROOT/pretool/ctx")" -eq 1 ] || fail "the notice must name one acknowledging command, for the request only: $out"
+  [ "$(grep "^$ACK " "$TMP_ROOT/pretool/ctx")" = "$ACK 002" ] || fail "the notice named the wrong record: $(cat "$TMP_ROOT/pretool/ctx")"
+  [ -f "$inbox/002.msg" ] || fail "the hook must never move a record"
+
+  out=$(printf '{"tool_name":"Bash"}' | FM_TASK_INBOX="$inbox" bash "$PRETOOL") || fail "a second call must exit 0"
+  [ -z "$out" ] || fail "a request already surfaced must not be surfaced again: $out"
+  [ "$(grep -c . "$inbox/.pretool-seen")" -eq 2 ] || fail "each record must be recorded once: $(cat "$inbox/.pretool-seen")"
+
+  # The Stop waiter is unchanged: it still wakes for the record the step surfaced.
+  rc=0
+  FM_TASK_INBOX="$inbox" FM_SESSION_WAITER_HARNESS_PID=$$ \
+    FM_TASK_INBOX_WAKE_MAX_SECS=2 FM_SESSION_WAITER_TICK_SECS=1 \
+    bash "$WAKE" >"$TMP_ROOT/pretool/wake" || rc=$?
+  [ "$rc" -eq 2 ] || fail "the Stop waiter must still wake for an unacknowledged record, got $rc"
+
+  # A request acknowledged before the next tool call is not surfaced.
+  write_record "$state" t1 "$head again"
+  mv "$inbox/003.msg" "$inbox/handled/"
+  out=$(: | FM_TASK_INBOX="$inbox" bash "$PRETOOL") || fail "a handled request must exit 0"
+  [ -z "$out" ] || fail "a handled request was surfaced: $out"
+  pass "a waiting rollover request is surfaced once at a tool call, any other record waits for the turn boundary, and nothing is moved"
+}
+
 test_waiter_wakes_once_and_ignores_handled
 test_notice_commands_acknowledge_every_pending_record
+test_pretool_surfaces_a_rollover_request_once
 test_allow_rule_matches_the_printed_command_shape
 test_ack_wrapper_validates_its_argument
 test_spaced_paths

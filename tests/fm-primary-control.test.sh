@@ -307,7 +307,8 @@ test_refuses_busy_composer_and_background() {
   : > "$DIR/fake/composer"
 
   set_gauge "$DIR" 40 400000 1 5
-  expect_clear "$DIR" 3 "background tasks are '1'" "a primary with a background task must not be cleared"
+  expect_clear "$DIR" 1 '1 background tasks were still running when it answered, and its pointer document has 0 entries under "## Restart list"' \
+    "a primary with a running task and no restart-list entry for it must not be cleared"
   set_gauge "$DIR" 40 400000 0 5
 
   printf '1\t1\tcheck\tk\tsome wake\n' > "$DIR/home/state/.wake-queue"
@@ -328,7 +329,7 @@ test_status_allows_background_tasks() {
   out=$(pc "$DIR" status); expect_code 0 $? "a known background-task count must not stop status"$'\n'"$out"
   assert_contains "$out" "ready: " "status must read ready with background tasks running"
   out=$(run "$DIR" "$ROLLOVER" check --primary); expect_code 0 $? "check --primary must be eligible with background tasks"$'\n'"$out"
-  assert_contains "$out" 'it has 2 background tasks it would be asked to stop and list under "## Restart list"' \
+  assert_contains "$out" 'it has 2 background tasks it would be asked to stop or list under "## Restart list"' \
     "the verdict must say how many tasks it would be asked to stop"
   rm -f "$DIR/home/state/ctx/$SID.stop.json"
   out=$(pc "$DIR" status); expect_code 3 $? "an unknown count must not read ready"$'\n'"$out"
@@ -352,8 +353,8 @@ test_restart_list_holds_the_clear() {
     "$DIR/home/state/rollover/primary-request.md" "the request must ask for the restart list"
   assert_grep "Your context gauge shows 2 running, so list at least 2 entries." "$DIR/home/state/rollover/primary-request.md" \
     "the request must name the count"
-  assert_grep "3. Stop every background task and monitor you started" "$DIR/home/state/rollover/primary-request.md" \
-    "the request must tell the primary to stop its tasks"
+  assert_grep "3. Stop the background tasks and monitors you can stop without losing work (any still running when you answer ends with the clear, so it must be on the restart list)" \
+    "$DIR/home/state/rollover/primary-request.md" "the request must tell the primary to stop what it can and list the rest"
   printf '# Handoff\n\nNext step: keep going.\n' > "$HANDOFF"
   in_primary "$DIR" "$(primary_cmd "$DIR" "$PCTL" answer "$CORR" 'done')" >/dev/null || fail "fixture: answer failed"
   set_gauge "$DIR" 40 400000 0 5
@@ -364,6 +365,28 @@ test_restart_list_holds_the_clear() {
   printf -- '- not needed: finished with its own run\n' >> "$HANDOFF"
   expect_clear "$DIR" 0 "cleared: typed /clear" "a restart list with as many entries as tasks must let the clear through"
   pass "a primary that had background tasks owes a restart list with at least that many entries"
+}
+
+# A task still running when the primary answers ends with the clear, so the gate
+# lets it through when the restart list has an entry for it, whatever the count
+# was when the request went out.
+test_a_running_task_rides_on_the_restart_list() {
+  local out
+  new_case ride
+  : > "$DIR/home/config/rollover-primary-live"
+  ready_request "$DIR"
+  set_gauge "$DIR" 40 400000 1 5
+  expect_clear "$DIR" 1 "1 background tasks were still running when it answered" "no entry for the running task must hold the clear"
+  printf '\n## Restart list\n\n- start the CI watch: watch-ci --pr 7\n' >> "$HANDOFF"
+  expect_clear "$DIR" 0 "cleared: typed /clear" "an entry for the running task must let the clear through"
+  # An unknown count after the answer is still refused.
+  new_case ride-unknown
+  : > "$DIR/home/config/rollover-primary-live"
+  ready_request "$DIR"
+  jq -c 'del(.background_tasks)' "$DIR/home/state/ctx/$SID.stop.json" > "$DIR/rec.tmp" && mv "$DIR/rec.tmp" "$DIR/home/state/ctx/$SID.stop.json"
+  expect_clear "$DIR" 3 "background-task count is unknown" "an unknown count after the answer must hold the clear"
+  out=
+  pass "a task still running when the primary answers rides on the restart list, and an unknown count holds the clear"
 }
 
 test_refuses_wrong_identity() {
@@ -590,6 +613,7 @@ test_register_wiring_and_hook
 test_refuses_busy_composer_and_background
 test_status_allows_background_tasks
 test_restart_list_holds_the_clear
+test_a_running_task_rides_on_the_restart_list
 test_refuses_wrong_identity
 test_dry_run_and_off_switches
 test_compaction_checks_hold_the_clear

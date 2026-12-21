@@ -10,6 +10,7 @@
 #        fm-rollover.sh roll <id>|--primary
 #        fm-rollover.sh gate <id> --corr <corr-id> --handoff <path>
 #        fm-rollover.sh reset <id>
+#        fm-rollover.sh report
 #
 # tick   One pass over this home's sessions; bin/fm-watch.sh runs it detached
 #        every FM_ROLLOVER_SECS. It judges each session and appends a line to
@@ -17,7 +18,9 @@
 #        dry-run, the default, an eligible session is only logged with what a
 #        roll would do and nothing is sent or restarted. In live mode it
 #        starts one detached `roll` for an eligible session, at most one roll
-#        per home at a time.
+#        per home at a time. A live session that stays at or above its
+#        threshold for `stuck-after` seconds with no restart also queues one
+#        `check:` notice per blocker ("Stuck sessions", below).
 # check  Prints one session's verdict and exits 0 only when it is eligible.
 #        Read-only.
 # roll   One session's whole rollover. It judges the session again and records
@@ -37,16 +40,25 @@
 #        names every uncommitted path in the home; anything else is waited
 #        on. With a done answer it re-reads the quiet-state checks below until
 #        all hold, except that after the answer the background-task count must
-#        read exactly 0 from a Stop record written since the answer, and a
-#        session that had background tasks when it was asked also needs a
-#        "## Restart list" heading in its document with at least that many
-#        non-empty entries (a structural count, not a match to tasks; below).
-#        Every wait is bounded by FM_ROLLOVER_IDLE_WAIT, and the off switch
-#        refuses at any point. The restart then follows a trusted idle
-#        read immediately: bin/fm-control.sh relaunch interrupts a busy agent,
-#        so never-mid-turn is this caller's job.
-# reset  Clears <id>'s breaker (below) and its size history after someone has
-#        looked, so rolling may resume. Run by hand; nothing else clears it.
+#        be known, from a Stop record written since the answer. A task that
+#        record counts as still running ends with the restart, so it needs an
+#        entry under "## Restart list" in the document (as many non-empty
+#        entries as tasks running, and as many as the gauge counted when the
+#        session was asked: a structural count, not a match to tasks; below);
+#        0 running is not required. Every wait is bounded by
+#        FM_ROLLOVER_IDLE_WAIT, and the off switch refuses at any point. The
+#        restart then follows a trusted idle read immediately:
+#        bin/fm-control.sh relaunch interrupts a busy agent, so never-mid-turn
+#        is this caller's job.
+# reset  Clears <id>'s breaker (below) with its size history, and its retry
+#        clock, after someone has looked, so rolling may resume. Run by hand;
+#        nothing else clears the breaker.
+# report Read-only. One line per Claude session of this home that is at or above
+#        its threshold, and per session rolled in the last day: its percent and
+#        threshold, its kind, the blocker in plain words, since when that
+#        blocker has held (the pass that first logged it), when the next try is
+#        due (the clock a pacing blocker lifts at, else the next pass), and how
+#        its last attempt ended. A finished task is not listed.
 #
 # A captain-driven crew (bin/fm-driver.sh) is skipped while the captain has
 # engaged it within the last day, because a roll would interrupt that
@@ -67,21 +79,33 @@
 #     so a roll at least halves its context. A fresh Claude session starts at
 #     about 72k to 87k tokens, which is 36 to 44 percent of a 200k window, so a
 #     percent alone would roll a small-window session into a loop;
-#   - at least `min-interval` seconds since its last attempt, and, only when
-#     `daily-cap` is set above 0, fewer than that many attempts in the last 24
-#     hours. An attempt is every roll that sent the request, restarted or not,
-#     because writing everything down is the cost;
+#   - pacing. After a roll that restarted (and after an attempt still under
+#     way), at least `min-interval` seconds since its last attempt began. After
+#     an attempt that ended held or unanswered, its retry clock instead: a
+#     back-off of `retry-base` seconds (600), doubled for each such attempt in
+#     a row, capped at `retry-cap` (3600) and never above `min-interval`,
+#     counted from the end of that attempt, so a held roll is tried again in
+#     minutes and not in two hours. Only when `daily-cap` is set above 0, also
+#     fewer than that many attempts in the last 24 hours. An attempt is every
+#     roll that sent the request, restarted or not, because writing everything
+#     down is the cost;
 #   - no breaker: a session whose last two rolls each ended above half its old
 #     size is not rolled again until `reset <id>` (Records, below);
-#   - the host's 1-minute load average is at or below `max-load`;
+#   - the host's 1-minute load average is at or below `max-load`, or, for a
+#     session at or above the `high-water` percent (60), at or below
+#     `max-load-urgent` (three times `max-load`, never below it): a session near
+#     its window is worse off waiting for a quiet host than rolling on a busy
+#     one, where its roll is slower and its relaunch competes with the load;
 #   - quiet state: a known busy-state (bin/fm-busy-lib.sh; unknown or a dead
 #     endpoint never passes). A second mate must read idle. A crewmate or scout
-#     may read busy: its request waits in its steering inbox until its turn
-#     ends, and the restart itself still needs a trusted idle read after its
-#     answer. Also needed: a known background-task count in its Stop record
-#     (unknown fails; a count above 0 is allowed, because the request asks the
-#     session to stop those tasks and list how to start each again, and the
-#     gate then needs 0), and no open decision on its status log. A
+#     may read busy: its request is read at its next tool call or when its
+#     turn ends (Workers, below), and the restart itself still needs a trusted
+#     idle read after its answer. Also needed: a known background-task count in
+#     its Stop record for a second mate (unknown fails), while a worker passes
+#     with the count unknown (it has not ended a turn, so it has no Stop record,
+#     and the gate reads the count after its answer) and with a count above 0
+#     (the request asks it to stop what it can and list the rest), and no open
+#     decision on its status log. A
 #     second mate's status log is its parent channel, which also carries every
 #     captain hold it placed (bin/fm-captain-hold.sh publishes them there);
 #     it also needs no non-terminal child (every task record in its home has
@@ -89,9 +113,13 @@
 #     also needs a latest status other than done or failed (its task is not
 #     over), no unhandled steering message, and, for a ship, no no-mistakes
 #     validation run under way: bin/fm-crew-state.sh reads its run-step, and
-#     any run-step state but done or failed is mid-pipeline;
-#   - a clean home or worktree, or one whose uncommitted paths the pointer
-#     document names (the request lists them and the gate checks them).
+#     any run-step state but done or failed is mid-pipeline, and a gauge not
+#     written for more than FM_ROLLOVER_GAUGE_STALE_SECS before the worker's
+#     own status log was (the session now running is not the one the gauge
+#     describes);
+#   - a clean home or worktree, or, for a second mate, one whose uncommitted
+#     paths the pointer document names (the request lists them and the gate
+#     checks them). A worker's paths are listed by code in the facts block.
 #
 # Workers (crewmates and scouts). A worker is not a supervisor, so it is not
 # asked to run /stow, which curates a firstmate home's memory; the request
@@ -99,15 +127,24 @@
 # safe stopping point, commit what its instructions allow, write everything
 # conversation-only down (a scout into its report as well), write a pointer
 # document - its note - to data/<id>/handoffs/<UTC>.md in this home,
-# acknowledge the message, stop its background tasks and monitors after listing
-# each under a "## Restart list" heading in the note with the exact command its
-# successor runs to start it again, and answer with one correlated status line. The
-# ready answer is `paused`, because done on a worker's status log means its
-# task is finished; `working` declines for now. The gate then needs that
-# paused answer as the worker's latest status, a non-empty note naming every
-# uncommitted path in its worktree, for a scout a non-empty report at
-# data/<id>/report.md written since the request, and the quiet state above,
-# re-read, which for a worker that was busy when asked means a trusted idle.
+# acknowledge the message, list each background task and monitor under a
+# "## Restart list" heading in the note with the exact command its successor
+# runs to start it again, stop the ones it can stop, and answer with one
+# correlated status line. The ready answer is `paused`, because done on a
+# worker's status log means its task is finished; `working` declines for now.
+# The gate then needs that paused answer as the worker's latest status, a
+# non-empty note, for a scout a non-empty report at data/<id>/report.md written
+# since the request, and the quiet state above, re-read, which for a worker
+# that was busy when asked means a trusted idle. The note is not checked for
+# uncommitted paths: the worker says only why they are uncommitted, and the
+# facts block below lists the paths from git.
+#
+# A worker held in one long turn (it waits on a shared lock with one blocking
+# command, reissued, so no turn ends and its Stop hook never fires) reads its
+# steering inbox only at a turn boundary. bin/fm-spawn.sh therefore also wires
+# bin/fm-task-inbox-pretool.sh as a PreToolUse step, which surfaces a waiting
+# rollover request, once, at the worker's next tool call. A worker launched
+# before that wiring existed keeps its old settings until its next relaunch.
 # bin/fm-control.sh relaunch --note-file appends the note, behind a wrapper
 # line and a facts block (below), to the worker's brief as a progress note, so
 # the successor starts from its brief and the note. A roll that ends without a
@@ -178,7 +215,12 @@
 #                         a from-scratch note, 5 being the value the owner
 #                         named as one he may want; FM_ROLLOVER_FRESH_EVERY,
 #                         when set to a number, overrides every line), and
-#                         max-load (all sessions only, default 8 per CPU).
+#                         max-load (all sessions only, default 8 per CPU),
+#                         high-water (percent, all sessions only, default 60),
+#                         max-load-urgent (all sessions only, default three times
+#                         max-load, never below it), retry-base (seconds, 600),
+#                         retry-cap (seconds, 3600), and stuck-after (seconds,
+#                         7200; the stuck notice below).
 #                         Blank lines and lines starting with # are skipped.
 #                         Anything else stops every roll until it is fixed.
 #
@@ -195,6 +237,14 @@
 #   <id>.bg        the session's background-task count when the last attempt's
 #                  request went out; the gate reads it to know whether a
 #                  restart list is owed (absent means none).
+#   <id>.retry     "<end-epoch> <attempt-epoch> <count>" for an attempt that ended
+#                  held or unanswered: the retry clock judge_pacing reads, count
+#                  being those attempts in a row. A restart, or reset, removes it.
+#   <id>.since     the epoch the verdict last logged for <id> began, for report.
+#   <id>.over      the epoch a pass first read <id> at or above its threshold
+#                  with no restart since; <id>.notified holds the blockers the
+#                  stuck notice already named. Both end when <id> is read below
+#                  its threshold, its task is over, or it restarts.
 #   <id>.sizes     "<epoch> <old-tokens> <new-tokens>" per finished roll; the
 #                  breaker reads the last two, and `fresh-every` counts its
 #                  lines (the cheapest durable roll count: one line per roll
@@ -226,6 +276,16 @@
 # its context for the worktree, with a known token count (the size the breaker
 # reads). A worker has no session-start digest; its brief, note included, is
 # its launch prompt.
+#
+# Stuck sessions: no roll, however it ends, makes a session over its threshold
+# visible by itself, so a pass also keeps <id>.over (the first pass that read
+# the session at or above its threshold). A session whose live switch covers it
+# and that has stayed over its threshold for `stuck-after` seconds (7200) with
+# no restart gets one `check:` wake naming its percent, its age over, and its
+# blocker (the verdict, which is this script's own words), once per blocker, and
+# `report` shows the same blocker, since when, and the next try at any time. A
+# dry-run session is not expected to roll and is not reported by the wake, and
+# neither is a finished task or the primary.
 #
 # Failure rule: a session that does not answer the request is never restarted.
 # Its notice tells firstmate to hand it to stuck-crewmate-recovery and tell the
@@ -289,6 +349,8 @@
 #   FM_ROLLOVER_PRIMARY_ANSWER_WAIT  the primary's wait for its answer (1800)
 #   FM_ROLLOVER_CACHE_SECS   a last turn younger than this counts as a warm prompt
 #                            cache in the cache clock; status only (3300)
+#   FM_ROLLOVER_GAUGE_STALE_SECS  a worker's gauge older than its status log by
+#                            more than this is not trusted (3600)
 #   FM_ROLLOVER_POLL         poll interval for every wait (5)
 #   FM_SECONDMATE_PERSIST_WAIT bounds a second mate's answer (fm-secondmate-restart.sh)
 set -u
@@ -307,7 +369,7 @@ usage() {
 
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
-  tick|check|roll|gate|reset) ;;
+  tick|check|roll|gate|reset|report) ;;
   *) usage >&2; exit 2 ;;
 esac
 
@@ -333,6 +395,8 @@ SCORE_WAIT=${FM_ROLLOVER_SCORE_WAIT:-900}
 CACHE_SECS=${FM_ROLLOVER_CACHE_SECS:-3300}
 PRIMARY_ANSWER_WAIT=${FM_ROLLOVER_PRIMARY_ANSWER_WAIT:-1800}
 POLL=${FM_ROLLOVER_POLL:-5}
+GAUGE_STALE=${FM_ROLLOVER_GAUGE_STALE_SECS:-3600}
+case "$GAUGE_STALE" in ''|*[!0-9]*) GAUGE_STALE=3600 ;; esac
 case "$IDLE_WAIT" in ''|*[!0-9]*) IDLE_WAIT=600 ;; esac
 case "$VERIFY_WAIT" in ''|*[!0-9]*) VERIFY_WAIT=1200 ;; esac
 case "$ANSWER_WAIT" in ''|*[!0-9]*) ANSWER_WAIT=900 ;; esac
@@ -371,11 +435,19 @@ rlog() {  # <id> <text>
 # gauge moves, yet a new reason is always logged.
 rlog_verdict() {  # <id> <code> <detail>
   local f="$RDIR/$1.verdict" key
-  key=$(one_line "$2: $3" | tr -d '0-9')
+  key=$(verdict_key "$2" "$3")
   [ "$(cat "$f" 2>/dev/null)" = "$key" ] && return 0
   mkdir -p "$RDIR" 2>/dev/null || return 0
   printf '%s\n' "$key" > "$f.tmp.$$" 2>/dev/null && mv -f "$f.tmp.$$" "$f" 2>/dev/null
+  # When this blocker began, for `report` (the verdict file alone holds no time).
+  now > "$RDIR/$1.since" 2>/dev/null || true
   rlog "$1" "$2: $3"
+}
+
+# A verdict with its numbers dropped: the identity of a blocker, the same while
+# only the gauge, the load, or an age moves.
+verdict_key() {  # <code> <detail>
+  one_line "$1: $2" | tr -d '0-9'
 }
 
 # Keep the decision log bounded: past 512 KiB, keep its last 2000 lines.
@@ -475,6 +547,17 @@ EOF
         [ "$a" = '*' ] || { CONF_ERR="config/rollover line $n: max-load applies to every session"; return 1; }
         [ "$b" -ge 1 ] || { CONF_ERR="config/rollover line $n: max-load must be at least 1"; return 1; }
         ;;
+      high-water)
+        [ "$a" = '*' ] || { CONF_ERR="config/rollover line $n: high-water applies to every session"; return 1; }
+        { [ "$b" -ge 1 ] && [ "$b" -le 100 ]; } || { CONF_ERR="config/rollover line $n: high-water must be 1 to 100"; return 1; }
+        ;;
+      max-load-urgent)
+        [ "$a" = '*' ] || { CONF_ERR="config/rollover line $n: max-load-urgent applies to every session"; return 1; }
+        [ "$b" -ge 1 ] || { CONF_ERR="config/rollover line $n: max-load-urgent must be at least 1"; return 1; }
+        ;;
+      retry-base|retry-cap|stuck-after)
+        [ "$b" -ge 1 ] || { CONF_ERR="config/rollover line $n: $key must be at least 1 second"; return 1; }
+        ;;
       floor|min-interval) ;;
       *) CONF_ERR="config/rollover line $n: unknown key '$key'"; return 1 ;;
     esac
@@ -515,22 +598,88 @@ attempts_file() { printf '%s/%s.attempts' "$RDIR" "$1"; }
 
 # <bg> is the session's background-task count as the request goes out, kept
 # beside the ledger so the gate, which can run in another process, knows
-# whether a restart list is owed.
+# whether a restart list is owed; "-" records a count the gauge did not have (a
+# worker with no Stop record yet). ATTEMPT_AT is this attempt's epoch.
+ATTEMPT_AT=0
 record_attempt() {  # <id> [<bg>]
   local bg=${2:-0}
-  case "$bg" in ''|*[!0-9]*) bg=0 ;; esac
-  mkdir -p "$RDIR" && now >> "$(attempts_file "$1")" || return 1
+  case "$bg" in -) ;; ''|*[!0-9]*) bg=0 ;; esac
+  ATTEMPT_AT=$(now)
+  mkdir -p "$RDIR" && printf '%s\n' "$ATTEMPT_AT" >> "$(attempts_file "$1")" || return 1
   printf '%s\n' "$bg" > "$RDIR/$1.bg"
 }
 
-# The background-task count recorded with <id>'s last attempt; 0 when none was
-# recorded. Nonzero when the record is unreadable.
+# The background-task count recorded with <id>'s last attempt: a number (0 when
+# none was recorded) or "-" for one the gauge did not have. Nonzero when the
+# record is unreadable.
 request_bg() {  # <id>
   local f="$RDIR/$1.bg" v
   [ -e "$f" ] || { printf 0; return 0; }
   v=$(sed -n '1p' "$f" 2>/dev/null)
-  case "$v" in ''|*[!0-9]*) return 1 ;; esac
-  printf '%s' "$((10#$v))"
+  case "$v" in
+    -) printf '%s' - ;;
+    ''|*[!0-9]*) return 1 ;;
+    *) printf '%s' "$((10#$v))" ;;
+  esac
+}
+
+# The text for a background-task count in a log line: its number, or that the
+# gauge had none.
+bg_text() {  # <count>|-
+  case "$1" in
+    ''|-) printf 'an unknown number of' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# --- the retry clock --------------------------------------------------------------
+#
+# An attempt that ended without a restart (held, or unanswered) leaves
+# <id>.retry as "<end-epoch> <attempt-epoch> <count>", count being how many
+# attempts in a row ended that way. judge_pacing then holds the session for a
+# back-off of retry-base seconds doubled per earlier failure and capped at
+# retry-cap, measured from the end of that attempt, instead of the long
+# min-interval measured from its start. A restart removes the record, so the
+# long interval is kept for a roll that succeeded.
+retry_file() { printf '%s/%s.retry' "$RDIR" "$1"; }
+
+# Prints "<end> <attempt> <count>" for <id>, nothing when there is no usable record.
+retry_read() {  # <id>
+  local end='' att='' cnt=''
+  read -r end att cnt < "$(retry_file "$1")" 2>/dev/null || true
+  case "$end" in ''|*[!0-9]*) return 1 ;; esac
+  case "$att" in ''|*[!0-9]*) return 1 ;; esac
+  case "$cnt" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s %s %s' "$end" "$att" "$cnt"
+}
+
+# The back-off after the <count>th failure in a row: retry-base doubled per
+# earlier failure, capped at retry-cap.
+retry_delay() {  # <id> <count>
+  local base cap d=0 n=${2:-1}
+  base=$(conf_get retry-base "$1" 600)
+  cap=$(conf_get retry-cap "$1" 3600)
+  [ "$base" -le "$cap" ] || base=$cap
+  d=$base
+  while [ "$n" -gt 1 ] && [ "$d" -lt "$cap" ]; do d=$((d * 2)); n=$((n - 1)); done
+  [ "$d" -le "$cap" ] || d=$cap
+  printf '%s' "$d"
+}
+
+# Record how <id>'s attempt at <attempt-epoch> ended: held and unanswered start
+# or extend the retry clock, anything else ends it.
+retry_note() {  # <id> <outcome> <attempt-epoch>
+  local old cnt=0 f
+  f=$(retry_file "$1")
+  case "$2" in
+    held|unanswered)
+      if old=$(retry_read "$1"); then cnt=${old##* }; fi
+      mkdir -p "$RDIR" 2>/dev/null || return 0
+      printf '%s %s %s\n' "$(now)" "$3" "$((cnt + 1))" > "$f.tmp.$$" 2>/dev/null && mv -f "$f.tmp.$$" "$f" 2>/dev/null
+      ;;
+    *) rm -f "$f" ;;
+  esac
+  return 0
 }
 
 # Prints "<last-attempt-epoch> <attempts-in-last-24h>"; nonzero when unreadable.
@@ -588,12 +737,18 @@ RV_CODE='' RV_DETAIL='' RV_KIND='' RV_HOME='' RV_DIR='' RV_SID='' RV_PCT='' RV_T
 # The gauge's last-turn times (usage_epoch, then its newest write) and the cache
 # clock cache_clock derives from them, for the verdict, the log, and the audit.
 RV_USAGE_AT='' RV_GAUGE_AT='' RV_CACHE=unknown RV_CACHE_AGE=- RV_CACHE_TEXT=''
+# RV_OVER is 1 when the gauge read the session at or above its threshold, 0 when
+# it read it below, and empty when its context is unknown; RV_NEXT is the epoch
+# a pacing refusal lifts at, when there is one; RV_THRESHOLD is the threshold
+# judged against.
+RV_OVER='' RV_NEXT='' RV_THRESHOLD=''
 rv() { RV_CODE=$1; RV_DETAIL=$2; }
 
 judge_scope() {  # <id>
   local id=$1 meta="$STATE/$1.meta" kind harness wt
   RV_KIND='' RV_HOME='' RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY='' RV_BUSY=''
   RV_USAGE_AT='' RV_GAUGE_AT='' RV_CACHE=unknown RV_CACHE_AGE=- RV_CACHE_TEXT=''
+  RV_OVER='' RV_NEXT='' RV_THRESHOLD=''
   if [ "$id" = primary ]; then
     rv skip "the id primary is reserved for this home's own session"; return 1
   fi
@@ -683,23 +838,65 @@ EOF
     rv ineligible "its context is unknown (gauge percent, window, or tokens missing)"; return 1
   fi
   RV_PCT=$(awk -v p="$pct" 'BEGIN { printf "%d", p + 0.5 }')
+  RV_THRESHOLD=$threshold
   if ! awk -v p="$pct" -v t="$threshold" 'BEGIN { exit !(p + 0 >= t + 0) }'; then
+    RV_OVER=0
     rv ineligible "context ${RV_PCT}% of its $RV_WINDOW window is below the ${threshold}% threshold"; return 1
   fi
+  RV_OVER=1
   if [ "$RV_TOKENS" -lt $((2 * floor)) ]; then
     rv ineligible "its $RV_TOKENS tokens are under twice the $floor-token restart floor, so a roll would not halve its context"; return 1
   fi
   return 0
 }
 
+# The host load bound for a session at <pct> percent: max-load, or for one at or
+# above the high-water mark the urgent bound (max-load-urgent, default three
+# times max-load, never below max-load). Prints "<bound> <urgent|normal>".
+load_bound() {  # <pct>
+  local max hw urgent
+  max=$(conf_get max-load '*' $(( 8 * $(ncpu) )))
+  hw=$(conf_get high-water '*' 60)
+  if [ -n "$1" ] && [ "$1" -ge "$hw" ]; then
+    urgent=$(conf_get max-load-urgent '*' $(( 3 * max )))
+    [ "$urgent" -ge "$max" ] || urgent=$max
+    printf '%s urgent' "$urgent"
+    return 0
+  fi
+  printf '%s normal' "$max"
+}
+
 judge_pacing() {  # <id>
-  local id=$1 interval cap stats last n max load
+  local id=$1 interval cap stats last n bound how load delay due retry rend ratt cnt eff base rcap
   interval=$(conf_get min-interval "$id" 7200)
   cap=$(conf_get daily-cap "$id" 0)
   stats=$(attempt_stats "$id") || { rv ineligible "its attempt ledger is unreadable"; return 1; }
   last=${stats% *} n=${stats#* }
-  if [ "$last" -gt 0 ] && [ $(( $(now) - last )) -lt "$interval" ]; then
-    rv ineligible "its last attempt was $(( $(now) - last ))s ago, under the ${interval}s minimum interval"; return 1
+  if [ "$last" -gt 0 ]; then
+    # An attempt that ended held or unanswered has its own, shorter retry clock
+    # (retry_note); every other attempt, and one still under way, keeps the long
+    # minimum interval from its start.
+    retry='' ratt=''
+    if retry=$(retry_read "$id"); then
+      read -r rend ratt cnt <<EOF
+$retry
+EOF
+    fi
+    if [ -n "$ratt" ] && [ "$ratt" = "$last" ]; then
+      delay=$(retry_delay "$id" "$cnt")
+      eff=$delay
+      [ "$eff" -le "$interval" ] || eff=$interval
+      due=$(( rend + eff ))
+      if [ "$(now)" -lt "$due" ]; then
+        RV_NEXT=$due
+        base=$(conf_get retry-base "$id" 600) rcap=$(conf_get retry-cap "$id" 3600)
+        rv ineligible "its last attempt ended without a restart $(short_age $(( $(now) - rend ))) ago (${cnt} in a row), so its retry clock holds it ${eff}s from the end of that attempt (back-off ${base}s, doubled per repeat, capped at ${rcap}s)"
+        return 1
+      fi
+    elif [ $(( $(now) - last )) -lt "$interval" ]; then
+      RV_NEXT=$(( last + interval ))
+      rv ineligible "its last attempt was $(( $(now) - last ))s ago, under the ${interval}s minimum interval"; return 1
+    fi
   fi
   if [ "$cap" -gt 0 ] && [ "$n" -ge "$cap" ]; then
     rv ineligible "it reached the daily cap of $cap attempts in 24 hours"; return 1
@@ -707,11 +904,17 @@ judge_pacing() {  # <id>
   if [ -e "$RDIR/$id.breaker" ]; then
     rv ineligible "rolls are stopped for it: its last two rolls each ended above half its old size (state/rollover/$id.breaker); after a look, run fm-rollover.sh reset $id"; return 1
   fi
-  max=$(conf_get max-load '*' $(( 8 * $(ncpu) )))
+  held=$(load_bound "$RV_PCT")
+  bound=${held% *} how=${held#* }
   load=$(load_1m)
   case "$load" in ''|*[!0-9.]*) rv ineligible "the host load average is unreadable"; return 1 ;; esac
-  if ! awk -v l="$load" -v m="$max" 'BEGIN { exit !(l + 0 <= m + 0) }'; then
-    rv ineligible "host 1-minute load $load is above the $max load bound"; return 1
+  if ! awk -v l="$load" -v m="$bound" 'BEGIN { exit !(l + 0 <= m + 0) }'; then
+    if [ "$how" = urgent ]; then
+      rv ineligible "host 1-minute load $load is above the $bound urgent load bound (it is at ${RV_PCT}%, past the high-water mark)"
+    else
+      rv ineligible "host 1-minute load $load is above the $bound load bound"
+    fi
+    return 1
   fi
   return 0
 }
@@ -725,9 +928,14 @@ busy_of() {  # <id>
 
 # The quiet-state checks, shared by tick and gate. Judging eligibility, a known
 # background-task count of any size passes: the request asks the session to stop
-# those tasks. After the session's answer (gate), the count must read exactly 0
-# from a Stop record written at or after GATE_ANSWER_TS, so a stale 0 recorded
-# before the answer cannot pass.
+# those it can and list the rest. A worker with no Stop record at all passes too
+# (its count is unknown, not refused): it is held in one long turn that has
+# never ended, which is the case the request reaches at a tool boundary, and the
+# gate reads the count after its answer. A second mate still needs a known count.
+# After the session's answer (gate), the count must come from a Stop record
+# written at or after GATE_ANSWER_TS, so a stale record cannot pass, and any
+# task it counts as still running needs an entry in the session's document
+# (gate_once checks that against RV_BG, the count this function read).
 GATE_ANSWER_TS=0
 judge_quiet() {  # <id> [gate]
   local id=$1 when=${2:-eligible} busy open stop_ts
@@ -761,16 +969,21 @@ judge_quiet() {  # <id> [gate]
 $("$SCRIPT_DIR/fm-ctx-gauge.sh" session "$STATE" "$RV_SID" 2>/dev/null | jq -r '[(.background_tasks // "-"), (.stop_ts // "-")] | map(tostring) | @tsv' 2>/dev/null)
 EOF
   if [ "$when" = gate ]; then
-    if [ "$RV_BG" != 0 ]; then
-      rv ineligible "its background tasks are '${RV_BG:--}' after its answer (the Stop record must show exactly 0)"; return 1
-    fi
     case "$stop_ts" in ''|*[!0-9]*) stop_ts=0 ;; esac
     if [ "$stop_ts" -lt "$GATE_ANSWER_TS" ]; then
       rv ineligible "no gauge Stop record since its answer, so its background-task count is not current"; return 1
     fi
+    case "$RV_BG" in
+      ''|*[!0-9]*) rv ineligible "its gauge Stop record since its answer carries no background-task count"; return 1 ;;
+    esac
   else
     case "$RV_BG" in
-      ''|*[!0-9]*) rv ineligible "its background-task count is unknown (no gauge Stop record)"; return 1 ;;
+      ''|*[!0-9]*)
+        if [ "$RV_KIND" = secondmate ]; then
+          rv ineligible "its background-task count is unknown (no gauge Stop record)"; return 1
+        fi
+        RV_BG=-
+        ;;
     esac
   fi
   if [ "$RV_KIND" = secondmate ]; then
@@ -808,7 +1021,7 @@ judge_quiet_mate() {  # <id>
 }
 
 judge_quiet_worker() {  # <id>
-  local id=$1 line verb msg crew
+  local id=$1 line verb msg crew stat_at
   line=$(last_status_line "$STATE/$id.status")
   status_line_verb "$line" verb
   case "$verb" in
@@ -817,6 +1030,21 @@ judge_quiet_worker() {  # <id>
   if msg=$(fm_task_inbox_oldest_unhandled "$STATE" "$id"); then
     rv ineligible "it has not handled the steering message ${msg##*/} yet"; return 1
   fi
+  # A gauge that stopped being written while the session went on working does
+  # not describe it: its percent, its background-task count, and its cache clock
+  # are the last ones written. The session is judged only by a gauge written
+  # within GAUGE_STALE of its own status log's last line (the gate has no
+  # RV_GAUGE_AT and skips this: it reads a Stop record written since the answer).
+  case "$RV_GAUGE_AT" in
+    ''|*[!0-9]*) ;;
+    *)
+      stat_at=$(fm_path_mtime "$STATE/$id.status" 2>/dev/null) || stat_at=0
+      case "$stat_at" in ''|*[!0-9]*) stat_at=0 ;; esac
+      if [ "$stat_at" -gt $(( RV_GAUGE_AT + GAUGE_STALE )) ]; then
+        rv ineligible "its newest gauge record is $(short_age $(( $(now) - RV_GAUGE_AT ))) old, yet its status log was written $(short_age $(( $(now) - stat_at ))) ago, so the gauge does not describe the session running now (it probably runs outside the worktree whose hooks write the gauge)"; return 1
+      fi
+      ;;
+  esac
   [ "$RV_KIND" = ship ] || return 0
   # bin/fm-crew-state.sh owns attributing a no-mistakes run to this worktree.
   crew=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-crew-state.sh" "$id" 2>/dev/null) || crew=
@@ -888,11 +1116,17 @@ judge() {  # <id>
     state='busy (its request waits in its steering inbox until its turn ends)' flight='nothing else in flight'
   fi
   detail="context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), $state, $RV_CACHE_TEXT, $flight"
-  if [ "$RV_BG" -gt 0 ]; then
-    detail="$detail; it has $RV_BG background tasks it would be asked to stop and list under \"## Restart list\""
-  fi
+  case "$RV_BG" in
+    -) detail="$detail; its background-task count is unknown (it has not ended a turn, so there is no gauge Stop record), so it would be asked to list every one it started under \"## Restart list\" and the gate reads the count after its answer" ;;
+    0) ;;
+    *) detail="$detail; it has $RV_BG background tasks it would be asked to stop or list under \"## Restart list\"" ;;
+  esac
   if [ -n "$RV_DIRTY" ]; then
-    detail="$detail; its $where has $(printf '%s\n' "$RV_DIRTY" | grep -c .) uncommitted paths its pointer document must name"
+    if [ "$RV_KIND" = secondmate ]; then
+      detail="$detail; its $where has $(printf '%s\n' "$RV_DIRTY" | grep -c .) uncommitted paths its pointer document must name"
+    else
+      detail="$detail; its $where has $(printf '%s\n' "$RV_DIRTY" | grep -c .) uncommitted paths that firstmate lists for its successor"
+    fi
   fi
   rv eligible "$detail"
   return 0
@@ -929,6 +1163,7 @@ judge_primary() {
   local out rc
   RV_KIND=primary RV_HOME=$FM_HOME RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY='' RV_BUSY=idle
   RV_USAGE_AT='' RV_GAUGE_AT='' RV_CACHE=unknown RV_CACHE_AGE=- RV_CACHE_TEXT=''
+  RV_OVER='' RV_NEXT='' RV_THRESHOLD=''
   if [ ! -e "$STATE/.primary-control" ] && [ ! -L "$STATE/.primary-control" ]; then
     rv skip "the primary is not registered for rollover; run bin/fm-primary-control.sh register from its own session"
     return 1
@@ -948,7 +1183,7 @@ judge_primary() {
   out="context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), idle, $RV_CACHE_TEXT, nothing in flight"
   case "$RV_BG" in
     ''|0|*[!0-9]*) ;;
-    *) out="$out; it has $RV_BG background tasks it would be asked to stop and list under \"## Restart list\"" ;;
+    *) out="$out; it has $RV_BG background tasks it would be asked to stop or list under \"## Restart list\"" ;;
   esac
   rv eligible "$out"
 }
@@ -993,6 +1228,147 @@ tick_primary() {
   return 0
 }
 
+# --- over threshold for too long, and the report -------------------------------------
+
+# 0 when a worker's latest status is done or failed: its task is over, so being
+# above its threshold is not a problem to report.
+task_over() {  # <id>
+  local verb
+  [ "$RV_KIND" != secondmate ] && [ "$RV_KIND" != primary ] || return 1
+  status_line_verb "$(last_status_line "$STATE/$1.status")" verb
+  case "$verb" in done|failed) return 0 ;; esac
+  return 1
+}
+
+# The stuck notice. A session the gauge reads at or above its threshold has its
+# first such pass kept in <id>.over; one that stays there for `stuck-after`
+# seconds (7200) with no restart, while its live switch covers it, queues one
+# `check:` wake per blocker (a blocker is a verdict with its numbers dropped,
+# kept in <id>.notified, so a session that flaps between two blockers is
+# reported once for each). The wake carries this script's own words: the verdict
+# never quotes what a session wrote. A pass that reads the session below its
+# threshold, a finished task, or a restart ends the record. The primary has no
+# notice: its own roll queues its failures, and it is not this home's to report.
+track_over() {  # <id>
+  local id=$1 f="$RDIR/$1.over" n="$RDIR/$1.notified" since limit age key
+  [ "$RV_KIND" != primary ] || return 0
+  case "$RV_OVER" in
+    1) ;;
+    0) rm -f "$f" "$n"; return 0 ;;
+    *) return 0 ;;
+  esac
+  if task_over "$id"; then rm -f "$f" "$n"; return 0; fi
+  mkdir -p "$RDIR" 2>/dev/null || return 0
+  since=$(sed -n '1p' "$f" 2>/dev/null)
+  case "$since" in
+    ''|*[!0-9]*) now > "$f" 2>/dev/null || true; return 0 ;;
+  esac
+  limit=$(conf_get stuck-after "$id" 7200)
+  age=$(( $(now) - since ))
+  [ "$age" -gt "$limit" ] || return 0
+  live_for "$id" "$RV_KIND" || return 0
+  key=$(verdict_key "$RV_CODE" "$RV_DETAIL")
+  grep -Fxq -- "$key" "$n" 2>/dev/null && return 0
+  if fm_wake_append check "rollover-stuck-$id-$(now)" "$(one_line "check: rollover $id has stayed at ${RV_PCT}% of its context, over its ${RV_THRESHOLD}% threshold, for $(short_age "$age") with no successful roll; $RV_CODE: $RV_DETAIL - run bin/fm-rollover.sh report and tell the captain")"; then
+    printf '%s\n' "$key" >> "$n" 2>/dev/null || true
+  else
+    rlog "$id" "the stuck notice could not be queued"
+  fi
+}
+
+# <epoch> as a UTC clock time, for the report.
+clock_of() {  # <epoch>
+  date -u -r "$1" +%H:%MZ 2>/dev/null || date -u -d "@$1" +%H:%MZ 2>/dev/null || printf '%s' "$1"
+}
+
+# The last attempt of <id> in the audit log, as "<outcome> <age> ago", or nothing.
+last_attempt_text() {  # <id>
+  local rec ts out
+  rec=$(grep -F -- " id=$1 " "$RDIR/audit.log" 2>/dev/null | tail -n 1)
+  [ -n "$rec" ] || return 1
+  ts=$(printf '%s' "$rec" | sed -n 's/^ts=\([0-9]*\) .*/\1/p')
+  out=$(printf '%s' "$rec" | sed -n 's/.* outcome=\([a-z-]*\) .*/\1/p')
+  [ -n "$ts" ] && [ -n "$out" ] || return 1
+  printf '%s %s ago' "$out" "$(short_age $(( $(now) - ts )))"
+}
+
+# One line for <id> from the judge_* variables: the blocker in plain words, how
+# long it has held, when the next try is due, and the last attempt.
+report_line() {  # <id>
+  local id=$1 blocker since_text next_text key vkey at last
+  if [ "$RV_CODE" = eligible ]; then
+    if live_for "$id" "$RV_KIND"; then
+      blocker="none: it is eligible, and a roll starts on the next pass"
+      next_text="the next pass"
+    else
+      blocker="it is eligible, but dry-run (config/$(live_name "$RV_KIND") does not cover it), so nothing is sent"
+      next_text="never while it is dry-run"
+    fi
+  else
+    blocker=$RV_DETAIL
+    if [ -n "$RV_NEXT" ] && [ "$RV_NEXT" -gt "$(now)" ]; then
+      next_text="in $(short_age $(( RV_NEXT - $(now) ))) (at $(clock_of "$RV_NEXT"))"
+    else
+      next_text="when the blocker clears (a pass runs every ${FM_ROLLOVER_SECS:-300}s)"
+    fi
+  fi
+  # Held since the pass that first logged this blocker (the verdict file holds
+  # its identity, the since file its time); an eligible session has no blocker.
+  since_text='for an unknown time (no pass has logged it yet)'
+  if [ "$RV_CODE" = eligible ]; then
+    since_text=-
+  else
+    key=$(verdict_key "$RV_CODE" "$RV_DETAIL")
+    vkey=$(cat "$RDIR/$id.verdict" 2>/dev/null)
+    at=$(sed -n '1p' "$RDIR/$id.since" 2>/dev/null)
+    case "$at" in
+      ''|*[!0-9]*) ;;
+      *) [ "$key" = "$vkey" ] && since_text="for $(short_age $(( $(now) - at )))" ;;
+    esac
+  fi
+  last=$(last_attempt_text "$id") || last='no attempt yet'
+  printf '%s | %s | %s%% of %s%% | blocker: %s | held %s | next try: %s | last attempt: %s\n' \
+    "$id" "$RV_KIND" "${RV_PCT:-?}" "${RV_THRESHOLD:-?}" "$blocker" "$since_text" "$next_text" "$last"
+}
+
+# The report: every Claude session over its threshold, and every one rolled in
+# the last day, one line each. Read-only; it judges each session as a pass does.
+cmd_report() {
+  local meta id over='' rolled='' last ts
+  case "${1:-}" in
+    '') ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "error: report takes no arguments" >&2; exit 2 ;;
+  esac
+  if off_switch; then echo "rollover is off: config/rollover-off is present, so no session is rolled"; fi
+  conf_load || { echo "config-error: $CONF_ERR"; exit 1; }
+  for meta in "$STATE"/*.meta; do
+    [ -f "$meta" ] || continue
+    id=${meta##*/}
+    id=${id%.meta}
+    case "$id" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
+    judge "$id"
+    [ -n "$RV_KIND" ] || continue
+    task_over "$id" && continue
+    if [ "$RV_OVER" = 1 ]; then
+      over="$over$(report_line "$id")
+"
+    elif last=$(last_attempt_text "$id"); then
+      # A rolled session under its threshold now: show how its last attempt ended
+      # when that was in the last day.
+      ts=$(grep -F -- " id=$id " "$RDIR/audit.log" 2>/dev/null | tail -n 1 | sed -n 's/^ts=\([0-9]*\) .*/\1/p')
+      [ -n "$ts" ] && [ $(( $(now) - ts )) -lt 86400 ] || continue
+      rolled="$rolled$(printf '%s | %s | %s%% of %s%% | under its threshold now | last attempt: %s' "$id" "$RV_KIND" "${RV_PCT:-?}" "${RV_THRESHOLD:-?}" "$last")
+"
+    fi
+  done
+  printf 'rollover report, %s: %s over their threshold, %s rolled in the last day\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    "$(printf '%s' "$over" | grep -c .)" "$(printf '%s' "$rolled" | grep -c .)"
+  [ -z "$over" ] || printf '%s' "$over"
+  [ -z "$rolled" ] || printf '%s' "$rolled"
+  return 0
+}
+
 # --- tick ----------------------------------------------------------------------
 
 start_roll() {  # <id>|--primary
@@ -1031,6 +1407,7 @@ cmd_tick() {
     id=${id%.meta}
     case "$id" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
     judge "$id"
+    track_over "$id"
     if [ "$RV_CODE" != eligible ]; then
       rlog_verdict "$id" "$RV_CODE" "$RV_DETAIL"
       continue
@@ -1137,12 +1514,18 @@ gate_once() {  # <id> <corr> <document> <asked-epoch>
   if ! RV_DIRTY=$(git -C "$RV_DIR" status --porcelain 2>/dev/null | cut -c4-); then
     RV_DETAIL="its $where's uncommitted changes cannot be read"; return 1
   fi
-  while IFS= read -r path; do
-    [ -n "$path" ] || continue
-    grep -qF -- "$path" "$doc" || { RV_DETAIL="its $paper does not name the uncommitted path $path"; return 1; }
-  done <<EOF
+  # A second mate's pointer document is all its successor reads, so it must name
+  # every uncommitted path. A worker's successor also reads the facts block the
+  # code writes at restart time (handoff_facts), which lists them, so a worker's
+  # note is never held for omitting one.
+  if [ "$RV_KIND" = secondmate ]; then
+    while IFS= read -r path; do
+      [ -n "$path" ] || continue
+      grep -qF -- "$path" "$doc" || { RV_DETAIL="its $paper does not name the uncommitted path $path"; return 1; }
+    done <<EOF
 $RV_DIRTY
 EOF
+  fi
   if [ "$RV_KIND" != secondmate ]; then
     # A worker that answered and then went on writing status lines did not stop.
     if [ "$(last_status_line "$STATE/$id.status")" != "$answer" ]; then
@@ -1159,18 +1542,25 @@ EOF
   # A session that had background tasks when asked owes a restart list: as many
   # entries as the gauge counted. Structural only; no entry is matched to a task.
   req_bg=$(request_bg "$id") || { RV_DETAIL="its request-time background-task record is unreadable"; return 1; }
-  if [ "$req_bg" -gt 0 ]; then
-    listed=$(fm_rollover_restart_list_entries "$doc")
-    if [ "$listed" -lt "$req_bg" ]; then
-      RV_DETAIL="its $paper has $listed entries under \"## Restart list\", but the session had $req_bg background tasks when it was asked"; return 1
-    fi
+  case "$req_bg" in -) req_bg=0 ;; esac
+  listed=$(fm_rollover_restart_list_entries "$doc")
+  if [ "$req_bg" -gt 0 ] && [ "$listed" -lt "$req_bg" ]; then
+    RV_DETAIL="its $paper has $listed entries under \"## Restart list\", but the session had $req_bg background tasks when it was asked"; return 1
   fi
   # The answer's own time when its line carries one, else the status log's last
   # write, which the answer's line is at or before.
   GATE_ANSWER_TS=$(status_line_at_epoch "$answer") || GATE_ANSWER_TS=$(fm_path_mtime "$STATE/$id.status" 2>/dev/null) || GATE_ANSWER_TS=0
   RV_SID=
-  judge_quiet "$id" gate && return 0
-  return 2
+  judge_quiet "$id" gate || return 2
+  # Whatever the Stop record still counts as running ends with the restart, so
+  # each such task needs a list entry (the command that starts it again, or why
+  # none is needed). That is the safety property: nothing is stopped while the
+  # session holds work its successor has no way to start again.
+  if [ "$RV_BG" -gt 0 ] && [ "$listed" -lt "$RV_BG" ]; then
+    RV_DETAIL="$RV_BG background tasks were still running when it answered, and its $paper has $listed entries under \"## Restart list\" (each task still running ends with the restart and needs an entry: the command that starts it again, or \"not needed: <why>\")"
+    return 1
+  fi
+  return 0
 }
 
 cmd_gate() {  # <id> --corr <corr> --handoff <path>
@@ -1232,7 +1622,7 @@ verify_request() {  # <verify-path>
 worker_request() {  # <kind> <corr> <note> <report> [<dirty-paths>] [<bg>] [<mode>] [<brief>]
   local kind=$1 corr=$2 note=$3 report=$4 dirty=${5:-} bg=${6:-} mode=${7:-first} brief=${8:-} named h heads=''
   for h in "${NOTE_HEADINGS[@]}"; do heads="${heads:+$heads, }\"## $h\""; done
-  printf '%s\n' "Context rollover: your session has passed its context threshold, so firstmate will restart you to save tokens. The restart keeps your local copy, every commit, and every uncommitted change, and drops this conversation: your successor starts from your instructions, a facts block that firstmate reads at restart time and adds above your note, and the note you write now. Finish the step you are on without starting another, then do these in order."
+  printf '%s\n' "$FM_TASK_INBOX_ROLLOVER_HEAD, so firstmate will restart you to save tokens. The restart keeps your local copy, every commit, and every uncommitted change, and drops this conversation: your successor starts from your instructions, a facts block that firstmate reads at restart time and adds above your note, and the note you write now. Finish the step you are on without starting another, then do these in order."
   printf '%s\n' "1. Write down everything that exists only in this conversation. Commit finished work on your branch where your instructions allow it (do not push for this), and put the rest - decisions and why, what you tried that failed, and every instruction firstmate or the captain gave you directly in this conversation - into the note below."
   if [ "$kind" = scout ]; then
     printf '%s\n' "   Also write everything you have found so far into your report at $report, marking what is still unfinished; you will not be restarted until that report is written."
@@ -1254,10 +1644,10 @@ worker_request() {  # <kind> <corr> <note> <report> [<dirty-paths>] [<bg>] [<mod
   printf '%s\n' "   If this message reached you in the middle of a turn, that is expected: finish the step you are on, then write the note."
   if [ -n "$dirty" ]; then
     named=$(printf '%s\n' "$dirty" | sed '/^$/d' | paste -sd ',' - | sed 's/,/, /g')
-    printf '%s\n' "   Your local copy has uncommitted changes. Under a heading \"## Uncommitted changes\" in that note, name each of these paths and why it stays uncommitted: $named."
+    printf '%s\n' "   Your local copy has uncommitted changes ($named). Firstmate lists their paths for your successor in the facts block, so do not copy the paths. Under a heading \"## Uncommitted changes\" in that note, say why they stay uncommitted and what each group of them is for."
   fi
   printf '%s\n' "   $(fm_rollover_restart_list_text "that note" "$bg") Put the line \"Start each entry below again first, then continue.\" directly above that heading, since your successor reads this note as part of its instructions."
-  printf '%s\n' "3. Acknowledge this message the usual way. A run you started and are waiting on (tests, a build, a validation) is part of the step you are on: let it finish and read its result first. Then stop every background task and monitor you started, and append this one status line and end your turn without starting new work: paused [corr=$corr] [at=<epoch>]: ready for the context rollover; note at $note"
+  printf '%s\n' "3. Acknowledge this message the usual way. A run you started and are waiting on (tests, a build, a validation) is part of the step you are on: let it finish and read its result first. Then stop the background tasks and monitors you can stop without losing work (any still running when you answer ends with the restart, so it must be on your restart list), and append this one status line and end your turn without starting new work: paused [corr=$corr] [at=<epoch>]: ready for the context rollover; note at $note"
   printf '%s\n' "Never answer with done: on your status log that means your task is finished. If you cannot stop safely now - mid-change, a validation run under way, or something you cannot write down - append working [corr=$corr] [at=<epoch>]: not ready for the context rollover: <why> instead and carry on; firstmate asks again later."
 }
 
@@ -1403,12 +1793,13 @@ facts_base() {  # <worktree> <meta>
 # it is current: the writer's own typed copies of these go stale or wrong. Needs
 # the judge_* variables of the session just rolled.
 handoff_facts() {  # <id>
-  local id=$1 wt=$RV_DIR base cnt behind='?' ahead='?' dirty msgs log status
+  local id=$1 wt=$RV_DIR base cnt behind='?' ahead='?' dirty ndirty msgs log status
   base=$(facts_base "$wt" "$STATE/$id.meta") || base=
   if [ -n "$base" ] && cnt=$(git -C "$wt" rev-list --left-right --count "$base...HEAD" 2>/dev/null); then
     behind=${cnt%%[[:space:]]*} ahead=${cnt##*[[:space:]]}
   fi
-  dirty=$(git -C "$wt" status --porcelain 2>/dev/null | cut -c4- | paste -sd ',' - | sed 's/,/, /g')
+  dirty=$(git -C "$wt" status --porcelain 2>/dev/null)
+  ndirty=$(printf '%s\n' "$dirty" | grep -c .)
   msgs=$(find "$(fm_task_inbox_dir "$STATE" "$id")" -maxdepth 1 -name '*.msg' 2>/dev/null | wc -l | tr -d ' ')
   log=$(session_log_path "$RV_SID") || log=
   status=$(tail -n 3 "$STATE/$id.status" 2>/dev/null | cut -c1-240 | sed 's/^/    /')
@@ -1418,11 +1809,17 @@ handoff_facts() {  # <id>
   printf -- '- local copy %s: branch %s at %s, %s ahead of and %s behind %s.\n' \
     "$wt" "$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null)" "$(git -C "$wt" rev-parse --short=12 HEAD 2>/dev/null)" \
     "$ahead" "$behind" "${base:-no base branch that resolves}"
-  printf -- '- uncommitted paths: %s.\n' "${dirty:-none}"
+  # The paths come from git, not from the writer's note: the note only says why.
+  if [ "$ndirty" -eq 0 ]; then
+    printf -- '- uncommitted paths: none.\n'
+  else
+    printf -- '- uncommitted paths (%s, git status --porcelain read now; the note says why they are uncommitted):\n' "$ndirty"
+    printf '%s\n' "$dirty" | sed -n '1,60p; 61{s/.*/    ... and more/;p;q;}' | sed '/^    \.\.\. and more$/!s/^/    /'
+  fi
   printf -- '- task state: %s\n' "$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-crew-state.sh" "$id" 2>/dev/null | sed -n '1p' | cut -c1-240)"
   printf -- '- last status lines (the newest is this rollover'"'"'s own pause, not a task state):\n%s\n' "${status:-    none}"
-  printf -- '- steering messages not yet handled: %s. Background tasks: %s when asked, now 0 (stopped for the restart).\n\n' \
-    "$msgs" "$(request_bg "$id" 2>/dev/null || echo '?')"
+  printf -- '- steering messages not yet handled: %s. Background tasks: %s when asked, %s still running when it answered (they ended with the restart: start each again from the "Restart list" in the note).\n\n' \
+    "$msgs" "$(request_bg "$id" 2>/dev/null | sed 's/^-$/unknown/')" "${RV_BG:-?}"
 }
 
 # The jq program that scores a successor's first 10 assistant records; run it with
@@ -1466,13 +1863,21 @@ successor_score() {  # <session-id> <own-note-stem>
 # Clear a session's breaker after a person has looked. The size history goes
 # aside with it, so the next trip needs two fresh rolls rather than one more.
 cmd_reset() {  # <id>
-  local id=${1:-}
+  local id=${1:-} did=''
   case "$id" in ''|*[!A-Za-z0-9._-]*) echo "error: reset needs a task id" >&2; exit 2 ;; esac
-  [ -e "$RDIR/$id.breaker" ] || { echo "no breaker is set for $id"; exit 0; }
-  mv -f "$RDIR/$id.breaker" "$RDIR/$id.breaker.cleared" || exit 1
-  [ ! -e "$RDIR/$id.sizes" ] || mv -f "$RDIR/$id.sizes" "$RDIR/$id.sizes.cleared" || exit 1
-  rlog "$id" "breaker cleared by hand; rolls may resume"
-  echo "cleared the breaker for $id"
+  if [ -e "$RDIR/$id.retry" ]; then
+    rm -f "$RDIR/$id.retry" || exit 1
+    rlog "$id" "retry clock cleared by hand; the next pass may try it again"
+    did="the retry clock"
+  fi
+  if [ -e "$RDIR/$id.breaker" ]; then
+    mv -f "$RDIR/$id.breaker" "$RDIR/$id.breaker.cleared" || exit 1
+    [ ! -e "$RDIR/$id.sizes" ] || mv -f "$RDIR/$id.sizes" "$RDIR/$id.sizes.cleared" || exit 1
+    rlog "$id" "breaker cleared by hand; rolls may resume"
+    did="${did:+$did and }the breaker"
+  fi
+  [ -n "$did" ] || { echo "no breaker or retry clock is set for $id"; exit 0; }
+  echo "cleared $did for $id"
 }
 
 norm() { tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'; }
@@ -1632,7 +2037,7 @@ roll_worker() {  # <id>
   ROLL_NOTE_MODE=$(note_mode "$id")
   record_attempt "$id" "$RV_BG" || { rlog "$id" "roll not started: its attempt ledger is unwritable"; exit 1; }
   ROLL_START=$(now)
-  rlog "$id" "roll started at ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID, $RV_BG background tasks, $RV_CACHE_TEXT): asking for everything written down and its $ROLL_NOTE_MODE note at $ROLL_DOC"
+  rlog "$id" "roll started at ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID, $(bg_text "$RV_BG") background tasks, $RV_CACHE_TEXT): asking for everything written down and its $ROLL_NOTE_MODE note at $ROLL_DOC"
   request=$(worker_request "$RV_KIND" "$corr" "$ROLL_DOC" "$DATA/$id/report.md" "$RV_DIRTY" "$RV_BG" "$ROLL_NOTE_MODE" "$DATA/$id/brief.md")
   if ! out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-send.sh" "$id" "$request" 2>&1); then
     ROLL_OUTCOME=held ROLL_DETAIL="the request could not be delivered: $(first_line "$out")"
@@ -1792,6 +2197,10 @@ cmd_roll() {  # <id>|--primary
     "$cache" "$cache_age" "$(( $(now) - ROLL_START ))" "$note_bytes" "$ROLL_NOTE_MODE" \
     "$(printf '%s' "${ROLL_SCORE:--}" | tr ' ' ',')" "$ROLL_DOC" "$(one_line "${VERIFY_DETAIL:-$ROLL_DETAIL}")" >> "$RDIR/audit.log"
   rlog "$id" "roll ended: $ROLL_OUTCOME, successor check $VERIFY: $(one_line "${VERIFY_DETAIL:-$ROLL_DETAIL}")"
+  # A held or unanswered attempt starts or extends the session's retry clock; a
+  # restart ends it, and with it the over-threshold record the stuck notice reads.
+  retry_note "$id" "$ROLL_OUTCOME" "$ATTEMPT_AT"
+  [ "$ROLL_OUTCOME" != restarted ] || rm -f "$RDIR/$id.over" "$RDIR/$id.notified"
   # The next pass logs this session's verdict afresh.
   rm -f "$RDIR/$id.verdict"
   fm_wake_append check "rollover-$id-$ROLL_START" "$(one_line "$reason")" \
@@ -1951,6 +2360,8 @@ cmd_roll_primary() {
     "$(now)" "$id" "$outcome" "$VERIFY" "$pct" "$tokens" "$window" "$old_sid" "${NEW_SID:--}" "${new_tokens:--}" \
     "$cache" "$cache_age" "$(( $(now) - start ))" "$handoff" "$(one_line "${VERIFY_DETAIL:-$detail}")" >> "$RDIR/audit.log"
   rlog "$id" "roll ended: $outcome, successor check $VERIFY: $(one_line "${VERIFY_DETAIL:-$detail}")"
+  retry_note "$id" "$outcome" "$ATTEMPT_AT"
+  [ "$outcome" != cleared ] || rm -f "$RDIR/$id.over" "$RDIR/$id.notified"
   rm -f "$RDIR/$id.verdict"
   fm_wake_append check "rollover-$id-$start" "$(one_line "$reason")" \
     || rlog "$id" "the captain notice could not be queued: $reason"
@@ -1965,4 +2376,5 @@ case "$cmd" in
   gate) cmd_gate "$@" ;;
   roll) cmd_roll "$@" ;;
   reset) cmd_reset "$@" ;;
+  report) cmd_report "$@" ;;
 esac

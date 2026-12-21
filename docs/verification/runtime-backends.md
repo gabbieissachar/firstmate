@@ -4463,6 +4463,29 @@ ok - an idle Claude session is woken by an fm-ask request and its idle sender by
 Claude 2.1.318 also woke an interactive session in a scratch tmux pane the same way: the session was idle at its prompt, `fm-ask` left a request, and a "Stop hook feedback" turn answered it about 5 seconds later with nothing typed.
 Typing into that pane while its waiter was armed was answered normally.
 
+## Claude mid-turn inbox step for workers
+
+`bin/fm-task-inbox-pretool.sh` is the Claude Code `PreToolUse` hook that `bin/fm-spawn.sh` wires, with the worker's inbox baked into its command, for every crewmate and scout.
+A worker held in one long turn never ends a turn, so the `Stop` waiter (`bin/fm-task-inbox-wake.sh`) never runs and a context-rollover request in its steering inbox is never read; this hook surfaces that request, once, at the worker's next tool call.
+Its input (the hook payload on stdin, which it ignores) and its output (`hookSpecificOutput.additionalContext` for `PreToolUse`, which Claude Code adds to the agent's context beside the tool's result) are Claude Code behavior, so the opt-in live guard proves them end to end and fails naming the Claude version.
+The guard's first case puts a rollover-shaped request in a lab inbox, runs a headless Haiku turn whose first tool call is `echo started`, and checks that the agent read the record the notice named, acknowledged it with the exact command the notice printed (the record moved to `handled/`), and answered with the word only the record carried.
+Its second case puts an ordinary steer in the inbox and checks that the agent never sees it mid-turn and that the hook moves nothing.
+The portable regression is `tests/fm-task-inbox-wake.test.sh`, which pins the hook's classification, its once-per-record rule, and its output shape with no harness.
+
+```sh
+FM_TASK_INBOX_PRETOOL_LIVE_E2E=1 bin/fm-test-run.sh tests/fm-task-inbox-pretool-live-e2e.test.sh
+```
+
+```text
+# 2026-12-21, claude 2.1.353 (Claude Code), model haiku
+ok - a rollover request in a worker's inbox is read at its first tool call, in the middle of a turn, and acknowledged (claude 2.1.353 (Claude Code))
+ok - an ordinary steer is left for the turn boundary (claude 2.1.353 (Claude Code))
+```
+
+Run under `claude -p`, the notice reached the agent inside the first tool call's result: a probe whose hook printed a code word had Haiku quote it after the command ran, not before.
+The worker therefore reads a request after the tool call in progress returns, which the standard wait (one blocking command of at most ten minutes, reissued) bounds at ten minutes.
+A launched worker still needs its inbox folder granted (`permissions.additionalDirectories`, which `bin/fm-spawn.sh` writes), or its read of the record is refused in a permission-checked session.
+
 ## fm-ask wake-up line
 
 `bin/fm-ask.sh` types one wake-up line into an idle Claude target's Herdr tab, through `bin/fm-ring-idle-lib.sh`, when nothing else will start the target's turn: a leader that is open-not-listening, and a worker that is alive.

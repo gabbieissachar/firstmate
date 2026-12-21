@@ -45,6 +45,15 @@
 #   <exact message text; newlines are legal; a marked secondmate request keeps
 #    its from-firstmate marker and corr token verbatim in this body>
 #
+# Mid-turn delivery: the Stop hook below fires only when a turn ends, and a
+# worker held in one long turn (a blocking wait on a shared lock, hours long)
+# never ends one, so a request in its inbox would sit unread. A Claude worker
+# therefore also carries a PreToolUse step, bin/fm-task-inbox-pretool.sh, that
+# surfaces a waiting context-rollover request at its next tool call, once per
+# record. Only that request is surfaced mid-turn (fm_task_inbox_is_rollover_request):
+# its text is written to be read in the middle of a turn, and every other steer
+# still waits for the turn boundary.
+#
 # Claude hook notice: a Claude worker is also woken by the Stop hook
 # bin/fm-task-inbox-wake.sh, which types nothing and prints
 # fm_task_inbox_hook_notice, the doorbell line plus the exact command that
@@ -488,6 +497,31 @@ fm_task_inbox_hook_notice() {  # <record-path>...
     fm_task_inbox_ack_command "$rec"
     printf '\n'
   done
+}
+
+# The opening words of the context-rollover request a worker is sent
+# (bin/fm-rollover.sh worker_request prints them first, and owns the rest of the
+# request). They are what bin/fm-task-inbox-pretool.sh looks for to tell that
+# record apart from an ordinary steer.
+FM_TASK_INBOX_ROLLOVER_HEAD='Context rollover: your session has passed its context threshold'
+
+# 0 when <record-path> carries a context-rollover request: its body's first
+# line opens with the words above.
+fm_task_inbox_is_rollover_request() {  # <record-path>
+  local first
+  first=$(fm_task_inbox_body "$1" 2>/dev/null | sed -n '1p')
+  case "$first" in
+    "$FM_TASK_INBOX_ROLLOVER_HEAD"*) return 0 ;;
+  esac
+  return 1
+}
+
+# The text the PreToolUse step prints (bin/fm-task-inbox-pretool.sh): why this
+# arrives mid-turn, then the same doorbell line and acknowledging commands the
+# Stop-hook waiter prints.
+fm_task_inbox_pretool_notice() {  # <record-path>...
+  printf 'A steering message from Firstmate reached your inbox while you were in the middle of a turn. Your turn has not ended, so no later wake will deliver it: finish the step you are on, then read and act on it now.\n'
+  fm_task_inbox_hook_notice "$@"
 }
 
 # Ring the doorbell, best-effort: one endpoint-liveness pre-check, one advisory

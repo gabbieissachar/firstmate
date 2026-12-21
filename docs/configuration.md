@@ -1752,14 +1752,20 @@ The successor must then quote, from its session-start output, the last line of i
 Every roll appends one record to `state/rollover/audit.log` and queues one `check:` wake that firstmate turns into a one-line notice for the captain.
 
 A crewmate or scout rolls only on a known busy-state read, with no open decision, no unhandled steering message, and, for a ship, no no-mistakes validation run under way; a worker whose latest status is done or failed is not rolled.
-Idle is not required to be asked: a worker that is busy is asked too, and its request waits in its steering inbox until its turn ends.
+Idle is not required to be asked: a worker that is busy is asked too, and its request is read at its next tool call or, failing that, when its turn ends.
 An unknown or dead busy-state never passes, and a second mate must still read idle to be asked.
 Its request arrives through its steering inbox and asks it, at a safe stopping point, to commit what its instructions allow, write everything conversation-only down (a scout into its report too), and write a note for its successor to `data/<id>/handoffs/<UTC>.md` in the shape "The hand-off note" below describes.
 A worker answers on its status log with a correlated `paused` line when it is ready or a correlated `working` line to decline; it never answers with done, which would mean its task is finished.
-It is relaunched through `bin/fm-control.sh <id> relaunch --note-file` with that note, behind a wrapper and a facts block, which lands in its brief as a progress note, only after its own answer, a note that names every uncommitted path in its worktree, a scout's report written since the request, and a fresh quiet-state read, which for a worker that was busy when asked means a trusted idle.
+It is relaunched through `bin/fm-control.sh <id> relaunch --note-file` with that note, behind a wrapper and a facts block, which lands in its brief as a progress note, only after its own answer, a scout's report written since the request, a restart list that covers what it still runs (below), and a fresh quiet-state read, which for a worker that was busy when asked means a trusted idle.
+The worker's note is not held for leaving out an uncommitted path: the facts block lists them from git, and the note only says why they are uncommitted.
+A second mate's pointer document still has to name each of its home's uncommitted paths.
 The wait for its answer has two clocks: up to `FM_ROLLOVER_BUSY_WAIT` for the worker to read the request, then `FM_ROLLOVER_ANSWER_WAIT` from the moment it read it.
 At either deadline, and when `config/rollover-off` appears, the request is withdrawn so that a worker reaching it late does not stop its work for a restart that is not coming: a request nobody read is moved to the inbox's `handled/` folder, and one that was read gets one message calling it off.
 A request never read ends as held, with the agent left as it was.
+A worker held in one long turn, for example waiting on a shared lock with one blocking command it reissues, never ends a turn, so its Stop hook never fires and the inbox would sit unread.
+`bin/fm-spawn.sh` therefore wires a second Claude hook for every crewmate and scout, `bin/fm-task-inbox-pretool.sh` on `PreToolUse`, which surfaces a waiting rollover request once at the worker's next tool call.
+Only the rollover request is surfaced that way; every other steer still waits for the turn boundary.
+A worker launched before that wiring keeps its old settings until its next relaunch.
 A request read but never answered is left running under the same stuck-recovery notice as a mate.
 A worker that answered ready but is not restarted gets one message calling the roll off, so it does not wait for a restart that is not coming.
 
@@ -1792,14 +1798,19 @@ The record also carries `note_bytes=`, the size of the worker's note, and `note=
 
 ### Background tasks and the restart list
 
-A session with background tasks or monitors still rolls: a known background-task count above 0 in its gauge Stop record does not make it ineligible, while an unknown count (no Stop record) still does.
-Every request, for a second mate, a crewmate or scout, and the primary, asks the session to stop every background task and monitor it started, and to list each one under a `## Restart list` heading in its pointer document or note.
-Each entry gives the exact command the successor runs to start it again, or `not needed: <why>`.
+A session with background tasks or monitors still rolls: a known count above 0 in its gauge Stop record does not make it ineligible.
+A worker with no Stop record at all also still rolls, with its count unknown: a worker held in one long turn has never ended a turn, so it has none.
+A second mate always has one, because it must read idle, so an unknown count still refuses a second mate.
+Every request, for a second mate, a crewmate or scout, and the primary, asks the session to stop the background tasks and monitors it can stop without losing work, and to list every one it started under a `## Restart list` heading in its pointer document or note.
+Each entry gives the exact command the successor runs to start it again, or `not needed: <why>` (finished, or one that survives the restart).
+A task still running when the session answers ends with the restart, because the agent exits, so each of those needs an entry.
 The successor is told to start those entries again: a second mate's or the primary's session-start digest says so on its first line, and a worker's note opens that list with a line telling it to.
-The count is recorded with the attempt as the request goes out.
-After the answer the gate still needs exactly 0 background tasks, read from a gauge Stop record written since the answer, so a stale 0 cannot pass.
-When the recorded count was above 0 the gate also needs the heading with at least that many non-empty entries; it counts entries and never matches them to specific tasks.
-A request whose list falls short is held, with the agent left running, like any other refused gate.
+The count is recorded with the attempt as the request goes out, or as unknown when there was none.
+After the answer the gate needs a count from a gauge Stop record written since the answer, so a stale record cannot pass, and it does not need 0.
+It needs the heading with at least as many non-empty entries as that record counts as still running, and as the gauge counted when the request went out.
+It counts entries and never matches them to specific tasks.
+A list that falls short is held, with the agent left running, like any other refused gate.
+A task that survives the restart because it was started detached from Claude gets `not needed: it survives the restart` in the list, or the successor would start a second copy.
 
 ### Guardrails and tunables
 
@@ -1809,12 +1820,18 @@ The optional local, gitignored `config/rollover` file holds one tunable per line
 | --- | --- | --- |
 | `threshold` | `35` for a second mate, `30` for a crewmate or scout | percent of the session's own context window at which it becomes eligible, 1 to 100; a line for every session sets both kinds |
 | `floor` | `87000` | restart floor in tokens; a session rolls only with at least twice this many, so a roll at least halves its context |
-| `min-interval` | `7200` | seconds since the session's last attempt |
+| `min-interval` | `7200` | seconds since the start of the session's last attempt, after a roll that restarted it; a held or unanswered attempt has the retry clock instead (below) |
+| `retry-base` | `600` | seconds a session waits after an attempt that ended held or unanswered; doubled for each such attempt in a row |
+| `retry-cap` | `3600` | the longest the retry clock waits; it never waits longer than `min-interval` |
+| `high-water` | `60` | percent at which a session is judged against the urgent load bound; set for every session only |
+| `max-load-urgent` | three times `max-load` | 1-minute load average above which a session at or above `high-water` does not roll, never below `max-load`; set for every session only |
+| `stuck-after` | `7200` | seconds a live session may stay at or above its threshold with no restart before one `check:` notice names its blocker |
 | `daily-cap` | `0` | attempts per session in any 24 hours; `0` means no daily limit, and a positive number is a cap |
 | `fresh-every` | `0` | `0` is off; with N above 0, every Nth roll of a crewmate or scout asks for a note written from scratch instead of an update (5 is the value to try first, and nothing sets it); the roll count is the number of finished rolls in `state/rollover/<id>.sizes`, so `reset <id>` starts it again, and `FM_ROLLOVER_FRESH_EVERY`, when it is a number, overrides every line |
 | `max-load` | 8 per CPU | 1-minute load average above which no session rolls; set for every session only |
 
 An attempt is any roll that sent its request, restarted or not, because writing everything down is the cost.
+The long `min-interval` is counted from the start of an attempt that restarted the session, or is still under way.
 Blank lines and lines starting with `#` are skipped, and any other malformed line stops every roll until it is fixed.
 None of the four files is inherited by secondmate homes.
 
@@ -1824,6 +1841,40 @@ After each roll whose successor reports a size, the roll records the old and new
 When the last two rolls each ended above half the old size, rolls stop for that session, the pacing check says why, and one notice asks firstmate to tell the captain.
 `bin/fm-rollover.sh reset <id>` clears the breaker and the size history after someone has looked.
 The breaker covers second mates, crewmates, and scouts; the primary has none.
+
+### The retry clock
+
+A roll that ends held (the session declined, answered blocked, or the gate refused) or unanswered used to count as an attempt for the full `min-interval`, so one declined request kept the session out for two hours.
+Such an attempt now starts the session's retry clock, recorded in `state/rollover/<id>.retry` with the number of attempts in a row that ended that way.
+The next try waits `retry-base` seconds, doubled for each attempt in a row, up to `retry-cap`, and counted from the end of that attempt.
+With the defaults the waits are 10, 20, 40, and 60 minutes, then 60 minutes each, and never longer than `min-interval`.
+The cost is more requests: a session that keeps declining is asked about once an hour, and each request that gets as far as a note costs the worker one.
+A roll that restarts the session removes the record, and the long `min-interval` applies from that attempt.
+A roll that ends `failed` (the restart's outcome is unknown) keeps the long interval, since the session may have been stopped.
+`bin/fm-rollover.sh reset <id>` clears the retry clock as well as the breaker.
+
+### The load bound near the window
+
+`max-load` (8 per CPU) keeps a roll from starting on a host so busy that its relaunch and successor check would time out.
+It is right for a session just over its threshold, which can wait for a quieter pass, and wrong for one near its window: on a host whose load stayed far above the bound for a night, sessions at 77 to 93 percent were skipped every pass.
+A session at or above `high-water` (60 percent by default) is therefore judged against `max-load-urgent` instead, three times `max-load` unless set, and never below it.
+The cost is that such a roll starts on a loaded host, so its request, its relaunch and its successor check run slower and compete with the work that makes the load, and a roll that runs out of its waits is held and tried again on the retry clock.
+The alternative cost is higher: a session that waits for a quiet host reaches the end of its window and is compacted, which loses the conversation with no hand-off note.
+
+### Seeing why a session is not rolling
+
+`bin/fm-rollover.sh report` prints one line per Claude session of this home that is at or above its threshold, and per session rolled in the last day: its percent and threshold, its kind, the blocker in plain words, since when that blocker has held, when the next try is due, and how its last attempt ended.
+It reads the same verdict a pass does and changes nothing.
+The time a blocker has held is the time of the pass that first logged it, kept in `state/rollover/<id>.since`.
+The next try is the time a pacing blocker lifts (the retry clock or the minimum interval); for any other blocker it is the pass after the blocker clears, and a dry-run session is never tried.
+
+A live session that stays at or above its threshold for `stuck-after` seconds with no restart also queues one `check:` notice per blocker, so a stuck session reaches firstmate instead of sitting silent.
+The notice names the percent, how long the session has been over, and the blocker, in this script's own words, and points at `report`.
+It is queued once for each blocker the session has had, so a session that moves from one blocker to another is reported again.
+A session in dry-run, a finished task, and the primary queue none, and a session read below its threshold, or restarted, ends the record (`state/rollover/<id>.over` and `<id>.notified`).
+
+A worker's gauge is not trusted when its newest record is more than `FM_ROLLOVER_GAUGE_STALE_SECS` (3600) older than the last line of its own status log: the session now running is not the one the hooks of its worktree describe, for example after the captain restarted it from another folder.
+Its verdict then says so, instead of rolling a session on a context reading that is days old.
 
 ### The cache clock
 

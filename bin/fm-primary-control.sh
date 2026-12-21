@@ -87,7 +87,9 @@
 #     not Claude's busy signature;
 #   - a known background-task count in the session's gauge Stop record (unknown
 #     fails; any count above 0 is allowed, because the request asks the primary
-#     to stop those tasks, and gate and clear then need exactly 0);
+#     to stop those it can and to list the rest; gate and clear then need the
+#     count read from a Stop record written since the answer, and a restart list
+#     with at least that many entries);
 #   - the composer is proven empty with no dialog open;
 #   - no wake waits in the durable wake queue, so no rewake is about to start
 #     a turn;
@@ -108,7 +110,9 @@
 #     every absolute path it names exists. Its content is never printed: a
 #     refusal gives a count, not a line;
 #   - a gauge Stop record written at or after the answer, so the background
-#     task count describes the turn that answered;
+#     task count describes the turn that answered, and a "## Restart list" with
+#     at least that many non-empty entries, since a task still running when the
+#     primary answers ends with the clear;
 #   - when the gauge counted background tasks as the request went out (recorded
 #     in the request as bg=), a "## Restart list" heading in the pointer document
 #     with at least that many non-empty entries; only that count is checked,
@@ -398,9 +402,10 @@ check_crew() {
   return 0
 }
 
-# <any-count> (status, before a request) lets a known background-task count of
-# any size pass, since the request asks the primary to stop those tasks; gate
-# and clear, after its answer, need exactly 0.
+# A known background-task count of any size passes: before a request (status)
+# the request asks the primary to stop those tasks, and after its answer (gate
+# and clear) gate_checks needs the restart list to cover what still runs.
+# <any-count> only changes the wording of the refusal for an unknown count.
 check_quiet() {  # [any-count]
   local verdict raw rendered bg composer
   verdict=$(fm_busy_classify herdr "$T" claude "$ID" "$STATE")
@@ -416,13 +421,16 @@ check_quiet() {  # [any-count]
   rendered=$(fm_backend_herdr_rendered_busy_state "$T" claude)
   [ "$rendered" = idle ] || { no wait "its screen reads $rendered (Claude's busy footer, or an unreadable pane)"; return 1; }
   bg=$(gauge_field background_tasks)
-  if [ "${1:-}" = any-count ]; then
-    case "$bg" in
-      ''|*[!0-9]*) no wait "its background-task count is unknown (its gauge has no Stop record)"; return 1 ;;
-    esac
-  else
-    [ "$bg" = 0 ] || { no wait "its background tasks are '${bg:--}' (its gauge Stop record must show exactly 0)"; return 1; }
-  fi
+  case "$bg" in
+    ''|*[!0-9]*)
+      if [ "${1:-}" = any-count ]; then
+        no wait "its background-task count is unknown (its gauge has no Stop record)"
+      else
+        no wait "its background-task count is unknown (its gauge Stop record carries none)"
+      fi
+      return 1
+      ;;
+  esac
   : > "$FM_COMPOSER_DIALOG_SINK"
   composer=$(fm_backend_composer_state herdr "$T" 2>/dev/null) || composer=unknown
   if [ -s "$FM_COMPOSER_DIALOG_SINK" ]; then
@@ -530,7 +538,7 @@ check_restart_list() {  # <handoff>
 }
 
 gate_checks() {  # <corr> <handoff>
-  local stop_ts
+  local stop_ts bg have
   check_identity || return 1
   check_answer "$1" "$2" || return 1
   check_handoff "$2" || return 1
@@ -541,6 +549,16 @@ gate_checks() {  # <corr> <handoff>
   if [ "$stop_ts" -lt "$ANSWER_TS" ]; then
     no wait "no gauge Stop record since its answer, so its background-task count is not current"
     return 1
+  fi
+  # A task still running ends with the clear, so each one needs a restart-list
+  # entry (the count is the Stop record's, read at the turn that answered).
+  bg=$(gauge_field background_tasks)
+  if [ "$bg" -gt 0 ]; then
+    have=$(fm_rollover_restart_list_entries "$2")
+    [ "$have" -ge "$bg" ] || {
+      no refused "$bg background tasks were still running when it answered, and its pointer document has $have entries under \"## Restart list\""
+      return 1
+    }
   fi
   return 0
 }
@@ -681,7 +699,7 @@ cmd_request() {
       printf '%s\n' "   Your working tree $(fm_meta_get "$REC" worktree) has uncommitted changes. Under a heading \"## Uncommitted changes\" in that document, name each of these paths and why it stays uncommitted: $named."
     fi
     printf '%s\n' "   $(fm_rollover_restart_list_text "that document" "$bg")"
-    printf '%s\n' "3. Stop every background task and monitor you started, and answer or explicitly park every open decision."
+    printf '%s\n' "3. Stop the background tasks and monitors you can stop without losing work (any still running when you answer ends with the clear, so it must be on the restart list), and answer or explicitly park every open decision."
     printf '%s\n' "4. Then run: FM_HOME=$(shell_quote "$FM_HOME") $(shell_quote "$FM_ROOT/bin/fm-primary-control.sh") answer $CORR done"
     printf '%s\n' "   If something you hold cannot be persisted, run the same command with \`blocked \"<what and why>\"\` in place of \`done\`, and the clear will not happen. Acknowledge this wake as usual, start no new work after answering, and end your turn."
   } > "$RDIR/primary-request.md" || die "cannot write the request text"

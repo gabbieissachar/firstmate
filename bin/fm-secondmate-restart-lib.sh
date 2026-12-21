@@ -53,7 +53,7 @@ FM_SECONDMATE_PERSIST_REQUEST='Firstmate was updated and I am about to restart y
 # pointer document must name before the restart may run. <background-tasks> is
 # the gauge's count of the mate's background tasks when the request goes out
 # (fm-secondmate-restart.sh reads it from FM_ROLLOVER_BG); the mate is asked to
-# stop them and to list how to start each again.
+# stop those it can and to list how to start each again.
 fm_secondmate_rollover_request() {  # <handoff-path> [<dirty-paths>] [<background-tasks>]
   local handoff=$1 dirty=${2:-} bg=${3:-} named
   printf '%s\n' "Context rollover: your session has passed its context threshold, so I am about to restart your agent to save tokens. The restart drops this conversation and keeps every durable record. Before that, do these three things in order."
@@ -64,24 +64,30 @@ fm_secondmate_rollover_request() {  # <handoff-path> [<dirty-paths>] [<backgroun
     printf '%s\n' "   Your home has uncommitted changes. Under a heading \"## Uncommitted changes\" in that document, name each of these paths and why it stays uncommitted: $named."
   fi
   printf '%s\n' "   $(fm_rollover_restart_list_text "that document" "$bg")"
-  printf '%s\n' "3. Stop every background task and monitor you started, then reply on your parent channel with a done line saying it is finished, or saying what you deliberately left out and why. If something you hold cannot be persisted, reply with a blocked line naming it instead, and I will not restart you. Start no new work after replying."
+  printf '%s\n' "3. Stop the background tasks and monitors you can stop without losing work (any still running when you reply ends with the restart, so it must be on the restart list), then reply on your parent channel with a done line saying it is finished, or saying what you deliberately left out and why. If something you hold cannot be persisted, reply with a blocked line naming it instead, and I will not restart you. Start no new work after replying."
 }
 
 # The restart-list contract every rollover variant shares (bin/fm-rollover.sh
 # for second mates and workers, bin/fm-primary-control.sh for the primary): a
-# session with background tasks is asked to stop them and to list, under a
-# "## Restart list" heading in its pointer document or note, each one with the
-# exact command its successor runs to start it again, or "not needed: <why>".
-# The request text and the structural count below are the whole contract; the
-# gate checks only that the list has as many entries as the gauge counted
-# background tasks when the request went out, never which entry is which task.
+# session is asked to stop the background tasks and monitors it can stop, and to
+# list every one it started under a "## Restart list" heading in its pointer
+# document or note, each with the exact command its successor runs to start it
+# again, or "not needed: <why>". A task still running when the session answers
+# ends with the restart (the agent exits), so it is the list that gets it back:
+# each gate needs a gauge Stop record written since the answer, and needs the
+# list to have at least as many non-empty entries as tasks that record counts
+# still running, and as the gauge counted when the request went out. It counts
+# entries and never matches one to a task, and it does not ask for 0 running.
+# <background-tasks> is the gauge's count as the request went out: a number, or
+# "-" when the session had no Stop record yet (a worker held in one long turn).
 fm_rollover_restart_list_text() {  # <where> [<background-tasks>]
   local where=$1 bg=${2:-} tail
   case "$bg" in
+    -) tail="Your context gauge has no count yet, so list every one you started." ;;
     ''|0|*[!0-9]*) tail="Leave the heading out if you started none." ;;
     *) tail="Your context gauge shows $bg running, so list at least $bg entries." ;;
   esac
-  printf '%s' "Under a heading \"## Restart list\" in $where, list every background task and monitor you started, one entry per line, each giving the exact command your successor runs to start it again, or \"not needed: <why>\". $tail"
+  printf '%s' "Under a heading \"## Restart list\" in $where, list every background task and monitor you started, one entry per line, each giving the exact command your successor runs to start it again, or \"not needed: <why>\" (finished, or one that survives the restart). Stop the ones you can stop without losing work; any still running when you answer ends with the restart, so each of those needs an entry. $tail"
 }
 
 # The number of non-empty entries under the "## Restart list" heading of <file>:
