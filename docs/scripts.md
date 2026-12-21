@@ -28,7 +28,8 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-review-only.sh`      | Switch the review-only posture on or off and print the review of open and held items; `fm-review-only-lib.sh` owns the posture predicate |
 | `fm-ctx-gauge.sh`        | Record each Claude session's context usage from its status line and Stop hook, and report it per session |
 | `fm-rollover.sh`         | Judge Claude second mates, crewmates, scouts, and the primary for an automatic context rollover and run one: persist, then restart a mate or worker or clear the primary, and check the successor; a worker's note has fixed headings, a facts block and wrapper read by code, and one rollover note kept in its brief; `reset <id>` clears a stopped session's breaker and retry clock, and `report` lists each session over its threshold with its blocker, since when, and its next try |
-| `fm-primary-control.sh`  | Control plane for the primary's context rollover: its pane and session record, busy-state hook, request and answer, compaction checks, and the one verified `/clear` |
+| `fm-primary-control.sh`  | Control plane for the primary's context rollover: its pane and session record, busy-state hook, request and answer, compaction checks, and the one verified `/clear`; a secondmate home that opted in with `config/rollover-primary-leader` uses it for its own session |
+| `fm-rollover-owner-lib.sh` | Lease, attempt stamp, and bound that give a leader's session one owner at a time between its parent's pass and its own home's pass |
 | `fm-on.sh`               | Execute one tracked Firstmate command in a configured remote secondmate home, using its job worker except for the doctor bootstrap |
 | `fm-remote-job-lib.sh`   | Shared bounded remote job queue, worker readiness, LaunchAgent contract, and filesystem-composed PATH |
 | `fm-remote-job-worker.sh` | Long-lived remote queue worker for tracked `fm-*.sh` commands in the account runtime |

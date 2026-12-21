@@ -1730,7 +1730,7 @@ The skill text owns the marker spelling, the tick order, and the reinforcement r
 
 When a Claude second mate's, crewmate's, or scout's context passes a threshold of its own window, the watcher can ask it to persist what it holds only in conversation, restart it, and check its successor.
 `bin/fm-watch.sh` runs one detached `bin/fm-rollover.sh tick` pass every `FM_ROLLOVER_SECS`, and that script's header owns the eligibility list, the requests, the successor checks, and the record formats.
-Local Claude sessions roll, and so does this home's own Claude session once it is registered, under its own switches ("The primary session" below); other harnesses and remote second mates are skipped with a logged reason.
+Local Claude sessions roll, and so does this home's own Claude session once it is registered, under its own switches ("The primary session" below), and a secondmate home's own session when that home opted in ("A leader's own session" below); other harnesses and remote second mates are skipped with a logged reason.
 
 ### Dry-run, live rolling, and the off switch
 
@@ -1825,6 +1825,8 @@ The optional local, gitignored `config/rollover` file holds one tunable per line
 | `retry-cap` | `3600` | the longest the retry clock waits; it never waits longer than `min-interval` |
 | `high-water` | `60` | percent at which a session is judged against the urgent load bound; set for every session only |
 | `max-load-urgent` | three times `max-load` | 1-minute load average above which a session at or above `high-water` does not roll, never below `max-load`; set for every session only |
+| `owner-bound` | `1800` | seconds after the other owner's attempt on a leader's session during which a roll of that session does not start, set for every session only; see "A leader's own session" |
+| `parent-fresh` | `900` | seconds a leader's own pass waits after its parent's pass last judged it eligible, set for every session only |
 | `stuck-after` | `7200` | seconds a live session may stay at or above its threshold with no restart before one `check:` notice names its blocker |
 | `daily-cap` | `0` | attempts per session in any 24 hours; `0` means no daily limit, and a positive number is a cap |
 | `fresh-every` | `0` | `0` is off; with N above 0, every Nth roll of a crewmate or scout asks for a note written from scratch instead of an update (5 is the value to try first, and nothing sets it); the roll count is the number of finished rolls in `state/rollover/<id>.sizes`, so `reset <id>` starts it again, and `FM_ROLLOVER_FRESH_EVERY`, when it is a number, overrides every line |
@@ -1899,6 +1901,38 @@ The optional `config/rollover-primary-handoff-dir` names one absolute, existing 
 Its tunables are `config/rollover` lines for the session id `primary`, which is reserved.
 A primary that never answers is not cleared, and the notice asks firstmate to tell the captain.
 None of these files is inherited by secondmate homes.
+
+### A leader's own session
+
+A leader is a second mate whose own session needs rolling like any other.
+Its parent's pass rolls it only while the parent is running and `config/rollover-live` covers it, and a leader whose parent is down (as the main firstmate was on 2026-12-21) has nobody to do it.
+A secondmate home can therefore opt in to rolling its own session, by the primary's own mechanism, behind one explicit file in that home.
+The opt-in is a regular `config/rollover-primary-leader` file in the leader's home (never a symlink), local, gitignored, not inherited, and created by nobody but the owner.
+Without it every `bin/fm-primary-control.sh` subcommand but `hook` refuses in a secondmate home, as before, and the home's own pass logs that its parent rolls its session.
+
+With it the home's own session is the primary of that home: it registers with `bin/fm-primary-control.sh register`, is judged by that home's own `bin/fm-rollover.sh tick` only after it registered and only when `config/rollover-primary-live` exists in that home (without it a pass logs what it would do), and `config/rollover-primary-off` and `config/rollover-off` stop it.
+Every check, the request, the answer, the gate, and the `/clear` typed into the registered pane are the primary's, unchanged: the session identity proofs, the quiet-state rule, the governor charter's five compaction checks, and the pointer-document gate.
+Its tunables are the `primary` lines of that home's `config/rollover`, with the second mate's 35 percent threshold by default, and the pointer documents go to that home's `data/handoffs/`.
+Three things differ from the main primary.
+The gauge is read from the parent's state directory, because the settings file the parent launched the leader with writes its statusLine and Stop records there (and its statusLine outranks any in the home), so a leader whose parent's state directory is gone is never judged.
+`fm-primary-control.sh wiring` prints only the four busy-state hooks for a leader, because the home's tracked `.claude/settings.json` already runs the session-start digest on every session start, `/clear` included, so the successor's first digest line names the pointer document.
+The open chat is cleared and not carried over, which the captain accepted for leaders on 2026-12-19.
+
+Exactly one pass acts for a leader's session at a time, whichever is up.
+The leader's parent rolls it, as for any second mate, when the parent is up and live for it: whenever the parent's pass judges the mate eligible while `config/rollover-live` covers it, it writes the time to `state/rollover/.parent-eligible` in the leader's home (only a home that opted in), and the home's own pass waits while that is under `parent-fresh` seconds old (900, three passes).
+Otherwise, with the parent not running, not live for it, or not finding it eligible, the home's own pass rolls it.
+A race between the two is decided by a lease: a roll takes `state/rollover/.lease` in the leader's home (a directory made by `mkdir`, holding its owner, its process id, and its time) before it sends anything, and keeps it until it ends, and the other side refuses while a live lease is held (its process is alive and it is under four hours old).
+Each side also stamps `state/rollover/.attempt` with its owner and the time when it takes the lease, and refuses for `owner-bound` seconds (1800) after the other side's stamp, so a side that just held or failed is not followed at once by the other asking the same session again.
+`bin/fm-rollover-owner-lib.sh` owns the primitives, and `tests/fm-primary-control.test.sh` proves that two passes started together for one leader produce one owner and one `/clear`.
+
+To arm it in one leader's home, run these steps there, in order; nothing in firstmate runs any of them:
+
+1. Create the opt-in: `touch config/rollover-primary-leader`.
+2. Merge the output of `FM_HOME=<leader home> bin/fm-primary-control.sh wiring` into the leader's project-local Claude settings (`.claude/settings.local.json`), then restart the leader's session so it loads the hooks.
+3. From that new session, in its Herdr pane: `FM_HOME=<leader home> bin/fm-primary-control.sh register`. A restart makes a new process, so register comes after it, never before.
+4. Create the live switch: `touch config/rollover-primary-live`. Until then `bin/fm-rollover.sh check --primary` and the pass's log lines show what it would do.
+
+Disarm by removing `config/rollover-primary-live` (dry-run), or `config/rollover-primary-leader` (the parent rolls it again).
 
 ## Stow guard (config/stow-guard)
 
