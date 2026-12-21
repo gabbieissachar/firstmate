@@ -1565,7 +1565,7 @@ LOG
 # a back-off and a cap, measured from the end of that attempt; the long minimum
 # interval is kept for a roll that restarted.
 test_a_held_attempt_has_its_own_retry_clock_with_a_back_off() {
-  local dir id att out
+  local dir id att cnt out
   ago() { printf '%s' "$(( $(date +%s) - $1 ))"; }
   dir=$(new_case retry)
   id=$(cat "$dir/id")
@@ -1573,9 +1573,8 @@ test_a_held_attempt_has_its_own_retry_clock_with_a_back_off() {
   printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
   rollover "$dir" roll "$id" >/dev/null
   assert_grep "outcome=held" "$dir/home/state/rollover/audit.log" "a decline must hold the roll"
-  set -- $(cat "$dir/home/state/rollover/$id.retry")
-  att=$2
-  assert_equals 1 "$3" "the first held attempt in a row must record a count of 1"
+  read -r _ att cnt < "$dir/home/state/rollover/$id.retry"
+  assert_equals 1 "$cnt" "the first held attempt in a row must record a count of 1"
   assert_equals "$att" "$(tail -n 1 "$dir/home/state/rollover/$id.attempts")" "the retry record must name the attempt it describes"
   out=$(rollover "$dir" check "$id")
   assert_contains "$out" "its last attempt ended without a restart" "a held attempt must read as the retry clock"
@@ -1724,6 +1723,7 @@ test_the_report_names_the_blocker_since_when_and_the_next_try() {
   id=$(cat "$dir/id")
   now=$(date +%s)
   out=$(rollover "$dir" report)
+  assert_not_contains "$out" "No such file" "a session with no retry record must not leak a shell error into the report"
   assert_contains "$out" "rollover report, 20" "the report must open with a header line"
   assert_contains "$out" "1 over their threshold, 0 rolled in the last day" "the header must count both groups"
   assert_contains "$out" "$id | ship | 40% of 30% | blocker: it is eligible, but dry-run (config/rollover-crew-live does not cover it), so nothing is sent | held - | next try: never while it is dry-run | last attempt: no attempt yet" \
@@ -1759,6 +1759,7 @@ test_the_report_shows_a_session_rolled_in_the_last_day() {
   set_gauge "$dir" 8 1000000 80000 0 successor-1 0
   rm -f "$dir/home/state/ctx/old-w-1.json" "$dir/home/state/ctx/old-w-1.stop.json"
   out=$(rollover "$dir" report)
+  assert_not_contains "$out" "No such file" "an attempt with no retry record must not leak a shell error into the report"
   assert_contains "$out" "0 over their threshold, 1 rolled in the last day" "a rolled session under its threshold must be counted"
   assert_contains "$out" "$id | ship | 8% of 30% | under its threshold now | last attempt: restarted " "its last attempt must be shown"
   pass "a session rolled in the last day shows its last attempt under its threshold"

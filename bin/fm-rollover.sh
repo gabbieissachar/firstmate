@@ -646,7 +646,8 @@ retry_file() { printf '%s/%s.retry' "$RDIR" "$1"; }
 # Prints "<end> <attempt> <count>" for <id>, nothing when there is no usable record.
 retry_read() {  # <id>
   local end='' att='' cnt=''
-  read -r end att cnt < "$(retry_file "$1")" 2>/dev/null || true
+  [ -f "$(retry_file "$1")" ] || return 1
+  read -r end att cnt < "$(retry_file "$1")" || true
   case "$end" in ''|*[!0-9]*) return 1 ;; esac
   case "$att" in ''|*[!0-9]*) return 1 ;; esac
   case "$cnt" in ''|*[!0-9]*) return 1 ;; esac

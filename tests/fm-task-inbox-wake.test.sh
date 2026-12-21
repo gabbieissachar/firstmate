@@ -330,7 +330,7 @@ test_pretool_surfaces_a_rollover_request_once() {
   mkdir -p "$inbox"
   out=$(: | FM_TASK_INBOX="$inbox" bash "$PRETOOL") || fail "an empty inbox must exit 0"
   [ -z "$out" ] || fail "an empty inbox printed something: $out"
-  out=$(: | FM_TASK_INBOX= bash "$PRETOOL") || fail "no inbox named must exit 0"
+  out=$(: | FM_TASK_INBOX='' bash "$PRETOOL") || fail "no inbox named must exit 0"
   [ -z "$out" ] || fail "no inbox named printed something: $out"
 
   write_record "$state" t1 'please also check Y'
@@ -345,6 +345,7 @@ Finish the step you are on, then do these in order."
   [ "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.hookEventName')" = PreToolUse ] || fail "the output must be PreToolUse hook output: $out"
   printf '%s' "$out" | jq -r '.hookSpecificOutput.additionalContext' > "$TMP_ROOT/pretool/ctx"
   grep -qF 'reached your inbox while you were in the middle of a turn' "$TMP_ROOT/pretool/ctx" || fail "the notice must say it arrived mid-turn: $out"
+  # shellcheck disable=SC2016 # the doorbell line carries the literal $FM_TASK_INBOX
   grep -qxF ': Firstmate instruction waiting: read, act on and mv each "$FM_TASK_INBOX"/*.msg to handled/.' "$TMP_ROOT/pretool/ctx" \
     || fail "the notice must carry the constant doorbell line: $out"
   [ "$(grep -c "^$ACK " "$TMP_ROOT/pretool/ctx")" -eq 1 ] || fail "the notice must name one acknowledging command, for the request only: $out"
