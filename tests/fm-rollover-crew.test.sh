@@ -1612,7 +1612,7 @@ test_a_held_attempt_has_its_own_retry_clock_with_a_back_off() {
 
   # A newer attempt under way is judged by the minimum interval from its start.
   printf '%s %s 1\n' "$(ago 5000)" "$att" > "$dir/home/state/rollover/$id.retry"
-  printf '%s\n' "$(ago 30)" >> "$dir/home/state/rollover/$id.attempts"
+  printf '%s\n' "$(( $(tail -n 1 "$dir/home/state/rollover/$id.attempts") + 5 ))" >> "$dir/home/state/rollover/$id.attempts"
   expect_refusal "$dir" "under the 7200s minimum interval" "an attempt the retry record does not describe keeps the long interval"
 
   # reset clears the retry clock too.
