@@ -68,3 +68,29 @@ fm_secondmate_parent_record_parse() {
   FM_SECONDMATE_PARENT_ROUTE=$route
   FM_SECONDMATE_PARENT_HOST=$parent_host
 }
+
+# A second mate's Claude session is launched with a settings file whose statusLine
+# and Stop step write its context gauge into its PARENT's state directory
+# (bin/fm-spawn.sh passes the launching home's state), so when that mate's own
+# home judges its own session (bin/fm-rollover.sh and bin/fm-primary-control.sh in
+# a leader home, docs/configuration.md "A leader's own session") the records are
+# in the parent's state/ctx, not in its own. Prints the state directory to read
+# them from: <state> when it holds the session's statusline record or this is not
+# a secondmate home, else the parent's state when a local binding names a parent
+# state that holds it, else <state>. The parent's directory is read, never written,
+# and it holds the records whether or not the parent's session is running.
+fm_gauge_state_for_session() {  # <home> <state> <session-id>
+  local home=$1 state=$2 sid=$3 parent_state
+  if [ -f "$state/ctx/$sid.json" ] || [ ! -f "$home/.fm-secondmate-home" ]; then
+    printf '%s' "$state"
+    return 0
+  fi
+  if fm_secondmate_parent_record_parse "$home/.fm-secondmate-parent" && [ "$FM_SECONDMATE_PARENT_ROUTE" = local ]; then
+    parent_state="$FM_SECONDMATE_PARENT_HOME/state"
+    if [ -f "$parent_state/ctx/$sid.json" ]; then
+      printf '%s' "$parent_state"
+      return 0
+    fi
+  fi
+  printf '%s' "$state"
+}

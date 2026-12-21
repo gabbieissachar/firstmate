@@ -681,6 +681,85 @@ test_gate_lets_running_tasks_ride_on_the_list_and_needs_a_fresh_record() {
   pass "the gate lets a running task ride on the restart list, refuses one with no entry, and refuses a Stop record older than the answer"
 }
 
+# A leader is a second mate whose own home may also roll its session (the home
+# opts in with config/rollover-primary-leader; tests/fm-primary-control.test.sh
+# covers that side). The parent's pass shares one owner at a time with it: it
+# refuses while the home's own pass holds the lease or attempted within the owner
+# bound, takes the lease and stamps its attempt when it rolls, and tells the home
+# it is up and live for it when it judges the mate eligible.
+test_a_second_mate_that_opted_in_has_one_owner_with_its_parent() {
+  local dir smhome holder now out
+  now=$(date +%s)
+  dir=$(new_case leader-parent)
+  smhome="$dir/sm1-home"
+  mkdir -p "$smhome/config" "$smhome/state/rollover"
+  owner_lib() { bash -c '. "$1/bin/fm-wake-lib.sh"; . "$1/bin/fm-rollover-owner-lib.sh"; shift; "$@"' _ "$ROOT" "$@"; }
+  # A home that never opted in is unaffected by a lease or a stamp in it.
+  /bin/sleep 600 & holder=$!
+  owner_lib fm_owner_lease_take "$smhome" self "$holder" || fail "fixture: the lease could not be taken"
+  printf 'self %s\n' "$((now - 60))" > "$smhome/state/rollover/.attempt"
+  rollover "$dir" check sm1 >/dev/null || fail "a home that did not opt in must not hold its parent's pass"
+  : > "$smhome/config/rollover-primary-leader"
+  expect_refusal "$dir" "the second mate's own pass holds an open roll on its session (started" "a live lease of the home's own pass must hold the parent"
+  : > "$dir/fake/literal"
+  : > "$dir/home/config/rollover-live"
+  rollover "$dir" roll sm1 >/dev/null
+  assert_grep "roll not started: the second mate's own pass holds an open roll on its session" "$dir/home/state/rollover/log" \
+    "a roll started under the home's own lease must not start"
+  assert_no_grep '/exit' "$dir/fake/literal" "a parent roll under the home's own lease stopped the session"
+  assert_absent "$dir/home/state/rollover/sm1.attempts" "a refused roll must not spend an attempt"
+  kill "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true
+  expect_refusal "$dir" "the second mate's own pass attempted a roll 1m ago, within the 1800s owner bound, so its parent waits" \
+    "an attempt by the home's own pass within the bound must hold the parent"
+  printf 'self %s\n' "$((now - 2000))" > "$smhome/state/rollover/.attempt"
+  rollover "$dir" check sm1 >/dev/null || fail "an attempt past the owner bound must not hold the parent"
+  printf 'parent %s\n' "$((now - 60))" > "$smhome/state/rollover/.attempt"
+  rollover "$dir" check sm1 >/dev/null || fail "the parent's own attempt must not hold the parent"
+  printf 'self %s\n' "$((now - 60))" > "$smhome/state/rollover/.attempt"
+  printf 'owner-bound 30\n' > "$dir/home/config/rollover"
+  rollover "$dir" check sm1 >/dev/null || fail "owner-bound must set the bound"
+  rm -f "$dir/home/config/rollover" "$smhome/state/rollover/.attempt"
+
+  # Presence: a pass that finds the mate eligible while the live switch covers it
+  # marks the home, and only then; the roll itself is held off here by a held lock.
+  : > "$dir/home/config/rollover-live"
+  mkdir -p "$dir/home/state/rollover/.rolling"
+  /bin/sleep 600 & holder=$!
+  printf '%s\n' "$holder" > "$dir/home/state/rollover/.rolling/pid"
+  rollover "$dir" tick >/dev/null
+  assert_present "$smhome/state/rollover/.parent-eligible" "a live pass that finds the mate eligible must mark its home"
+  assert_contains "$(rollover "$dir" check sm1)" "eligible: " "the mark must not hold the parent itself"
+  rm -f "$smhome/state/rollover/.parent-eligible"
+  rm -f "$dir/home/config/rollover-live"
+  rollover "$dir" tick >/dev/null
+  assert_absent "$smhome/state/rollover/.parent-eligible" "a dry-run pass must not tell the home its parent is live for it"
+  : > "$dir/home/config/rollover-live"
+  rm -f "$smhome/config/rollover-primary-leader"
+  rollover "$dir" tick >/dev/null
+  assert_absent "$smhome/state/rollover/.parent-eligible" "a home that did not opt in must not be written to"
+  kill "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true
+  rm -rf "$dir/home/state/rollover/.rolling"
+  out=
+  pass "the parent's pass refuses under the home's own lease or recent attempt, and marks an opted-in home when it is live for it"
+}
+
+# The parent's own roll takes the lease and stamps its attempt, and releases the
+# lease when the roll ends.
+test_a_parent_roll_of_an_opted_in_leader_stamps_and_releases() {
+  local dir smhome
+  dir=$(new_case leader-roll)
+  smhome="$dir/sm1-home"
+  mkdir -p "$smhome/config"
+  printf '/config/\n' >> "$(git -C "$smhome" rev-parse --git-path info/exclude)"
+  : > "$smhome/config/rollover-primary-leader"
+  printf 'sm1\n' > "$dir/home/config/rollover-live"
+  rollover "$dir" roll sm1 >/dev/null
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "the parent's roll must restart the leader"
+  assert_contains "$(cat "$smhome/state/rollover/.attempt")" "parent " "the roll must stamp its attempt for the home's own pass"
+  assert_absent "$smhome/state/rollover/.lease" "the lease must be released when the roll ends"
+  pass "a parent roll of an opted-in leader stamps its attempt and releases the lease"
+}
+
 test_live_roll_reports_a_misquoting_successor() {
   local dir
   dir=$(new_case misquote)
@@ -738,6 +817,8 @@ test_dirty_home_must_be_named
 test_live_roll_asks_waits_restarts_and_verifies
 test_background_tasks_need_a_restart_list_at_the_gate
 test_gate_lets_running_tasks_ride_on_the_list_and_needs_a_fresh_record
+test_a_second_mate_that_opted_in_has_one_owner_with_its_parent
+test_a_parent_roll_of_an_opted_in_leader_stamps_and_releases
 test_live_roll_reports_a_misquoting_successor
 test_digest_first_line_names_pending_handoff
 

@@ -65,7 +65,8 @@
 # conversation; judge_scope owns the check.
 #
 # Scope: Claude second mates, crewmates, and scouts of this home, and the
-# primary (below). A secondmate home's own session (its parent rolls it),
+# primary (below). A secondmate home's own session is rolled by its parent
+# unless that home opted in to its own pass ("A leader's own session", below),
 # other harnesses (Pi and Codex are deferred), and remote second mates (their
 # busy-state and gauge records are not readable here) are skipped with a
 # logged reason. The id `primary` names the primary and is reserved.
@@ -220,7 +221,9 @@
 #                         max-load-urgent (all sessions only, default three times
 #                         max-load, never below it), retry-base (seconds, 600),
 #                         retry-cap (seconds, 3600), and stuck-after (seconds,
-#                         7200; the stuck notice below).
+#                         7200; the stuck notice below), owner-bound and
+#                         parent-fresh (seconds, all sessions only, 1800 and 900;
+#                         a leader's own session below).
 #                         Blank lines and lines starting with # are skipped.
 #                         Anything else stops every roll until it is fixed.
 #
@@ -334,6 +337,22 @@
 # state/.lock unchanged, rebinds the record, and removes the marker. An
 # unconfirmed successor keeps the marker until a later pass sees a new id.
 #
+# A leader's own session. A secondmate home (a leader) whose parent is not
+# running has nobody to roll its session, so a home may opt in, with a regular
+# config/rollover-primary-leader file (nothing in firstmate creates it), to roll
+# its own session by the primary's own mechanism: the same registration,
+# checks, request, and /clear in its pane (bin/fm-primary-control.sh), judged by
+# this home's own pass under the same config/rollover-primary-live and -off
+# switches and the primary lines of config/rollover (threshold 35 percent, as
+# for a second mate). Its gauge is read from its parent's state directory,
+# where the settings file its parent launched it with writes it. One owner
+# acts for the session at a time, by the lease, the attempt stamp, and the
+# parent's presence mark described under "One owner for a leader's session"
+# in the code (bin/fm-rollover-owner-lib.sh owns the primitives): the parent
+# rolls it when its pass is up and live for it, and the home's own pass
+# otherwise, never both. The tunables `owner-bound` (1800 s) and `parent-fresh`
+# (900 s) set the two bounds. The open chat is cleared, not carried over.
+#
 # Environment knobs (seconds):
 #   FM_ROLLOVER_IDLE_WAIT    gate's wait for the ready answer and quiet state (600)
 #   FM_ROLLOVER_VERIFY_WAIT  wait for the successor's helm and its answer (1200)
@@ -385,6 +404,10 @@ esac
 . "$SCRIPT_DIR/fm-secondmate-restart-lib.sh"
 # shellcheck source=bin/fm-driver-lib.sh
 . "$SCRIPT_DIR/fm-driver-lib.sh"
+# shellcheck source=bin/fm-secondmate-parent-lib.sh
+. "$SCRIPT_DIR/fm-secondmate-parent-lib.sh"
+# shellcheck source=bin/fm-rollover-owner-lib.sh
+. "$SCRIPT_DIR/fm-rollover-owner-lib.sh"
 
 IDLE_WAIT=${FM_ROLLOVER_IDLE_WAIT:-600}
 VERIFY_WAIT=${FM_ROLLOVER_VERIFY_WAIT:-1200}
@@ -558,6 +581,10 @@ EOF
       retry-base|retry-cap|stuck-after)
         [ "$b" -ge 1 ] || { CONF_ERR="config/rollover line $n: $key must be at least 1 second"; return 1; }
         ;;
+      owner-bound|parent-fresh)
+        [ "$a" = '*' ] || { CONF_ERR="config/rollover line $n: $key applies to every session"; return 1; }
+        [ "$b" -ge 1 ] || { CONF_ERR="config/rollover line $n: $key must be at least 1 second"; return 1; }
+        ;;
       floor|min-interval) ;;
       *) CONF_ERR="config/rollover line $n: unknown key '$key'"; return 1 ;;
     esac
@@ -721,9 +748,99 @@ roll_lock_take() {
 }
 
 roll_lock_release() {
+  fm_owner_lease_release
   [ "$ROLL_LOCK_HELD" = 1 ] || return 0
   rm -rf -- "$ROLL_LOCK"
   ROLL_LOCK_HELD=0
+}
+
+# --- one owner for a leader's session ----------------------------------------------
+#
+# A leader is a second mate whose own Claude session can be rolled by two passes:
+# its parent's (judge_scope kind secondmate, roll_mate: the session is restarted
+# through fm-control relaunch) and its own home's (judge_primary in that home,
+# cmd_roll_primary: /clear typed into its pane), the latter only when the home
+# opted in with config/rollover-primary-leader. Exactly one of them acts for a
+# session at a time, by three rules every roll checks in its verdict and again
+# when it starts:
+#   - the lease: <leader-home>/state/rollover/.lease is a directory made by mkdir,
+#     which holds `owner` (parent or self), the roller's `pid`, and `at`, for the
+#     whole roll. A side refuses while the other holds a live lease (its roller's
+#     pid is alive and it is under four hours old), so two rolls racing for one
+#     session start exactly one.
+#   - the attempt stamp: <leader-home>/state/rollover/.attempt holds "<owner>
+#     <epoch>" of the last attempt by either side, written when a roll takes the
+#     lease. A side refuses for `owner-bound` seconds (1800) after the other's.
+#   - the parent's presence: when its pass judges the mate eligible while the live
+#     switch covers it, the parent writes the epoch to
+#     <leader-home>/state/rollover/.parent-eligible, only in a home that opted
+#     in. The home's own pass defers to the parent while that is under
+#     `parent-fresh` seconds (900, three passes) old, and acts for itself when it
+#     is older or absent: the parent is not running, or does not cover it.
+# The roll lock (.rolling) stays per home and unchanged.
+# 0 when the other side attempted on <home> within the owner bound; prints how
+# many seconds ago.
+other_attempted() {  # <home> <me>
+  fm_owner_other_attempted "$1" "$2" "$(conf_get owner-bound '*' 1800)"
+}
+
+leader_opt_in() {  # <home>
+  [ -f "$1/config/rollover-primary-leader" ] && [ ! -L "$1/config/rollover-primary-leader" ]
+}
+
+# The refusals for the parent's roll of a second mate whose home opted in to its
+# own pass. Run after the mate's home is known (RV_HOME).
+judge_owner_parent() {
+  local held age
+  leader_opt_in "$RV_HOME" || return 0
+  if held=$(fm_owner_lease_holder "$RV_HOME") && [ "${held%% *}" != parent ]; then
+    rv ineligible "the second mate's own pass holds an open roll on its session (started $(short_age $(( $(now) - ${held#* } ))) ago), and one owner rolls a leader at a time"
+    return 1
+  fi
+  if age=$(other_attempted "$RV_HOME" parent); then
+    rv ineligible "the second mate's own pass attempted a roll $(short_age "$age") ago, within the $(conf_get owner-bound '*' 1800)s owner bound, so its parent waits"
+    return 1
+  fi
+  return 0
+}
+
+# The refusals for a leader home's own pass.
+judge_owner_self() {
+  local held age beat fresh
+  [ -f "$FM_HOME/.fm-secondmate-home" ] || return 0
+  if held=$(fm_owner_lease_holder "$FM_HOME") && [ "${held%% *}" != self ]; then
+    rv ineligible "its parent's pass holds an open roll on its session (started $(short_age $(( $(now) - ${held#* } ))) ago), and one owner rolls a leader at a time"
+    return 1
+  fi
+  if age=$(other_attempted "$FM_HOME" self); then
+    rv ineligible "its parent's pass attempted a roll $(short_age "$age") ago, within the $(conf_get owner-bound '*' 1800)s owner bound, so its own pass waits"
+    return 1
+  fi
+  beat=$(cat "$RDIR/.parent-eligible" 2>/dev/null || true)
+  fresh=$(conf_get parent-fresh '*' 900)
+  case "$beat" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ $(( $(now) - beat )) -lt "$fresh" ]; then
+        RV_NEXT=$(( beat + fresh ))
+        rv ineligible "its parent's pass judged it eligible $(short_age $(( $(now) - beat ))) ago and is live for it, so the parent rolls it; its own pass waits until the parent has been silent for ${fresh}s"
+        return 1
+      fi
+      ;;
+  esac
+  return 0
+}
+
+# The parent's presence mark: a pass that finds a second mate eligible while the
+# live switch covers it tells the mate's home, when that home opted in to its own
+# pass, that its parent is up and live for it.
+parent_presence() {  # <id>
+  [ "$RV_KIND" = secondmate ] && [ "$RV_CODE" = eligible ] || return 0
+  leader_opt_in "$RV_HOME" || return 0
+  live_for "$1" secondmate || return 0
+  mkdir -p "$RV_HOME/state/rollover" 2>/dev/null || return 0
+  now > "$RV_HOME/state/rollover/.parent-eligible.tmp.$$" 2>/dev/null \
+    && mv -f "$RV_HOME/state/rollover/.parent-eligible.tmp.$$" "$RV_HOME/state/rollover/.parent-eligible" 2>/dev/null || true
 }
 
 # --- judging one session --------------------------------------------------------
@@ -798,6 +915,14 @@ judge_scope() {  # <id>
   return 0
 }
 
+# One session's gauge object. A leader's own pass reads its parent's state
+# directory when its records are there (fm_gauge_state_for_session).
+gauge_session_json() {  # <session-id>
+  local gstate=$STATE
+  [ "$RV_KIND" != primary ] || gstate=$(fm_gauge_state_for_session "$FM_HOME" "$STATE" "$1")
+  "$SCRIPT_DIR/fm-ctx-gauge.sh" session "$gstate" "$1" 2>/dev/null
+}
+
 # The session the gauge reads for <id>: a second mate's from its home's
 # .lock-session, the primary's from this home's, and a worker's from its newest
 # gauge record (fm-ctx-gauge.sh task).
@@ -830,7 +955,7 @@ judge_context() {  # <id>
     fi
     return 1
   fi
-  ctx=$("$SCRIPT_DIR/fm-ctx-gauge.sh" session "$STATE" "$RV_SID" 2>/dev/null) || ctx=
+  ctx=$(gauge_session_json "$RV_SID") || ctx=
   IFS=$'\t' read -r src pct RV_TOKENS RV_WINDOW RV_BG RV_USAGE_AT RV_GAUGE_AT <<EOF
 $(printf '%s' "$ctx" | jq -r '[(.source // "-"), (.percent // "-"), (.input_tokens // "-"), (.window // "-"), (.background_tasks // "-"), (.usage_epoch // "-"), (.ts // "-")] | map(tostring) | @tsv' 2>/dev/null)
 EOF
@@ -1106,6 +1231,7 @@ judge() {  # <id>
   judge_scope "$id" || return 1
   judge_context "$id" || return 1
   judge_pacing "$id" || return 1
+  [ "$RV_KIND" != secondmate ] || judge_owner_parent || return 1
   judge_quiet "$id" || return 1
   [ "$RV_KIND" = secondmate ] || where=worktree
   if ! RV_DIRTY=$(git -C "$RV_DIR" status --porcelain 2>/dev/null | cut -c4-); then
@@ -1173,6 +1299,7 @@ judge_primary() {
     || { rv ineligible "config/rollover-primary-handoff-dir names no existing absolute directory"; return 1; }
   judge_context primary || return 1
   judge_pacing primary || return 1
+  judge_owner_self || return 1
   out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" "$PCTL" status 2>&1)
   rc=$?
   if [ "$rc" -ne 0 ]; then
@@ -1298,11 +1425,19 @@ last_attempt_text() {  # <id>
 report_line() {  # <id>
   local id=$1 blocker since_text next_text key vkey at last
   if [ "$RV_CODE" = eligible ]; then
-    if live_for "$id" "$RV_KIND"; then
+    local covered=0 switch
+    if [ "$RV_KIND" = primary ]; then
+      primary_live && covered=1
+      switch=rollover-primary-live
+    else
+      live_for "$id" "$RV_KIND" && covered=1
+      switch=$(live_name "$RV_KIND")
+    fi
+    if [ "$covered" = 1 ]; then
       blocker="none: it is eligible, and a roll starts on the next pass"
       next_text="the next pass"
     else
-      blocker="it is eligible, but dry-run (config/$(live_name "$RV_KIND") does not cover it), so nothing is sent"
+      blocker="it is eligible, but dry-run (config/$switch does not cover it), so nothing is sent"
       next_text="never while it is dry-run"
     fi
   else
@@ -1343,6 +1478,14 @@ cmd_report() {
   esac
   if off_switch; then echo "rollover is off: config/rollover-off is present, so no session is rolled"; fi
   conf_load || { echo "config-error: $CONF_ERR"; exit 1; }
+  # This home's own session, when it is the primary or an opted-in leader and is registered.
+  if [ ! -f "$FM_HOME/.fm-secondmate-home" ] || leader_opt_in "$FM_HOME"; then
+    judge_primary
+    if [ "$RV_OVER" = 1 ]; then
+      over="$over$(report_line primary)
+"
+    fi
+  fi
   for meta in "$STATE"/*.meta; do
     [ -f "$meta" ] || continue
     id=${meta##*/}
@@ -1397,8 +1540,8 @@ cmd_tick() {
   fi
   rlog_verdict home on "$(live_summary)"
   own=$(sed -n '1p' "$STATE/.lock-session" 2>/dev/null)
-  if [ -f "$FM_HOME/.fm-secondmate-home" ]; then
-    [ -z "$own" ] || rlog_verdict self skip "this secondmate home's own session is rolled by its parent home"
+  if [ -f "$FM_HOME/.fm-secondmate-home" ] && ! leader_opt_in "$FM_HOME"; then
+    [ -z "$own" ] || rlog_verdict self skip "this secondmate home's own session is rolled by its parent home (config/rollover-primary-leader is absent)"
   elif tick_primary; then
     started=1
   fi
@@ -1408,6 +1551,7 @@ cmd_tick() {
     id=${id%.meta}
     case "$id" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
     judge "$id"
+    parent_presence "$id"
     track_over "$id"
     if [ "$RV_CODE" != eligible ]; then
       rlog_verdict "$id" "$RV_CODE" "$RV_DETAIL"
@@ -1992,6 +2136,13 @@ roll_mate() {  # <id>
   vfile="$RV_HOME/data/handoffs/$stamp.verify"
   marker="$RV_HOME/state/.pending-handoff"
   mkdir -p "$RV_HOME/data/handoffs" || { rlog "$id" "roll not started: cannot create $RV_HOME/data/handoffs"; exit 1; }
+  # One owner for a leader's session: the lease is taken before anything is sent,
+  # and the other side's attempt bound is read again under it.
+  if leader_opt_in "$RV_HOME"; then
+    fm_owner_lease_take "$RV_HOME" parent || { rlog "$id" "roll not started: the second mate's own pass holds an open roll on its session"; exit 0; }
+    judge_owner_parent || { rlog "$id" "roll not started: $RV_DETAIL"; exit 0; }
+    fm_owner_stamp_attempt "$RV_HOME" parent
+  fi
   record_attempt "$id" "$RV_BG" || { rlog "$id" "roll not started: its attempt ledger is unwritable"; exit 1; }
   # The marker goes in before the request so it is already there when the
   # successor's session start runs; the digest prints it only once the
@@ -2251,8 +2402,16 @@ cmd_roll_primary() {
   if primary_off; then rlog "$id" "roll not started: config/rollover-primary-off is present"; exit 0; fi
   conf_load || { rlog "$id" "roll not started: $CONF_ERR"; exit 1; }
   if ! primary_live; then rlog "$id" "roll not started: config/rollover-primary-live is absent (dry-run)"; exit 0; fi
+  # A leader home's own pass takes the lease on its session before it judges
+  # again, so a parent roll that started first is seen and one that starts
+  # after it refuses (one owner at a time; "One owner for a leader's session").
+  if [ -f "$FM_HOME/.fm-secondmate-home" ]; then
+    leader_opt_in "$FM_HOME" || { rlog "$id" "roll not started: config/rollover-primary-leader is absent (its parent rolls it)"; exit 0; }
+    fm_owner_lease_take "$FM_HOME" self || { rlog "$id" "roll not started: its parent's pass holds an open roll on its session"; exit 0; }
+  fi
   judge_primary
   [ "$RV_CODE" = eligible ] || { rlog "$id" "roll not started: $RV_DETAIL"; exit 0; }
+  [ ! -f "$FM_HOME/.fm-secondmate-home" ] || fm_owner_stamp_attempt "$FM_HOME" self
   old_sid=$RV_SID pct=$RV_PCT tokens=$RV_TOKENS window=$RV_WINDOW cache=$RV_CACHE cache_age=$RV_CACHE_AGE
   regpid=$(fm_meta_get "$STATE/.primary-control" lock_pid)
   hdir=$(primary_handoff_dir) || { rlog "$id" "roll not started: config/rollover-primary-handoff-dir names no existing absolute directory"; exit 1; }
@@ -2356,7 +2515,7 @@ cmd_roll_primary() {
       ;;
   esac
   new_tokens=-
-  [ -z "$NEW_SID" ] || new_tokens=$("$SCRIPT_DIR/fm-ctx-gauge.sh" session "$STATE" "$NEW_SID" 2>/dev/null | jq -r '.input_tokens // "-"' 2>/dev/null)
+  [ -z "$NEW_SID" ] || new_tokens=$(gauge_session_json "$NEW_SID" | jq -r '.input_tokens // "-"' 2>/dev/null)
   printf 'ts=%s id=%s outcome=%s verify=%s pct=%s tokens=%s window=%s old_session=%s new_session=%s new_tokens=%s cache=%s cache_age=%s secs=%s handoff=%s detail=%s\n' \
     "$(now)" "$id" "$outcome" "$VERIFY" "$pct" "$tokens" "$window" "$old_sid" "${NEW_SID:--}" "${new_tokens:--}" \
     "$cache" "$cache_age" "$(( $(now) - start ))" "$handoff" "$(one_line "${VERIFY_DETAIL:-$detail}")" >> "$RDIR/audit.log"

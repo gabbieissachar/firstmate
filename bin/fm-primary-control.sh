@@ -17,7 +17,9 @@
 #        fm-primary-control.sh rebind
 #
 # FM_HOME must be explicit, as for bin/fm-control.sh. A secondmate home's own
-# session is rolled by its parent, so every subcommand but hook refuses there.
+# session (a leader) is rolled by its parent, so every subcommand but hook
+# refuses there, unless that home opted in with config/rollover-primary-leader
+# ("A leader's own session", below); the checks are then exactly the primary's.
 #
 # register  Run by the primary itself, from its own Claude session in a Herdr
 #           pane. It proves, from the session's trusted Claude identity
@@ -68,6 +70,19 @@
 # rebind    After a /clear, adopts the new session id state/.lock-session
 #           records, when the registered process still holds the lock in the
 #           registered pane. Anything else needs register.
+#
+# A leader's own session (docs/configuration.md "A leader's own session" owns the
+# contract). A secondmate home that created config/rollover-primary-leader uses
+# every subcommand above with the checks below unchanged: the identity proofs,
+# the quiet state, the governor charter's five checks, the pointer-document gate,
+# and /clear typed only into the registered pane. The differences are that its
+# context gauge is read from its parent's state directory, where the settings
+# file its parent launched it with writes the records
+# (bin/fm-secondmate-parent-lib.sh fm_gauge_state_for_session), that `wiring`
+# prints only the four busy-state hooks (the digest entry is in the home's
+# tracked settings, and the parent's settings file owns the statusLine), and that
+# bin/fm-rollover.sh keeps one owner at a time for the session (a lease on the
+# home) between this home's pass and its parent's.
 #
 # Identity, checked before every verdict that can lead to typing:
 #   - the record passes bin/fm-backend.sh's fm_backend_validate_task_endpoint,
@@ -166,6 +181,8 @@ ID=.primary
 . "$SCRIPT_DIR/fm-session-lock-lib.sh"
 # shellcheck source=bin/fm-secondmate-restart-lib.sh
 . "$SCRIPT_DIR/fm-secondmate-restart-lib.sh"
+# shellcheck source=bin/fm-secondmate-parent-lib.sh
+. "$SCRIPT_DIR/fm-secondmate-parent-lib.sh"
 
 die() {
   echo "error: $1" >&2
@@ -218,8 +235,17 @@ if [ "$CMD" = hook ]; then
   exit 0
 fi
 
+# A secondmate home's own session (a leader) is rolled by its parent home, so every
+# subcommand but hook refuses there, unless that home opted in with a regular
+# config/rollover-primary-leader file (docs/configuration.md "A leader's own
+# session" owns the contract). Nothing in firstmate creates that file.
+LEADER_HOME=0
 if [ -e "$FM_HOME/.fm-secondmate-home" ] || [ -L "$FM_HOME/.fm-secondmate-home" ]; then
-  die "$FM_HOME is a secondmate home; its own session is rolled by its parent home, not by this control"
+  if [ -f "$CONFIG/rollover-primary-leader" ] && [ ! -L "$CONFIG/rollover-primary-leader" ]; then
+    LEADER_HOME=1
+  else
+    die "$FM_HOME is a secondmate home; its own session is rolled by its parent home unless the home opts in by creating config/rollover-primary-leader (docs/configuration.md \"A leader's own session\")"
+  fi
 fi
 
 # shellcheck source=bin/fm-busy-lib.sh
@@ -364,7 +390,8 @@ check_identity() {  # [any-session]
 # --- quiet state -----------------------------------------------------------
 
 gauge_field() {  # <field>
-  "$SCRIPT_DIR/fm-ctx-gauge.sh" session "$STATE" "$REC_SID" 2>/dev/null \
+  # A leader's records are in its parent's state directory (fm_gauge_state_for_session).
+  "$SCRIPT_DIR/fm-ctx-gauge.sh" session "$(fm_gauge_state_for_session "$FM_HOME" "$STATE" "$REC_SID")" "$REC_SID" 2>/dev/null \
     | jq -r --arg f "$1" '.[$f] // "-" | tostring' 2>/dev/null
 }
 
@@ -643,6 +670,7 @@ cmd_register() {
   printf 'registered: primary session %s, process %s, Herdr pane %s:%s (pane proof: %s); its busy-state reads unknown until its next hook event\n' \
     "$sid" "$lock_pid" "$session" "$pane" "$proof"
   printf 'next: merge the output of fm-primary-control.sh wiring into this session'"'"'s project-local Claude settings, unless they already carry it\n'
+  [ "$LEADER_HOME" != 1 ] || printf 'this is a leader home: its own pass also needs config/rollover-primary-live, which this control never creates\n'
 }
 
 cmd_wiring() {
@@ -652,7 +680,12 @@ cmd_wiring() {
   ss=$(shell_quote "$FM_ROOT/bin/fm-sessionstart-run.sh")
   home=$(shell_quote "$FM_HOME")
   state=$(shell_quote "$STATE")
-  jq -n \
+  # A leader (a secondmate home that opted in) already has the digest entry in
+  # its home's tracked .claude/settings.json, and its statusLine and Stop gauge
+  # records are written into its parent's state by the settings file its parent
+  # launched it with (that statusLine outranks this one), so only the four
+  # busy-state hooks are its own.
+  jq -n --argjson leader "$LEADER_HOME" \
     --arg ups "FM_HOME=$home $pc hook busy user-prompt-submit 2>/dev/null || true" \
     --arg stop "FM_HOME=$home $pc hook idle stop 2>/dev/null || true" \
     --arg stopfail "FM_HOME=$home $pc hook idle stop-failure 2>/dev/null || true" \
@@ -667,7 +700,8 @@ cmd_wiring() {
        Stop: [{hooks: [{type: "command", command: $stop}, {type: "command", command: $gstop, async: true}]}],
        StopFailure: cmd($stopfail),
        SessionEnd: cmd($end),
-       SessionStart: cmd($start)}}'
+       SessionStart: cmd($start)}}
+    | if $leader == 1 then {hooks: (.hooks | del(.SessionStart) | .Stop = [{hooks: [.Stop[0].hooks[0]]}])} else . end'
 }
 
 cmd_status() {

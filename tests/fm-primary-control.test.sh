@@ -195,8 +195,9 @@ primary_cmd() {  # <case-dir> <args...>
   printf '\n'
 }
 
+GAUGE_CTX=''
 set_gauge() {  # <case-dir> <percent> <tokens> <background-tasks> [stop-ts-offset]
-  local ctx="$1/home/state/ctx" now
+  local ctx="${GAUGE_CTX:-$1/home/state/ctx}" now
   now=$(date +%s)
   mkdir -p "$ctx"
   printf '{"v":1,"source":"statusline","session_id":"%s","percent":%s,"window":1000000,"input_tokens":%s,"ts":%s}\n' \
@@ -208,11 +209,18 @@ set_gauge() {  # <case-dir> <percent> <tokens> <background-tasks> [stop-ts-offse
 # new_case <name>: sets DIR to a home whose primary is registered, idle on its
 # own hook, with an empty composer, 40% of a 1M window, no background task, a
 # clean worktree, and nothing in flight.
-new_case() {
+new_case() {  # <name> [leader]
   # The previous case's stand-in session has nothing left to do.
   [ -z "${DIR:-}" ] || : > "$DIR/fake/stop-primary"
   DIR="$TMP_ROOT/$1"
+  GAUGE_CTX=''
   mkdir -p "$DIR/home/state" "$DIR/home/data" "$DIR/home/config" "$DIR/fake" "$DIR/handoffs"
+  if [ "${2:-}" = leader ]; then
+    # A leader: a secondmate home that opted in to its own pass, whose parent's
+    # state directory holds its gauge records (the settings file its parent
+    # launched it with writes them there).
+    make_leader_home "$DIR"
+  fi
   make_herdr "$DIR"
   fm_git_init_commit "$DIR/ws" >/dev/null
   printf 'claude' > "$DIR/fake/agent"
@@ -226,6 +234,14 @@ new_case() {
     || fail "fixture: register failed"$'\n'"$out"
   hook "$DIR" idle stop "$SID"
   set_gauge "$DIR" 40 400000 0
+}
+
+make_leader_home() {  # <case-dir>
+  mkdir -p "$1/parent/state/ctx" "$1/parent/config" "$1/parent/data"
+  printf 'leader-sm\n' > "$1/home/.fm-secondmate-home"
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$1/parent" > "$1/home/.fm-secondmate-parent"
+  : > "$1/home/config/rollover-primary-leader"
+  GAUGE_CTX="$1/parent/state/ctx"
 }
 
 hook() {  # <case-dir> <busy|idle> <event> <session-id>
@@ -609,6 +625,207 @@ test_digest_names_the_primary_pointer_document() {
   pass "the session-start digest's first line names the primary's pointer document"
 }
 
+# The successor of a leader's /clear gets its pointer document through the same
+# session-start digest as the main primary's, run by the SessionStart entry the
+# home's tracked .claude/settings.json already carries (a /clear fires SessionStart
+# for the same session process, with no matcher to exclude it).
+test_a_leaders_digest_names_the_pointer_document() {
+  local dir home doc first
+  dir="$TMP_ROOT/leader-digest"
+  home="$dir/home"
+  mkdir -p "$home/state" "$home/data" "$home/config" "$dir/fakebin" "$dir/personal"
+  printf 'leader-sm\n' > "$home/.fm-secondmate-home"
+  : > "$home/config/rollover-primary-leader"
+  for tool in gh gh-axi tmux; do printf '#!/bin/sh\nexit 0\n' > "$dir/fakebin/$tool"; chmod +x "$dir/fakebin/$tool"; done
+  doc="$dir/personal/firstmate-rollover-20261221T000000Z.md"
+  printf '# Handoff\n' > "$doc"
+  printf '%s\nsession=%s\n' "$doc" "$SID" > "$home/state/.pending-handoff"
+  first=$(env -u CLAUDECODE -u PI_CODING_AGENT -u FM_PI_HARNESS -u GROK_AGENT \
+    FM_HOME="$home" PATH="$dir/fakebin:$PATH" "$ROOT/bin/fm-session-start.sh" 2>/dev/null | sed -n '1p')
+  assert_equals "PENDING HANDOFF: read $doc first - the pointer document your previous session wrote before this context rollover. If it has a \"## Restart list\" heading, start every entry under it again now." \
+    "$first" "a leader's successor must get its pointer document as the first digest line"
+  jq -e '(.hooks.SessionStart | all(has("matcher") | not))
+    and ([.hooks.SessionStart[].hooks[].command | select(test("fm-sessionstart-run.sh"))] | length == 1)' "$ROOT/.claude/settings.json" >/dev/null \
+    || fail "the tracked SessionStart entry must run the digest for every session source, /clear included"
+  pass "a leader's successor gets its pointer document as the first digest line, through the home's tracked SessionStart entry"
+}
+
+# --- 7. a leader's own session --------------------------------------------------------
+
+# A secondmate home refuses every subcommand but hook, as before, until it opts in
+# with config/rollover-primary-leader; then it works with the primary's own checks,
+# its gauge read from its parent's state directory.
+test_a_leader_home_needs_the_opt_in_and_then_works_like_the_primary() {
+  local dir out rc wiring
+  dir="$TMP_ROOT/leader-off"
+  mkdir -p "$dir/home/state" "$dir/home/data" "$dir/home/config" "$dir/fakebin"
+  printf 'leader-sm\n' > "$dir/home/.fm-secondmate-home"
+  for sub in register wiring status; do
+    out=$(pc "$dir" $sub); rc=$?
+    expect_code 1 "$rc" "a secondmate home without the opt-in must refuse $sub"$'\n'"$out"
+    assert_contains "$out" "its own session is rolled by its parent home unless the home opts in by creating config/rollover-primary-leader" \
+      "the refusal for $sub must name the opt-in file"
+  done
+  printf '{"session_id":"x"}' | run "$dir" "$PCTL" hook busy user-prompt-submit >/dev/null || fail "the hook must still exit 0 in a secondmate home"
+  # A symlink is not an opt-in.
+  printf 'x\n' > "$dir/elsewhere"
+  ln -s "$dir/elsewhere" "$dir/home/config/rollover-primary-leader"
+  out=$(pc "$dir" status); expect_code 1 $? "a symlinked opt-in must not count"$'\n'"$out"
+
+  new_case leader leader
+  out=$(pc "$DIR" status); expect_code 0 $? "an opted-in leader home must be judged like the primary"$'\n'"$out"
+  assert_contains "$out" "ready: primary session $SID" "status must read ready"
+  assert_absent "$DIR/home/state/ctx/$SID.json" "the fixture's gauge records must be in the parent's state only"
+  assert_present "$DIR/parent/state/ctx/$SID.json" "the fixture's gauge records must be in the parent's state"
+  out=$(run "$DIR" "$ROLLOVER" check --primary); expect_code 0 $? "check --primary must read the leader's gauge from its parent's state"$'\n'"$out"
+  assert_contains "$out" "context 40% (400000 of 1000000 tokens)" "the verdict must carry the parent-held gauge reading"
+  assert_contains "$out" "dry-run: config/rollover-primary-live is absent" "a leader is dry-run until the primary switch exists"
+
+  out=$(run "$DIR" "$ROLLOVER" report)
+  assert_contains "$out" "primary | primary | 40% of 35% | blocker: it is eligible, but dry-run (config/rollover-primary-live does not cover it), so nothing is sent" \
+    "the report must list the leader's own session when it is over its threshold"
+
+  wiring=$(pc "$DIR" wiring)
+  printf '%s' "$wiring" | jq -e '(.hooks | keys) == ["SessionEnd","Stop","StopFailure","UserPromptSubmit"]
+    and (.statusLine == null) and (.hooks.Stop[0].hooks | length) == 1' >/dev/null \
+    || fail "a leader's wiring must be the four busy-state hooks only: $wiring"
+  # Its own state holds no digest entry or gauge step; the tracked settings and
+  # the parent's launch settings carry those.
+  assert_not_contains "$wiring" "fm-sessionstart-run.sh" "the digest entry is in the home's tracked settings"
+  assert_not_contains "$wiring" "fm-ctx-gauge.sh" "the gauge is written by the parent's launch settings"
+  grep -q '"SessionStart"' "$ROOT/.claude/settings.json" || fail "the tracked settings must carry the digest entry a leader relies on"
+  pass "a secondmate home refuses until it opts in, then works like the primary with its gauge read from its parent's state"
+}
+
+# A leader's pass clears its own session once, and its parent's pass can neither
+# start nor continue while it holds the lease.
+test_a_leader_clears_once_through_its_own_pass() {
+  local i=0 audit answerer
+  new_case leader-roll leader
+  printf '%s\n' "$DIR/handoffs" > "$DIR/home/config/rollover-primary-handoff-dir"
+  : > "$DIR/home/config/rollover-primary-live"
+  printf 'successor-session-3\n' > "$DIR/fake/successor-sid"
+  answer_request "$DIR" &
+  answerer=$!
+  run "$DIR" "$ROLLOVER" tick >/dev/null
+  audit="$DIR/home/state/rollover/audit.log"
+  while [ ! -s "$audit" ] || [ -d "$DIR/home/state/rollover/.rolling" ]; do
+    /bin/sleep 0.2
+    i=$((i + 1))
+    [ "$i" -lt 900 ] || fail "the leader's live roll never finished"$'\n'"$(cat "$DIR/home/state/rollover/log" 2>/dev/null)"
+  done
+  wait "$answerer"
+  assert_grep "outcome=cleared verify=pass" "$audit" "the leader's own pass must clear and confirm its successor"$'\n'"$(cat "$audit")"
+  assert_equals "/clear" "$(typed "$DIR")" "a leader's roll must type exactly one /clear, and nothing else"
+  assert_equals 1 "$(clears "$DIR")" "a leader's roll must clear exactly once"
+  assert_contains "$(cat "$DIR/home/state/rollover/.attempt")" "self " "the roll must stamp its attempt for its parent to read"
+  assert_absent "$DIR/home/state/rollover/.lease" "the lease must be released when the roll ends"
+  assert_absent "$DIR/home/state/.pending-handoff" "a confirmed successor must leave no marker"
+  pass "a leader's own pass clears its session once, stamps its attempt, and releases the lease"
+}
+
+# One owner at a time: each side refuses while the other holds a live lease, has
+# attempted within the owner bound, or (for the leader's pass) while its parent
+# has judged it eligible within the freshness bound.
+test_a_leader_session_has_one_owner_at_a_time() {
+  local out holder now
+  now=$(date +%s)
+  new_case leader-owner leader
+  : > "$DIR/home/config/rollover-primary-live"
+  # The parent's lease, held by a live process.
+  /bin/sleep 600 & holder=$!
+  fm_wake_lib_run() { bash -c '. "$1/bin/fm-wake-lib.sh"; . "$1/bin/fm-rollover-owner-lib.sh"; shift; "$@"' _ "$ROOT" "$@"; }
+  fm_wake_lib_run fm_owner_lease_take "$DIR/home" parent "$holder" || fail "fixture: the parent's lease could not be taken"
+  out=$(run "$DIR" "$ROLLOVER" check --primary); expect_code 1 $? "a live parent lease must hold the leader's pass"$'\n'"$out"
+  assert_contains "$out" "its parent's pass holds an open roll on its session" "the verdict must name the parent's lease"
+  run "$DIR" "$ROLLOVER" roll --primary >/dev/null
+  assert_grep "roll not started: its parent's pass holds an open roll on its session" "$DIR/home/state/rollover/log" \
+    "a roll started under the parent's lease must not start"
+  assert_equals 0 "$(clears "$DIR")" "no /clear may be typed under the parent's lease"
+  assert_absent "$DIR/home/state/rollover/primary.attempts" "a refused roll must not spend an attempt"
+  kill "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true
+  out=$(run "$DIR" "$ROLLOVER" check --primary); expect_code 0 $? "a dead parent's lease must not hold the leader's pass"$'\n'"$out"
+
+  printf 'parent %s\n' "$((now - 60))" > "$DIR/home/state/rollover/.attempt"
+  out=$(run "$DIR" "$ROLLOVER" check --primary); expect_code 1 $? "a parent attempt within the bound must hold the leader's pass"$'\n'"$out"
+  assert_contains "$out" "its parent's pass attempted a roll 1m ago, within the 1800s owner bound, so its own pass waits" "the verdict must name the bound"
+  printf 'parent %s\n' "$((now - 2000))" > "$DIR/home/state/rollover/.attempt"
+  run "$DIR" "$ROLLOVER" check --primary >/dev/null || fail "a parent attempt past the bound must not hold the leader's pass"
+  printf 'self %s\n' "$((now - 60))" > "$DIR/home/state/rollover/.attempt"
+  run "$DIR" "$ROLLOVER" check --primary >/dev/null || fail "the leader's own attempt must not hold its own pass"
+  printf 'owner-bound 30\n' > "$DIR/home/config/rollover"
+  printf 'parent %s\n' "$((now - 60))" > "$DIR/home/state/rollover/.attempt"
+  run "$DIR" "$ROLLOVER" check --primary >/dev/null || fail "owner-bound must set the bound"
+  rm -f "$DIR/home/config/rollover" "$DIR/home/state/rollover/.attempt"
+
+  # The parent is up and live for it: its pass judged the mate eligible recently.
+  printf '%s\n' "$((now - 60))" > "$DIR/home/state/rollover/.parent-eligible"
+  out=$(run "$DIR" "$ROLLOVER" check --primary); expect_code 1 $? "a present parent must hold the leader's pass"$'\n'"$out"
+  assert_contains "$out" "its parent's pass judged it eligible 1m ago and is live for it, so the parent rolls it" "the verdict must say the parent rolls it"
+  printf '%s\n' "$((now - 2000))" > "$DIR/home/state/rollover/.parent-eligible"
+  run "$DIR" "$ROLLOVER" check --primary >/dev/null || fail "a parent silent past the freshness bound must not hold the leader's pass"
+  printf 'parent-fresh 30\n' > "$DIR/home/config/rollover"
+  printf '%s\n' "$((now - 60))" > "$DIR/home/state/rollover/.parent-eligible"
+  run "$DIR" "$ROLLOVER" check --primary >/dev/null || fail "parent-fresh must set the freshness bound"
+  rm -f "$DIR/home/config/rollover"
+  printf 'parent-fresh 0\n' > "$DIR/home/config/rollover"
+  assert_contains "$(run "$DIR" "$ROLLOVER" check --primary)" "parent-fresh must be at least 1 second" "a zero bound must be a config error"
+  rm -f "$DIR/home/config/rollover"
+  pass "each side refuses while the other holds a live lease or has attempted within the bound, and the leader's pass waits for a present parent"
+}
+
+# Two passes racing for one leader's session produce exactly one owner and at most
+# one /clear: the leader's own roll and a contender that takes the parent's lease
+# the way roll_mate does, started together, round after round.
+test_two_passes_racing_for_a_leader_produce_one_clear() {
+  local round parent_won self_clears audit answerer contender i parent_delay self_delay total_parent=0 total_self=0
+  for round in 1 2 3 4 5 6; do
+    # Both sides start at one barrier; the first three rounds hold the parent's
+    # side back a moment and the last three the leader's, so each outcome is
+    # certain to occur while the two still overlap.
+    if [ "$round" -le 3 ]; then parent_delay=1.5 self_delay=0; else parent_delay=0 self_delay=1.5; fi
+    new_case "leader-race-$round" leader
+    printf '%s\n' "$DIR/handoffs" > "$DIR/home/config/rollover-primary-handoff-dir"
+    : > "$DIR/home/config/rollover-primary-live"
+    printf 'successor-race-%s\n' "$round" > "$DIR/fake/successor-sid"
+    answer_request "$DIR" &
+    answerer=$!
+    # The parent's side: wait at the barrier, then take the lease as its roll does.
+    ( while [ ! -f "$DIR/go" ]; do /bin/sleep 0.01; done
+      /bin/sleep "$parent_delay"
+      bash -c '. "$1/bin/fm-wake-lib.sh"; . "$1/bin/fm-rollover-owner-lib.sh"
+        if fm_owner_lease_take "$2" parent; then printf "won\n" > "$3/parent-won"; /bin/sleep 3; fm_owner_lease_release; fi' _ "$ROOT" "$DIR/home" "$DIR" ) &
+    contender=$!
+    # The leader's side: its own roll, started at the same barrier.
+    ( while [ ! -f "$DIR/go" ]; do /bin/sleep 0.01; done
+      /bin/sleep "$self_delay"
+      run "$DIR" "$ROLLOVER" roll --primary >/dev/null ) &
+    : > "$DIR/go"
+    wait "$contender"
+    # Give a winning leader roll the time its answer and clear take.
+    i=0
+    while [ -d "$DIR/home/state/rollover/.rolling" ] || { [ ! -f "$DIR/parent-won" ] && [ ! -s "$DIR/home/state/rollover/audit.log" ] && [ "$i" -lt 50 ]; }; do
+      /bin/sleep 0.2
+      i=$((i + 1))
+      [ "$i" -lt 900 ] || fail "round $round never settled"$'\n'"$(cat "$DIR/home/state/rollover/log" 2>/dev/null)"
+    done
+    [ -f "$DIR/parent-won" ] && parent_won=1 || parent_won=0
+    self_clears=$(clears "$DIR")
+    kill "$answerer" 2>/dev/null || true
+    wait "$answerer" 2>/dev/null || true
+    [ "$self_clears" -le 1 ] || fail "round $round typed $self_clears /clear"
+    assert_equals 1 "$((parent_won + self_clears))" "round $round: exactly one owner must act (parent won $parent_won, /clear typed $self_clears)"$'\n'"$(cat "$DIR/home/state/rollover/log" 2>/dev/null)"
+    total_parent=$((total_parent + parent_won)) total_self=$((total_self + self_clears))
+    if [ "$parent_won" = 1 ]; then
+      assert_grep "roll not started: its parent's pass holds an open roll on its session" "$DIR/home/state/rollover/log" \
+        "round $round: the losing leader pass must say why it did not start"
+    fi
+  done
+  [ "$total_parent" -ge 1 ] && [ "$total_self" -ge 1 ] || fail "the rounds must cover both outcomes (parent won $total_parent, leader cleared $total_self)"
+  pass "two passes racing for a leader's session produce one owner and one /clear in each of six rounds"
+}
+
+
 test_register_wiring_and_hook
 test_refuses_busy_composer_and_background
 test_status_allows_background_tasks
@@ -621,5 +838,10 @@ test_live_clear_types_exactly_one_clear
 test_rollover_dry_run_and_unregistered
 test_live_roll_asks_clears_and_rebinds
 test_digest_names_the_primary_pointer_document
+test_a_leader_home_needs_the_opt_in_and_then_works_like_the_primary
+test_a_leader_clears_once_through_its_own_pass
+test_a_leader_session_has_one_owner_at_a_time
+test_a_leaders_digest_names_the_pointer_document
+test_two_passes_racing_for_a_leader_produce_one_clear
 
 echo "# fm-primary-control.test.sh: all assertions passed"
