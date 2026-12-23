@@ -413,14 +413,14 @@ test_warning_line() {
   new_world warn
   home="$MAIN"
   out=$(off_line "$home"); rc=$?
-  assert_equals "1 " "$rc $out" "a home with nothing to watch arms no loop, so nothing is off"
-  watching "$home"
-  out=$(off_line "$home"); rc=$?
   assert_equals 0 "$rc" "no session holding the lock is off"
   assert_contains "$out" "this home's supervision loop is off: this home's lock is not held (free)" "the line"
   fake_claude; pid=$SLEEPER_PID
   claim "$home" sid-warn "$pid" rewake
   beat "$home" 10
+  out=$(off_line "$home"); rc=$?
+  assert_equals "1 " "$rc $out" "a Claude home with nothing to watch arms no loop, so nothing is off"
+  watching "$home"
   out=$(off_line "$home"); rc=$?
   assert_equals 0 "$rc" "a held lock, a fresh beat and no open claim is off: $out"
   assert_contains "$out" "no Stop hook of this session is waiting" "the reason"

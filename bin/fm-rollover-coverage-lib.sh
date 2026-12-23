@@ -31,7 +31,8 @@
 #   and 2 when the home's readiness record cannot be read. A caller running
 #   inside the session's own turn (a session-start check) passes --mid-turn: a
 #   turn has no open claim by design, so the line is printed only when the
-#   heartbeat is stale or missing too.
+#   heartbeat is stale or missing too. With no session holding the lock the
+#   harness is unknown, so the home reads off whatever it has to watch.
 #
 # Sourced, never executed. Needs jq.
 
