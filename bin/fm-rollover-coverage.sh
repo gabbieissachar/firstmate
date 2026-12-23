@@ -27,8 +27,11 @@
 #   queue       records waiting in state/.wake-queue and the oldest one's age
 #   registered  state/.primary-control names the running session
 #   size        tokens and their source: hook (the statusLine record), Stop
-#               record, the transcript's last usage line, or none
-#   transcript  seconds idle, and the prompt cache's kind, age and warmth
+#               record, the transcript, or none
+#               (bin/fm-ctx-gauge.sh session owns which)
+#   transcript  seconds since the last model call the gauge saw, and the prompt
+#               cache's age; its kind and warmth are known only when the size
+#               came from the transcript
 #   live roll   whether a live switch covers this session (parent, own)
 #   last roll   newest entry for it in either home's state/rollover/audit.log
 #   typed line  whether a line could reach its tab, and why not, going by the
@@ -37,12 +40,14 @@
 #
 # One verdict per home, the first that applies; `problems` lists all of them:
 #   not-a-session  no running session in this home
-#   deaf           nothing is in place that would wake it
+#   deaf           its supervision loop is off: nothing would wake it
 #   unread         a Claude session that Claude's session list calls idle has
 #                  left a queued record for over 10 minutes, outside away and
 #                  quiet mode
 #   unreachable    no line can be typed into its tab
 #   unreadable     no size reading, so no roll can judge it
+#   own-pass-idle  only its own live switch covers it, and with nothing to watch
+#                  it has no loop, so its own roll pass does not run
 #   covered        none of the above
 #
 # Tunables (env): FM_MAIN_HOME names the main home (default: FM_HOME, or this
@@ -222,69 +227,6 @@ who_from_ready() {  # <home>
     '{readiness: $r, session_id: (if $sid == "" then null else $sid end), pid: ($r.lock.pid // null)}'
 }
 
-# Every Claude config dir a transcript may sit under.
-claude_dirs() {  # <session-config-dir>
-  local dir
-  if [ -n "${FM_WHO_CLAUDE_CONFIG_DIRS:-}" ]; then
-    printf '%s\n' "$FM_WHO_CLAUDE_CONFIG_DIRS" | tr ':' '\n'
-    return
-  fi
-  for dir in "$1" "${CLAUDE_CONFIG_DIR:-}" "$HOME/.claude" "$HOME"/.claude-*; do
-    [ -n "$dir" ] && [ -d "$dir" ] && printf '%s\n' "$dir"
-  done
-}
-
-transcript_path() {  # <gauge-state-dir> <session-id> <session-config-dir>
-  local record path dir
-  for record in "$1/ctx/$2.json" "$1/ctx/$2.stop.json"; do
-    [ -f "$record" ] || continue
-    path=$(jq -r '.transcript_path // empty | strings' "$record" 2>/dev/null)
-    if [ -n "$path" ] && [ -f "$path" ]; then
-      printf '%s' "$path"
-      return 0
-    fi
-  done
-  while IFS= read -r dir; do
-    [ -n "$dir" ] || continue
-    for path in "$dir"/projects/*/"$2".jsonl; do
-      [ -f "$path" ] && { printf '%s' "$path"; return 0; }
-    done
-  done <<EOF
-$(claude_dirs "$3")
-EOF
-  return 1
-}
-
-# Token count, last activity, and cache kind from the transcript's tail; only
-# counts and timestamps are read. The main-thread and compaction rules are
-# bin/fm-ctx-gauge.sh's.
-transcript_reading() {  # <transcript>
-  local path=$1 size bytes out=null
-  size=$(wc -c < "$path" 2>/dev/null | tr -d ' ')
-  case "$size" in ''|*[!0-9]*) size=0 ;; esac
-  for bytes in 262144 4194304 33554432; do
-    out=$(if [ "$size" -gt "$bytes" ]; then tail -c "$bytes" "$path" | tail -n +2; else cat "$path"; fi 2>/dev/null |
-      jq -R -n -c '
-        def epoch: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null;
-        reduce (inputs | fromjson? | select(type == "object" and .isSidechain != true)) as $l
-          ({tokens: null, seen: false, last_ts: null, usage_ts: null, cache_kind: null};
-           (if $l.type == "user" or $l.type == "assistant" then .last_ts = (($l.timestamp | epoch) // .last_ts) else . end)
-           | if $l.type == "assistant" and $l.isApiErrorMessage != true
-                and ($l.message.model // "") != "<synthetic>" and ($l.message.usage | type) == "object" then
-               $l.message.usage as $u
-               | (($u.input_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.cache_read_input_tokens // 0)) as $t
-               | (if $t > 0 then .tokens = $t | .seen = true | .usage_ts = ($l.timestamp | epoch) else . end)
-               | if ($u.cache_creation.ephemeral_5m_input_tokens // 0) > 0 then .cache_kind = "5m"
-                 elif ($u.cache_creation.ephemeral_1h_input_tokens // 0) > 0 then .cache_kind = "1h"
-                 else . end
-             elif $l.type == "system" and $l.subtype == "compact_boundary" then .tokens = null | .seen = true
-             else . end)' 2>/dev/null)
-    [ "$(printf '%s' "${out:-null}" | jq -r '.seen // false')" = true ] && break
-    [ "$size" -gt "$bytes" ] || break
-  done
-  printf '%s' "${out:-null}"
-}
-
 # How long a queued record may wait on an idle session before it is unread.
 UNREAD_SECS=600
 
@@ -455,6 +397,13 @@ hint() {  # <verdict> <main|leader> <harness> <typed-ok> <daemon-flag>
         echo "wait for its next turn; if it still reads no size it runs without the context gauge, so relaunch it through its parent"
       fi
       ;;
+    own-pass-idle)
+      if [ "$2" = main ]; then
+        echo "its own roll pass does not run while nothing is under way there, so watch its size yourself"
+      else
+        echo "its own roll pass does not run while nothing is under way there: watch its size, or have its parent's live list cover it"
+      fi
+      ;;
     *) echo "" ;;
   esac
 }
@@ -471,9 +420,10 @@ row_json() {  # <index>
   local sid='' pid='' name='' status='' config_dir='' lock=unknown daemon=false ready=null harness=''
   local running=false process=false verdict='' problems='' tip='' note=''
   local loop=unknown reason='' needed=null consumer=null queue=null
-  local typed=false typed_reason='' registration=none
+  local typed=false typed_reason='' registration=none live
   local size='{"source":"none","tokens":null,"percent":null,"window":null,"age_seconds":null}' transcript=null
 
+  live=$(live_roll_json "$i")
   if [ "$remote" != - ]; then
     verdict=unreadable problems=unreadable
     reason="it is on $remote; its records cannot be read from this machine"
@@ -563,29 +513,27 @@ EOF
       case "$sid" in
         ''|*[!A-Za-z0-9_-]*) ;;
         *)
-          local gdir reading tpath read_json=null
+          local gdir reading
           gdir=$(fm_gauge_state_for_session "$home" "$state" "$sid")
-          reading=$("$SCRIPT_DIR/fm-ctx-gauge.sh" session "$gdir" "$sid" 2>/dev/null) || reading=
-          if tpath=$(transcript_path "$gdir" "$sid" "$config_dir"); then
-            read_json=$(transcript_reading "$tpath")
-          fi
+          # The gauge looks for the log under the row's own home and account.
+          reading=$(FM_HOME="$home" CLAUDE_CONFIG_DIR="${config_dir:-${CLAUDE_CONFIG_DIR:-}}" \
+            "$SCRIPT_DIR/fm-ctx-gauge.sh" session "$gdir" "$sid" 2>/dev/null) || reading=
+          [ -n "$reading" ] || reading=null
           local none=$size
-          size=$(jq -n -c --argjson g "${reading:-null}" --argjson t "$read_json" --argjson now "$NOW" '
-            def age($ts): if $ts == null then null else $now - $ts end;
+          size=$(jq -n -c --argjson g "$reading" --argjson now "$NOW" '
+            def age($ts): if $ts == null then null else ([$now - $ts, 0] | max) end;
             if $g != null and $g.input_tokens != null then
               {source: ({statusline: "hook", stop: "stop-record"}[$g.source] // $g.source),
                tokens: $g.input_tokens, percent: $g.percent, window: $g.window, age_seconds: age($g.ts)}
-            elif $t != null and $t.tokens != null then
-              {source: "transcript", tokens: $t.tokens, percent: null, window: null, age_seconds: age($t.usage_ts)}
             else {source: "none", tokens: null, percent: null, window: null, age_seconds: null} end')
           [ -n "$size" ] || size=$none
-          transcript=$(jq -n -c --argjson t "$read_json" --argjson now "$NOW" --arg status "$status" '
-            if $t == null or $t.last_ts == null then null else
-              ({"1h": 3600, "5m": 300}[$t.cache_kind // ""]) as $ttl
-              | (if $t.usage_ts == null then null else $now - $t.usage_ts end) as $age
-              | {idle_seconds: (if $status == "busy" then 0 else $now - $t.last_ts end),
-                 cache_kind: ($t.cache_kind // "unknown"), cache_age_seconds: $age,
-                 cache_warm: (if $ttl == null or $age == null then null else $age < $ttl end)}
+          transcript=$(jq -n -c --argjson g "$reading" --argjson now "$NOW" --arg status "$status" '
+            if $g == null or $g.usage_epoch == null then null else
+              ({"1h": 3600, "5m": 300}[$g.cache_kind // ""]) as $ttl
+              | ([$now - $g.usage_epoch, 0] | max) as $age
+              | {idle_seconds: (if $status == "busy" then 0 else $age end),
+                 cache_kind: ($g.cache_kind // "unknown"), cache_age_seconds: $age,
+                 cache_warm: (if $ttl == null then null else $age < $ttl end)}
             end')
           [ -n "$transcript" ] || transcript=null
           ;;
@@ -595,6 +543,9 @@ EOF
       [ "$unread" = false ] || problems="$problems unread"
       [ "$typed" = true ] || problems="$problems unreachable"
       [ "$(printf '%s' "$size" | jq -r .source)" != none ] || problems="$problems unreadable"
+      if [ "$loop" = not-needed ] && printf '%s' "$live" | jq -e '.by == ["own"]' >/dev/null; then
+        problems="$problems own-pass-idle"
+      fi
       problems=${problems# }
       verdict=${problems%% *}
       [ -n "$verdict" ] || verdict=covered
@@ -614,7 +565,7 @@ EOF
     --arg loop "$loop" --arg reason "$reason" --argjson needed "$needed" --argjson consumer "$consumer" \
     --argjson queue "$queue" \
     --arg registration "$registration" --argjson size "$size" --argjson transcript "$transcript" \
-    --argjson live "$(live_roll_json "$i")" --argjson last "$(last_roll_json "$i")" \
+    --argjson live "$live" --argjson last "$(last_roll_json "$i")" \
     --argjson typed "$typed" --arg typed_reason "$typed_reason" '
     def opt: if . == "" then null else . end;
     {id: $id, role: $role, home: $home, remote_host: (if $remote == "-" then null else $remote end),
@@ -674,7 +625,7 @@ else
     def from: {"hook": "the hook record", "stop-record": "the Stop record", "transcript": "the transcript"}[.] // .;
     . as $r
     | "Coverage at \($r.generated_at | strflocaltime("%Y-%m-%d %H:%M")) - \($r.summary.homes) homes: "
-      + (["covered", "deaf", "unread", "unreachable", "unreadable", "not-a-session"]
+      + (["covered", "deaf", "unread", "unreachable", "unreadable", "own-pass-idle", "not-a-session"]
          | map(select($r.summary[.]) | "\($r.summary[.]) \(.)") | join(", ")),
       (if $r.timer.last_run_at == null then "Timer: no run recorded."
        elif $r.timer.stale then "Timer: STOPPED? its last run was \($r.timer.age_seconds | age) ago."

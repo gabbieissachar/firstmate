@@ -504,6 +504,39 @@ test_own_registration_first() {
   pass "a home's own registration is read first"
 }
 
+# With nothing to watch there is no loop, so a home's own roll pass never runs.
+# That matters only when its own live switch is the one that covers it.
+test_own_pass_idle() {
+  local text
+  new_world ownpass
+  who big-boss sid-main free - - down 90000
+  leader lone sid-lone w1:p1 rewake
+  : > "$LEADER_HOME/config/rollover-primary-live"
+  : > "$LEADER_HOME/config/rollover-primary-leader"
+  leader parented sid-parented w1:p2 rewake
+  : > "$LEADER_HOME/config/rollover-primary-live"
+  : > "$LEADER_HOME/config/rollover-primary-leader"
+  printf 'secondmate-parented\n' > "$MAIN/config/rollover-live"
+  leader working sid-working w1:p3; watching "$LEADER_HOME"
+  : > "$LEADER_HOME/config/rollover-primary-live"
+  : > "$LEADER_HOME/config/rollover-primary-leader"
+
+  OUT=$(run_report --json) || fail "the report failed"
+  assert_equals "own-pass-idle own-pass-idle not-needed own" \
+    "$(row leader-lone '"\(.verdict) \(.problems | join(" ")) \(.loop.state) \(.live_roll.by | join(" "))"')" \
+    "its own switch is the only one and no pass runs: $(row leader-lone .)"
+  assert_contains "$(row leader-lone .hint)" "its own roll pass does not run" "the hint says why"
+  assert_equals "covered not-needed parent own" \
+    "$(row leader-parented '"\(.verdict) \(.loop.state) \(.live_roll.by | join(" "))"')" \
+    "a parent's live list still reaches it: $(row leader-parented .)"
+  assert_equals "covered on" "$(row leader-working '"\(.verdict) \(.loop.state)"')" \
+    "with something to watch its own pass runs: $(row leader-working .)"
+  text=$(run_report) || fail "the text report failed"
+  assert_contains "$text" "leader-lone: OWN-PASS-IDLE" "the text verdict"
+  assert_contains "$text" "1 own-pass-idle" "the summary counts it"
+  pass "a home whose own roll pass cannot run is not called covered"
+}
+
 # The real fm-who over a stub Claude listing, so its JSON and the report's
 # reading of it cannot drift apart.
 test_real_who() {
@@ -537,4 +570,5 @@ test_stale_stamp
 test_warning_line
 test_idle_flags
 test_own_registration_first
+test_own_pass_idle
 test_real_who
