@@ -22,19 +22,25 @@
 #
 # Each row carries:
 #   session     pid, session id, name, harness, idle or busy
-#   loop        on, off or mid-turn, with the reason
+#   loop        on, off, mid-turn or not-needed, with the reason
 #               (bin/fm-rollover-coverage-lib.sh owns the judgement)
+#   queue       records waiting in state/.wake-queue and the oldest one's age
 #   registered  state/.primary-control names the running session
 #   size        tokens and their source: hook (the statusLine record), Stop
 #               record, the transcript's last usage line, or none
 #   transcript  seconds idle, and the prompt cache's kind, age and warmth
 #   live roll   whether a live switch covers this session (parent, own)
 #   last roll   newest entry for it in either home's state/rollover/audit.log
-#   typed line  whether a line could reach its tab, and why not
+#   typed line  whether a line could reach its tab, and why not, going by the
+#               home's own state/.primary-control when it names the running
+#               session, else by the record its parent holds
 #
 # One verdict per home, the first that applies; `problems` lists all of them:
 #   not-a-session  no running session in this home
 #   deaf           nothing is in place that would wake it
+#   unread         a Claude session that Claude's session list calls idle has
+#                  left a queued record for over 10 minutes, outside away and
+#                  quiet mode
 #   unreachable    no line can be typed into its tab
 #   unreadable     no size reading, so no roll can judge it
 #   covered        none of the above
@@ -279,6 +285,19 @@ transcript_reading() {  # <transcript>
   printf '%s' "${out:-null}"
 }
 
+# How long a queued record may wait on an idle session before it is unread.
+UNREAD_SECS=600
+
+# The records waiting in a home's wake queue (an acknowledged record is removed),
+# or null when none is.
+queue_json() {  # <state-dir>
+  [ -f "$1/.wake-queue" ] || { echo null; return; }
+  awk -F '\t' -v now="$NOW" '
+    NF >= 5 && $1 ~ /^[0-9]+$/ { n++; if (n == 1 || $1 + 0 < oldest) oldest = $1 + 0 }
+    END { if (n) printf "{\"count\":%d,\"oldest_age_seconds\":%d}\n", n, now - oldest; else print "null" }
+  ' "$1/.wake-queue" 2>/dev/null || echo null
+}
+
 present() { [ -e "$1" ] || [ -L "$1" ]; }
 regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
 
@@ -339,12 +358,18 @@ last_roll_json() {  # <index>
 
 # Whether a line could be typed into the home's tab, read the way
 # bin/fm-ring-idle-lib.sh finds it and typing nothing. The one seam to replace
-# with that route's own reason once it exports one.
+# with that route's own reason once it exports one. A registration that names
+# the running session comes first: the parent's record can still name the Herdr
+# session the home has since left.
 TYPED_REASON=
-typed_line() {  # <meta|-> <home> <harness> <session-id>
+typed_line() {  # <meta|-> <home> <harness> <session-id> <registration>
   local record harness=$3 sid=$4 backend session state
   TYPED_REASON=
-  record=$(fm_ring_idle_leader_record "$1" "$2")
+  if [ "$5" = current ]; then
+    record="$2/state/.primary-control"
+  else
+    record=$(fm_ring_idle_leader_record "$1" "$2")
+  fi
   if [ -z "$record" ]; then
     TYPED_REASON="no record names its tab (it is not registered for rollover)"
     return 1
@@ -391,22 +416,25 @@ typed_line() {  # <meta|-> <home> <harness> <session-id>
 # ---------------------------------------------------------------- one row
 
 # The action that would cover a home, for its verdict.
-hint() {  # <verdict> <main|leader> <harness> <typed-ok> <supervision-needed> <daemon-flag>
+hint() {  # <verdict> <main|leader> <harness> <typed-ok> <daemon-flag>
   case "$1" in
     not-a-session) echo "nothing is running here; start this home's session if it should be on" ;;
     deaf)
-      if [ "$6" = true ]; then
+      if [ "$5" = true ]; then
         echo "its away or quiet daemon should run the loop: restart that mode from its session"
       elif [ -n "$3" ] && [ "$3" != claude ]; then
         echo "type in its session, or restart it, so it arms its loop again"
-      elif [ "$5" = false ] && [ "$4" = true ]; then
-        echo "nothing is under way there, so no loop is armed by design; a bin/fm-ask.sh request still reaches it, typed into its idle tab"
-      elif [ "$5" = false ]; then
-        echo "nothing is under way there, so no loop is armed by design; a request waits until someone types in its tab"
       elif [ "$4" = true ]; then
         echo "send it one message (bin/fm-ask.sh, or type in its tab); the loop is armed when that turn ends"
       else
         echo "someone has to type one message in its tab; the loop is armed when that turn ends"
+      fi
+      ;;
+    unread)
+      if [ "$4" = true ]; then
+        echo "it is idle with records waiting: send it one message (bin/fm-ask.sh, or type in its tab) so it reads them"
+      else
+        echo "it is idle with records waiting: someone has to type one message in its tab so it reads them"
       fi
       ;;
     unreachable)
@@ -424,7 +452,7 @@ hint() {  # <verdict> <main|leader> <harness> <typed-ok> <supervision-needed> <d
       elif [ "$2" = main ]; then
         echo "wire the context gauge into its Claude settings (bin/fm-primary-control.sh wiring)"
       else
-        echo "it runs without the context gauge: relaunch it through its parent, or wait for its next turn"
+        echo "wait for its next turn; if it still reads no size it runs without the context gauge, so relaunch it through its parent"
       fi
       ;;
     *) echo "" ;;
@@ -433,6 +461,8 @@ hint() {  # <verdict> <main|leader> <harness> <typed-ok> <supervision-needed> <d
 
 row_json() {  # <index>
   local i=$1 id role home meta parent remote kind who='' state
+  # A run can take minutes; ages are counted from when this row is read.
+  NOW=$(date +%s)
   id=${H_ID[$i]} role=${H_ROLE[$i]} home=${H_HOME[$i]} meta=${H_META[$i]} parent=${H_PARENT[$i]} remote=${H_REMOTE[$i]}
   kind=leader
   [ "$parent" != - ] || kind=main
@@ -440,7 +470,7 @@ row_json() {  # <index>
 
   local sid='' pid='' name='' status='' config_dir='' lock=unknown daemon=false ready=null harness=''
   local running=false process=false verdict='' problems='' tip='' note=''
-  local loop=unknown reason='' needed=null consumer=null
+  local loop=unknown reason='' needed=null consumer=null queue=null
   local typed=false typed_reason='' registration=none
   local size='{"source":"none","tokens":null,"percent":null,"window":null,"age_seconds":null}' transcript=null
 
@@ -500,22 +530,35 @@ EOF
       [ -n "$harness" ] || harness=$(fm_meta_get "$state/.primary-control" harness)
     fi
 
-    if [ -f "$state/.primary-control" ]; then
+    if regular "$state/.primary-control"; then
       registration=other-session
       [ -n "$sid" ] && [ "$(fm_meta_get "$state/.primary-control" session_id)" = "$sid" ] && registration=current
     fi
 
-    fm_supervision_status "$state"
+    # The posture is read from FM_HOME, so name the row's home, not the main one.
+    FM_HOME="$home" fm_supervision_status "$state"
     needed=$FM_SUP_NEEDED
-    [ "$FM_SUP_REVIEW_ONLY" != true ] || note=" (review-only posture: it supervises nothing)"
+    local review_only=$FM_SUP_REVIEW_ONLY
+    [ "$review_only" != true ] || note=" (review-only posture: it supervises nothing)"
+    queue=$(queue_json "$state")
+    [ -n "$queue" ] || queue=null
 
     if [ "$running" = true ]; then
-      local session_status=unknown
+      local session_status=unknown unread=false
       case "$status" in idle|busy) session_status=$status ;; esac
       fm_coverage_loop "$home" "$session_status" "$harness" "$sid" "$ready"
-      loop=$FM_COVERAGE_LOOP reason="$FM_COVERAGE_LOOP_REASON$note"
+      loop=$FM_COVERAGE_LOOP reason="$FM_COVERAGE_LOOP_REASON"
+      [ "$loop" != off ] || [ "$harness" != claude ] || [ "$session_status" != unknown ] ||
+        reason="$reason; Claude's session list does not say whether it is idle"
+      reason="$reason$note"
 
-      if typed_line "$meta" "$home" "$harness" "$sid"; then typed=true; else typed_reason=$TYPED_REASON; fi
+      if [ "$harness" = claude ] && [ "$session_status" = idle ] && [ "$daemon" = false ] &&
+        [ "$review_only" != true ] &&
+        printf '%s' "$queue" | jq -e --argjson bound "$UNREAD_SECS" '(.oldest_age_seconds // 0) > $bound' >/dev/null; then
+        unread=true
+      fi
+
+      if typed_line "$meta" "$home" "$harness" "$sid" "$registration"; then typed=true; else typed_reason=$TYPED_REASON; fi
 
       case "$sid" in
         ''|*[!A-Za-z0-9_-]*) ;;
@@ -549,6 +592,7 @@ EOF
       esac
 
       [ "$loop" != off ] || problems="$problems deaf"
+      [ "$unread" = false ] || problems="$problems unread"
       [ "$typed" = true ] || problems="$problems unreachable"
       [ "$(printf '%s' "$size" | jq -r .source)" != none ] || problems="$problems unreadable"
       problems=${problems# }
@@ -559,7 +603,7 @@ EOF
       reason="no running session holds this home's lock or its recorded session id$note"
       typed_reason="there is no session"
     fi
-    tip=$(hint "$verdict" "$kind" "$harness" "$typed" "$needed" "$daemon")
+    tip=$(hint "$verdict" "$kind" "$harness" "$typed" "$daemon")
   fi
 
   jq -n -c \
@@ -568,6 +612,7 @@ EOF
     --argjson running "$running" --arg pid "$pid" --arg sid "$sid" --arg name "$name" \
     --arg harness "$harness" --arg status "$status" \
     --arg loop "$loop" --arg reason "$reason" --argjson needed "$needed" --argjson consumer "$consumer" \
+    --argjson queue "$queue" \
     --arg registration "$registration" --argjson size "$size" --argjson transcript "$transcript" \
     --argjson live "$(live_roll_json "$i")" --argjson last "$(last_roll_json "$i")" \
     --argjson typed "$typed" --arg typed_reason "$typed_reason" '
@@ -576,7 +621,7 @@ EOF
      verdict: $verdict, problems: ($problems | split(" ") | map(select(. != ""))), hint: ($hint | opt),
      session: {running: $running, pid: ($pid | opt | if . == null then null else tonumber end),
                session_id: ($sid | opt), name: ($name | opt), harness: ($harness | opt), status: ($status | opt)},
-     loop: {state: $loop, reason: $reason, needed: $needed, consumer: $consumer},
+     loop: {state: $loop, reason: $reason, needed: $needed, consumer: $consumer}, queue: $queue,
      registered: ($registration == "current"), registration: $registration,
      size: $size, transcript: $transcript, live_roll: $live, last_roll: $last,
      typed_line: {reachable: $typed, reason: ($typed_reason | opt)}}'
@@ -595,6 +640,7 @@ while [ "$i" -lt "${#H_ID[@]}" ]; do
   i=$((i + 1))
 done
 
+NOW=$(date +%s)
 TIMER_AT=$PREV_TIMER
 [ "$TIMER" = 0 ] || TIMER_AT=$NOW
 
@@ -628,7 +674,7 @@ else
     def from: {"hook": "the hook record", "stop-record": "the Stop record", "transcript": "the transcript"}[.] // .;
     . as $r
     | "Coverage at \($r.generated_at | strflocaltime("%Y-%m-%d %H:%M")) - \($r.summary.homes) homes: "
-      + (["covered", "deaf", "unreachable", "unreadable", "not-a-session"]
+      + (["covered", "deaf", "unread", "unreachable", "unreadable", "not-a-session"]
          | map(select($r.summary[.]) | "\($r.summary[.]) \(.)") | join(", ")),
       (if $r.timer.last_run_at == null then "Timer: no run recorded."
        elif $r.timer.stale then "Timer: STOPPED? its last run was \($r.timer.age_seconds | age) ago."
@@ -643,6 +689,7 @@ else
              + ", \(.session.status // "state unknown"), id \(.session.session_id // "unknown")"
            else "none" end),
          "  loop:     \(.loop.state)" + (if .loop.reason != "" then " - \(.loop.reason)" else "" end),
+         (if .queue then "  queued:   \(.queue.count) record(s), the oldest \(.queue.oldest_age_seconds | age) old" else empty end),
          "  typed:    " + (if .typed_line.reachable then "reachable" else "no - \(.typed_line.reason // "unknown")" end),
          "  size:     " + (if .size.source == "none" then "none"
              else "\(.size.tokens) tokens from \(.size.source | from), \(.size.age_seconds | age) old" end)

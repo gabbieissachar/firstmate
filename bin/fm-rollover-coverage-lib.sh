@@ -11,23 +11,27 @@
 # fm_autoarm_claim_open), and the heartbeat only words the reason.
 #
 # fm_coverage_loop <home> <session-status> <harness> <session-id> <readiness-json>
-#   <session-status> is idle, busy, or anything else for unknown;
+#   <session-status> is what Claude's own session list says: idle, busy, or
+#   anything else for unknown;
 #   <readiness-json> is the readiness record bin/fm-who.sh carries for a leader
 #   (bin/fm-inbox.sh ready). Sets:
-#     FM_COVERAGE_LOOP         on | off | mid-turn
+#     FM_COVERAGE_LOOP         on | off | mid-turn | not-needed
 #     FM_COVERAGE_LOOP_REASON  one plain sentence
 #   mid-turn is a session working right now: its hook arms the loop only when
-#   the turn ends, so nothing can be said until it is idle. A Pi or OMP session
-#   is judged by its extension's rule, and any other non-Claude session needs a
-#   live watcher process, never a heartbeat alone.
+#   the turn ends, so nothing can be said until it is idle. not-needed is a
+#   Claude home outside away and quiet mode with nothing to watch
+#   (bin/fm-supervision-lib.sh fm_supervision_needed), whose hook arms no loop
+#   by design. A Pi or OMP session is judged by its extension's rule, and any
+#   other non-Claude session needs a live watcher process, never a heartbeat
+#   alone.
 #
 # fm_coverage_loop_off_line <home> [--mid-turn]
 #   Prints "this home's supervision loop is off: <reason>" and returns 0 when
-#   the loop is off. Prints nothing and returns 1 when it is on, and 2 when the
-#   home's readiness record cannot be read. A caller running inside
-#   the session's own turn (a session-start check) passes --mid-turn: a turn
-#   has no open claim by design, so the line is printed only when the heartbeat
-#   is stale or missing too.
+#   the loop is off. Prints nothing and returns 1 when it is on or not needed,
+#   and 2 when the home's readiness record cannot be read. A caller running
+#   inside the session's own turn (a session-start check) passes --mid-turn: a
+#   turn has no open claim by design, so the line is printed only when the
+#   heartbeat is stale or missing too.
 #
 # Sourced, never executed. Needs jq.
 
@@ -37,6 +41,10 @@ _FM_COVERAGE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if ! declare -F fm_autoarm_claim_open >/dev/null 2>&1; then
   # shellcheck source=/dev/null
   . "$_FM_COVERAGE_LIB_DIR/fm-wake-lib.sh"
+fi
+if ! declare -F fm_supervision_needed >/dev/null 2>&1; then
+  # shellcheck source=/dev/null
+  . "$_FM_COVERAGE_LIB_DIR/fm-supervision-lib.sh"
 fi
 
 FM_COVERAGE_LOOP=
@@ -51,7 +59,7 @@ fm_coverage_age() {  # <seconds>
   fi
 }
 
-_fm_coverage_loop_set() {  # <on|off|mid-turn> <reason>
+_fm_coverage_loop_set() {  # <on|off|mid-turn|not-needed> <reason>
   FM_COVERAGE_LOOP=$1
   FM_COVERAGE_LOOP_REASON=$2
 }
@@ -70,6 +78,13 @@ EOF
       [ "$age" -ge "$grace" ] || fresh=1
       ;;
   esac
+  # A Claude home with nothing to watch arms no loop, so none can be missing.
+  if [ "$harness" = claude ] && [ ! -e "$state/.afk" ] && [ "$status" != busy ] &&
+    ! FM_HOME="$home" fm_supervision_needed "$state" "$grace" &&
+    ! { [ "$lock" = held ] && fm_autoarm_claim_open "$state" "$grace" "$sid"; }; then
+    _fm_coverage_loop_set not-needed "nothing to watch there, so no loop is armed by design"
+    return 0
+  fi
   if [ "$lock" != held ]; then
     _fm_coverage_loop_set off "this home's lock is not held (${lock:-unknown}), and $beat"
     return 0

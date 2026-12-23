@@ -174,6 +174,29 @@ transcript() {
   } > "$dir/$1.jsonl"
 }
 
+watching() {  # <home>: something under way there, so a loop is needed
+  fm_write_meta "$1/state/job.meta" "kind=ship"
+}
+
+# queued <home> <age-seconds>: one record waiting in its wake queue.
+queued() {
+  printf '%s\t1\tcheck\tkey\tpayload\n' $(($(date +%s) - $2)) >> "$1/state/.wake-queue"
+}
+
+# leader <name> <session-id> <pane> [claim-outcome] [status] [herdr-session]: a
+# running second mate with a claim, a heartbeat, a tab and a size. -> LEADER_HOME
+leader() {
+  local pid herdr=${6:-live}
+  mate "secondmate-$1" "leader-$1" "$herdr"
+  LEADER_HOME="$WORLD/secondmate-$1"
+  sleeper; pid=$SLEEPER_PID
+  claim "$LEADER_HOME" "$2" "$pid" "${4:-arming}"
+  beat "$LEADER_HOME" 5
+  who "leader-$1" "$2" held "$pid" "${5:-idle}"
+  pane "$herdr" "$3" "$2"
+  gauge_hook "$LEADER_HOME/state" "$2" 1000
+}
+
 run_report() {  # [args...]
   env PATH="$STUBS:$PATH" FM_MAIN_HOME="$MAIN" FM_COVERAGE_WHO="$STUBS/fm-who" \
     FM_FAKE_WHO="$WORLD/who" FM_FAKE_HERDR="$WORLD/herdr" FM_WHO_CLAUDE_CONFIG_DIRS="$WORLD/claude" \
@@ -220,6 +243,7 @@ build_fleet() {
   h="$WORLD/secondmate-bravo"
   sleeper; pid=$SLEEPER_PID
   claim "$h" sid-bravo "$pid" rewake
+  watching "$h"
   beat "$h" 20
   who leader-bravo sid-bravo held "$pid" idle healthy 20
   pane live w1:p3 sid-bravo
@@ -268,6 +292,7 @@ build_fleet() {
   # hotel: reopened, old heartbeat, stale lock, no Herdr server.
   mate secondmate-hotel leader-hotel gone
   h="$WORLD/secondmate-hotel"
+  watching "$h"
   beat "$h" 84600
   who leader-hotel sid-hotel stale 999999 idle down 84600
 
@@ -330,7 +355,7 @@ test_json_shape_and_stamp() {
     .schema == "fm-rollover-coverage.v1" and (.generated_at | type) == "number" and .stale_after_seconds == 900
     and .summary == {homes: 11, covered: 3, deaf: 2, unreachable: 2, unreadable: 2, "not-a-session": 2}
     and all(.homes[];
-      (keys == ["hint","home","id","last_roll","live_roll","loop","problems","registered","registration",
+      (keys == ["hint","home","id","last_roll","live_roll","loop","problems","queue","registered","registration",
                 "remote_host","role","session","size","transcript","typed_line","verdict"])
       and (.session | keys == ["harness","name","pid","running","session_id","status"])
       and (.loop | keys == ["consumer","needed","reason","state"])
@@ -388,6 +413,9 @@ test_warning_line() {
   new_world warn
   home="$MAIN"
   out=$(off_line "$home"); rc=$?
+  assert_equals "1 " "$rc $out" "a home with nothing to watch arms no loop, so nothing is off"
+  watching "$home"
+  out=$(off_line "$home"); rc=$?
   assert_equals 0 "$rc" "no session holding the lock is off"
   assert_contains "$out" "this home's supervision loop is off: this home's lock is not held (free)" "the line"
   fake_claude; pid=$SLEEPER_PID
@@ -406,6 +434,74 @@ test_warning_line() {
   out=$(off_line "$home"); rc=$?
   assert_equals "1 " "$rc $out" "an open claim prints nothing"
   pass "the one-line warning"
+}
+
+# What a heartbeat hides: an idle session with no open claim, records it has not
+# read, and a tab in a Herdr session that is not running.
+test_idle_flags() {
+  local text
+  new_world flags
+  who big-boss sid-main free - - down 90000
+  leader deaf sid-deaf w1:p1 rewake; watching "$LEADER_HOME"
+  leader nowork sid-nowork w1:p2 rewake
+  leader unread sid-unread w1:p3; watching "$LEADER_HOME"; queued "$LEADER_HOME" 660
+  leader recent sid-recent w1:p4; watching "$LEADER_HOME"; queued "$LEADER_HOME" 300
+  leader busy sid-busy w1:p5 rewake busy; watching "$LEADER_HOME"; queued "$LEADER_HOME" 660
+  leader away sid-away w1:p6; watching "$LEADER_HOME"; queued "$LEADER_HOME" 660
+  : > "$LEADER_HOME/state/.afk"
+  leader silent sid-silent w1:p7 rewake -; watching "$LEADER_HOME"; queued "$LEADER_HOME" 660
+  leader both sid-both w1:p8 rewake; watching "$LEADER_HOME"; queued "$LEADER_HOME" 660
+  leader stopped sid-stopped w1:p9 arming idle gone; watching "$LEADER_HOME"
+  : > "$WORLD/herdr/gone.stopped"
+  # One home's review-only posture says nothing about another home.
+  : > "$MAIN/config/review-only"
+
+  OUT=$(run_report --json) || fail "the report failed"
+  assert_equals "deaf deaf" "$(row leader-deaf '"\(.verdict) \(.problems | join(" "))"')" \
+    "idle with no open claim is deaf, whatever the main home's posture: $(row leader-deaf .)"
+  assert_equals "covered not-needed false" "$(row leader-nowork '"\(.verdict) \(.loop.state) \(.loop.needed)"')" \
+    "nothing to watch needs no loop: $(row leader-nowork .)"
+  assert_equals "unread unread on 1" "$(row leader-unread '"\(.verdict) \(.problems | join(" ")) \(.loop.state) \(.queue.count)"')" \
+    "a record left over ten minutes on an idle session is unread: $(row leader-unread .)"
+  [ "$(row leader-unread .queue.oldest_age_seconds)" -ge 660 ] || fail "the oldest record's age is reported"
+  assert_equals "covered 1" "$(row leader-recent '"\(.verdict) \(.queue.count)"')" "a newer record is not unread yet"
+  assert_equals "covered mid-turn" "$(row leader-busy '"\(.verdict) \(.loop.state)"')" "a busy session is neither deaf nor unread"
+  assert_equals "deaf" "$(row leader-away '.problems | join(" ")')" "away mode is judged by its daemon, never called unread"
+  assert_equals "deaf" "$(row leader-silent '.problems | join(" ")')" "an unknown state is not called unread"
+  assert_contains "$(row leader-silent .loop.reason)" "does not say whether it is idle" "the reason says the state is unknown"
+  assert_equals "deaf unread" "$(row leader-both '.problems | join(" ")')" "deaf comes before unread"
+  assert_equals unreachable "$(row leader-stopped .verdict)" "a stopped Herdr session: $(row leader-stopped .)"
+  assert_contains "$(row leader-unread .hint)" "idle with records waiting" "the unread hint"
+  text=$(run_report) || fail "the text report failed"
+  assert_contains "$text" "leader-unread: UNREAD" "the text verdict"
+  assert_contains "$text" "queued:   1 record(s), the oldest" "the text queue line"
+  pass "deaf, unread and unreachable leaders are flagged"
+}
+
+# A home that moved to another Herdr session is found by its own registration,
+# while its parent's record still names the stopped one.
+test_own_registration_first() {
+  new_world moved
+  who big-boss sid-main free - - down 90000
+  leader moved sid-moved w1:p1 arming idle gone; watching "$LEADER_HOME"
+  pane live w1:p2 sid-moved
+  fm_write_meta "$LEADER_HOME/state/.primary-control" "backend=herdr" "harness=claude" \
+    "herdr_session=live" "window=live:w1:p2" "session_id=sid-moved"
+  # A registration of an earlier session is not trusted over the parent's record.
+  leader earlier sid-earlier w1:p3 arming idle gone; watching "$LEADER_HOME"
+  pane live w1:p4 sid-earlier
+  fm_write_meta "$LEADER_HOME/state/.primary-control" "backend=herdr" "harness=claude" \
+    "herdr_session=live" "window=live:w1:p4" "session_id=sid-before"
+  : > "$WORLD/herdr/gone.stopped"
+
+  OUT=$(run_report --json) || fail "the report failed"
+  assert_equals "covered current true" "$(row leader-moved '"\(.verdict) \(.registration) \(.typed_line.reachable)"')" \
+    "the registration that names the running session wins: $(row leader-moved .)"
+  assert_equals "unreachable other-session" "$(row leader-earlier '"\(.verdict) \(.registration)"')" \
+    "an earlier session's registration does not: $(row leader-earlier .)"
+  assert_equals "Herdr session gone is not running, so its tab cannot be read" "$(row leader-earlier .typed_line.reason)" \
+    "the parent's record is the one read then"
+  pass "a home's own registration is read first"
 }
 
 # The real fm-who over a stub Claude listing, so its JSON and the report's
@@ -439,4 +535,6 @@ test_json_shape_and_stamp
 test_text_report
 test_stale_stamp
 test_warning_line
+test_idle_flags
+test_own_registration_first
 test_real_who
