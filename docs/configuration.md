@@ -2023,10 +2023,11 @@ The roll's `state/rollover/log` line records what happened, followed by the reas
 | `typed line skipped-away` | the home is away, where a typed line would read as the captain's return; quiet mode does not skip |
 | `typed line failed` | typing was attempted and not confirmed; the clear holds while any of the line is left in the input line |
 | `unreachable by typed line` | the tab cannot be found, for example because the record's Herdr session is not running |
-| `typed line queued` | the route table has no typed line for this session |
+| `no typed line` | the route table has no typed line for this session |
 
 `fm_roll_reachable <home>` in `bin/fm-roll-route-lib.sh` says whether a home's session can be found by typed line now, and why not, reading only and typing nothing.
 It does not say whether the session is idle or the home away.
+It answers for a leader that has not registered too, from the task record its parent on this host holds, so a roll that cannot happen yet still shows what stands in the way of the typed line.
 
 To add a harness or backend:
 

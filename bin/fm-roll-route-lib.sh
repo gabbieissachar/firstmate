@@ -26,7 +26,9 @@
 #   fm_roll_reachable <home> [<state>]
 #     Reads only and types nothing. Prints `reachable by typed line` and returns
 #     0, or prints `unreachable by typed line: <reason>` and returns 1. It says
-#     whether the tab can be found now, not whether it is idle.
+#     whether the tab can be found now, not whether it is idle. It answers for a
+#     leader that has not registered too, from its parent's record of it; a roll
+#     types only to a registered session.
 #
 # Sourced, never executed. Sourcing it defines functions only: the tab proof and
 # its libraries load inside the subshell each public function runs it in, so
@@ -46,7 +48,23 @@ fm_roll_route_of() {  # <harness> <backend>
 }
 
 _fm_roll_load() {
-  command -v fm_ring_idle_wake >/dev/null 2>&1 || . "$_FM_ROLL_ROUTE_DIR/fm-ring-idle-lib.sh"
+  command -v fm_ring_idle_wake >/dev/null 2>&1 \
+    || . "$_FM_ROLL_ROUTE_DIR/fm-ring-idle-lib.sh" || return 1
+  command -v fm_secondmate_parent_record_parse >/dev/null 2>&1 \
+    || . "$_FM_ROLL_ROUTE_DIR/fm-secondmate-parent-lib.sh"
+}
+
+# The record that says where <home>'s session runs: its primary registration,
+# else, for the read-only lookup, the task record a parent on this host holds for
+# it as a leader. Prints nothing when there is neither.
+_fm_roll_record() {  # <ring|find> <home> <state>
+  local record="$3/.primary-control"
+  if [ ! -e "$record" ] && [ "$1" = find ] && [ -f "$2/.fm-secondmate-home" ] \
+    && fm_secondmate_parent_record_parse "$2/.fm-secondmate-parent" \
+    && [ "$FM_SECONDMATE_PARENT_ROUTE" = local ]; then
+    record="$FM_SECONDMATE_PARENT_HOME/state/$(sed -n '1p' "$2/.fm-secondmate-home").meta"
+  fi
+  [ -f "$record" ] && [ ! -L "$record" ] && printf '%s' "$record"
 }
 
 # True while the home is away. A quiet record is a present captain, whom an
@@ -73,18 +91,23 @@ _fm_roll_who() {  # <home>
   )
 }
 
-# The claude/herdr route. The tab is Claude's own, found by the session id the
-# primary registration names, so a lookup that answers for any other session
-# types nothing.
+# The claude/herdr route. The tab is Claude's own, found by session id. A
+# registration names that session, so a lookup that answers for any other one
+# types nothing; a parent's record names none, and the home's lock does.
 _fm_roll_who_claude_herdr() {  # <home> <record>  -> _FM_ROLL_WHO, or _FM_ROLL_WHY
   local sid want
   command -v jq >/dev/null 2>&1 || { _FM_ROLL_WHY="jq is not installed"; return 1; }
   _FM_ROLL_WHO=$(_fm_roll_who "$1") \
     || { _FM_ROLL_WHY="fm-who could not look up this home's session"; return 1; }
   sid=$(printf '%s' "$_FM_ROLL_WHO" | jq -r '.session_id // empty' 2>/dev/null)
-  want=$(fm_meta_get "$2" session_id)
-  [ -n "$sid" ] && [ "$sid" = "$want" ] \
-    || { _FM_ROLL_WHY="fm-who reports session ${sid:-none}, not the registered session ${want:-none}"; return 1; }
+  [ -n "$sid" ] || { _FM_ROLL_WHY="fm-who knows no session for this home"; return 1; }
+  case "$2" in
+    */.primary-control)
+      want=$(fm_meta_get "$2" session_id)
+      [ "$sid" = "$want" ] \
+        || { _FM_ROLL_WHY="fm-who reports session $sid, not the registered session ${want:-none}"; return 1; }
+      ;;
+  esac
 }
 
 fm_roll_find_claude_herdr() {  # <home> <record>
@@ -114,14 +137,16 @@ fm_roll_ring_claude_herdr() {  # <home> <record>
 # Picks the route from the primary registration and runs <verb> (ring or find)
 # of it. Runs only inside a public function's subshell.
 _fm_roll_route() {  # <ring|find> <home> <state>
-  local record="$3/.primary-control" route harness backend
-  FM_ROLL_RING_STATUS=queued
-  FM_ROLL_RING_REASON="the home has no primary registration (state/.primary-control)"
-  _FM_ROLL_WHY=$FM_ROLL_RING_REASON
-  [ -f "$record" ] && [ ! -L "$record" ] || return 1
+  local record route harness backend
   if ! _fm_roll_load; then
     FM_ROLL_RING_STATUS=failed
     FM_ROLL_RING_REASON="the typed-line library could not be loaded"
+    _FM_ROLL_WHY=$FM_ROLL_RING_REASON
+    return 1
+  fi
+  FM_ROLL_RING_STATUS=queued
+  if ! record=$(_fm_roll_record "$1" "$2" "$3"); then
+    FM_ROLL_RING_REASON="nothing records where its session runs (no state/.primary-control, and no parent record on this host)"
     _FM_ROLL_WHY=$FM_ROLL_RING_REASON
     return 1
   fi
@@ -160,6 +185,7 @@ fm_roll_ring_note() {
   case "$FM_ROLL_RING_STATUS" in
     reached) printf 'typed line reached' ;;
     unreachable) printf 'unreachable by typed line: %s' "$FM_ROLL_RING_REASON" ;;
+    queued) printf 'no typed line: %s' "$FM_ROLL_RING_REASON" ;;
     *) printf 'typed line %s: %s' "$FM_ROLL_RING_STATUS" "$FM_ROLL_RING_REASON" ;;
   esac
 }
