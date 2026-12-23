@@ -827,12 +827,14 @@ test_a_leader_session_has_one_owner_at_a_time() {
 # one /clear: the leader's own roll and a contender that takes the parent's lease
 # the way roll_mate does, started together, round after round.
 test_two_passes_racing_for_a_leader_produce_one_clear() {
-  local round parent_won self_clears audit answerer contender i parent_delay self_delay total_parent=0 total_self=0
+  local round parent_won self_clears audit answerer contender own_side i first total_parent=0 total_self=0
   for round in 1 2 3 4 5 6; do
-    # Both sides start at one barrier; the first three rounds hold the parent's
-    # side back a moment and the last three the leader's, so each outcome is
-    # certain to occur while the two still overlap.
-    if [ "$round" -le 3 ]; then parent_delay=1.5 self_delay=0; else parent_delay=0 self_delay=1.5; fi
+    # Both sides start at one barrier. The first three rounds hold the parent's
+    # side back until the leader's holds the lease, and the last three the
+    # leader's until the parent's does, so each outcome is certain to occur while
+    # the two still overlap. Waiting on the lease, not on a clock, keeps that
+    # true on a loaded host.
+    if [ "$round" -le 3 ]; then first=self; else first=parent; fi
     new_case "leader-race-$round" leader
     printf '%s\n' "$DIR/handoffs" > "$DIR/home/config/rollover-primary-handoff-dir"
     : > "$DIR/home/config/rollover-primary-live"
@@ -841,15 +843,22 @@ test_two_passes_racing_for_a_leader_produce_one_clear() {
     answerer=$!
     # The parent's side: wait at the barrier, then take the lease as its roll does.
     ( while [ ! -f "$DIR/go" ]; do /bin/sleep 0.01; done
-      /bin/sleep "$parent_delay"
+      while [ "$first" = self ] && [ ! -d "$DIR/home/state/rollover/.lease" ] && [ ! -f "$DIR/self-done" ]; do /bin/sleep 0.05; done
       bash -c '. "$1/bin/fm-wake-lib.sh"; . "$1/bin/fm-rollover-owner-lib.sh"
-        if fm_owner_lease_take "$2" parent; then printf "won\n" > "$3/parent-won"; /bin/sleep 3; fm_owner_lease_release; fi' _ "$ROOT" "$DIR/home" "$DIR" ) &
+        if fm_owner_lease_take "$2" parent; then
+          printf "won\n" > "$3/parent-won"
+          while [ ! -f "$3/self-done" ]; do /bin/sleep 0.05; done
+          fm_owner_lease_release
+        fi' _ "$ROOT" "$DIR/home" "$DIR" ) &
     contender=$!
     # The leader's side: its own roll, started at the same barrier.
     ( while [ ! -f "$DIR/go" ]; do /bin/sleep 0.01; done
-      /bin/sleep "$self_delay"
-      run "$DIR" "$ROLLOVER" roll --primary >/dev/null ) &
+      while [ "$first" = parent ] && [ ! -f "$DIR/parent-won" ]; do /bin/sleep 0.05; done
+      run "$DIR" "$ROLLOVER" roll --primary >/dev/null
+      : > "$DIR/self-done" ) &
+    own_side=$!
     : > "$DIR/go"
+    wait "$own_side"
     wait "$contender"
     # Give a winning leader roll the time its answer and clear take.
     i=0
