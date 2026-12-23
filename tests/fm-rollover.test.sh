@@ -413,10 +413,11 @@ test_refuses_below_threshold_and_floor() {
   local dir
   dir=$(new_case threshold)
   set_gauge "$dir" 20 1000000 200000 0
-  expect_refusal "$dir" "context 20% of its 1000000 window is below the 35% threshold" "a session under its threshold must not roll"
-  printf 'threshold sm1 10\n' > "$dir/home/config/rollover"
+  expect_refusal "$dir" "its context of 200000 tokens is below the 250000-token threshold" "a session under its threshold must not roll"
+  printf 'threshold-tokens sm1 190000\n' > "$dir/home/config/rollover"
   rollover "$dir" check sm1 >/dev/null || fail "a per-session threshold should win"
   set_gauge "$dir" 40 200000 80000 0
+  printf 'threshold-tokens sm1 50000\n' > "$dir/home/config/rollover"
   expect_refusal "$dir" "under twice the 87000-token restart floor" "a small-window session must not roll into its own floor"
   pass "refuses below the threshold and under the restart-floor guard"
 }

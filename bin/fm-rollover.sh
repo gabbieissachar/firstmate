@@ -63,11 +63,11 @@
 #        clock, after someone has looked, so rolling may resume. Run by hand;
 #        nothing else clears the breaker.
 # report Read-only. One line per Claude session of this home that is at or above
-#        its threshold, and per session rolled in the last day: its percent and
-#        threshold, its kind, the blocker in plain words, since when that
-#        blocker has held (the pass that first logged it), when the next try is
-#        due (the clock a pacing blocker lifts at, else the next pass), and how
-#        its last attempt ended. A finished task is not listed.
+#        its threshold, and per session rolled in the last day: its context
+#        tokens and threshold, its kind, the blocker in plain words, since when
+#        that blocker has held (the pass that first logged it), when the next
+#        try is due (the clock a pacing blocker lifts at, else the next pass),
+#        and how its last attempt ended. A finished task is not listed.
 #
 # A captain-driven crew (bin/fm-driver.sh) is skipped while the captain has
 # engaged it within the last day, because a roll would interrupt that
@@ -81,14 +81,16 @@
 # logged reason. The id `primary` names the primary and is reserved.
 #
 # Eligibility, every item of which must hold:
-#   - the session's context is at or above `threshold` percent of its own
-#     window, read from the gauge records (bin/fm-ctx-gauge.sh) of the session
+#   - the session's input-side tokens are at least `threshold-tokens` (250000),
+#     read from the gauge records (bin/fm-ctx-gauge.sh) of the session
 #     named in <home>/state/.lock-session for a second mate, or of a worker's
-#     current session (bin/fm-ctx-gauge.sh task); unknown never passes;
+#     current session (bin/fm-ctx-gauge.sh task); unknown never passes. The
+#     percent is never read for this: a model's percent can count against a
+#     smaller size than the window it reports;
 #   - restart-floor guard: its input-side tokens are at least twice `floor`,
 #     so a roll at least halves its context. A fresh Claude session starts at
-#     about 72k to 87k tokens, which is 36 to 44 percent of a 200k window, so a
-#     percent alone would roll a small-window session into a loop;
+#     about 72k to 87k tokens, so a threshold set under that would roll a
+#     session into a loop;
 #   - pacing. After a roll that restarted (and after an attempt still under
 #     way), at least `min-interval` seconds since its last attempt began. After
 #     an attempt that ended held or unanswered, its retry clock instead: a
@@ -219,10 +221,12 @@
 #                         Nothing in firstmate creates it.
 #   config/rollover       optional tunables, one per line: `<key> <value>`, or
 #                         `<key> <session-id> <value>` for one session, which
-#                         wins. Keys: threshold (percent, 1-100; default 35 for
-#                         a second mate and 30 for a worker, and a line for
-#                         every session sets both), floor (tokens, default
-#                         87000), min-interval (seconds, default 7200),
+#                         wins. Keys: threshold-tokens (default 250000; its
+#                         `<session-id>` may also be a kind, secondmate, ship,
+#                         scout, or primary, and the session's line wins, then
+#                         its kind's, then the line for every session), floor
+#                         (tokens, default 87000), min-interval (seconds,
+#                         default 7200),
 #                         daily-cap (default 0: no daily limit; a positive
 #                         number is a cap), fresh-every (default 0: off; N
 #                         makes every Nth roll of a crewmate or scout ask for
@@ -238,7 +242,9 @@
 #                         parent-fresh (seconds, all sessions only, 1800 and 900;
 #                         a leader's own session below).
 #                         Blank lines and lines starting with # are skipped.
-#                         Anything else stops every roll until it is fixed.
+#                         The old percent key `threshold` is ignored, and
+#                         `report` says so. Anything else stops every roll until
+#                         it is fixed.
 #
 # Records, under state/rollover/:
 #   log            decision log: one line per verdict change and per roll step.
@@ -297,7 +303,7 @@
 # visible by itself, so a pass also keeps <id>.over (the first pass that read
 # the session at or above its threshold). A session whose live switch covers it
 # and that has stayed over its threshold for `stuck-after` seconds (7200) with
-# no restart gets one `check:` wake naming its percent, its age over, and its
+# no restart gets one `check:` wake naming its tokens, its age over, and its
 # blocker (the verdict, which is this script's own words), once per blocker, and
 # `report` shows the same blocker, since when, and the next try at any time. A
 # dry-run session is not expected to roll and is not reported by the wake, and
@@ -358,14 +364,14 @@
 # its own session by the primary's own mechanism: the same registration,
 # checks, request, and /clear in its pane (bin/fm-primary-control.sh), judged by
 # this home's own pass under the same config/rollover-primary-live and -off
-# switches and the primary lines of config/rollover (threshold 35 percent, as
-# for a second mate). Its gauge is read from its parent's state directory,
-# where the settings file its parent launched it with writes it. One owner
-# acts for the session at a time, by the lease, the attempt stamp, and the
-# parent's presence mark described under "One owner for a leader's session"
-# in the code (bin/fm-rollover-owner-lib.sh owns the primitives): the parent
-# rolls it when its pass is up and live for it, and the home's own pass
-# otherwise, never both. The tunables `owner-bound` (1800 s) and `parent-fresh`
+# switches and the primary lines of config/rollover. Its gauge is read from its
+# parent's state directory, where the settings file its parent launched it with
+# writes it. One owner acts for the session at a time, by the lease, the attempt
+# stamp, and the parent's presence mark described under "One owner for a
+# leader's session" in the code (bin/fm-rollover-owner-lib.sh owns the
+# primitives): the parent rolls it when its pass is up and live for it, and the
+# home's own pass otherwise, never both. The tunables `owner-bound` (1800 s) and
+# `parent-fresh`
 # (900 s) set the two bounds. The open chat is cleared, not carried over.
 #
 # Environment knobs (seconds):
@@ -584,7 +590,10 @@ EOF
     case "$b" in ''|*[!0-9]*) CONF_ERR="config/rollover line $n: '$b' is not a non-negative integer"; return 1 ;; esac
     b=$((10#$b))
     case "$key" in
-      threshold) { [ "$b" -ge 1 ] && [ "$b" -le 100 ]; } || { CONF_ERR="config/rollover line $n: threshold must be 1 to 100"; return 1; } ;;
+      threshold) ;;  # the old percent key: ignored, and `report` says so
+      threshold-tokens)
+        [ "$b" -ge 1 ] || { CONF_ERR="config/rollover line $n: threshold-tokens must be at least 1 token"; return 1; }
+        ;;
       daily-cap|fresh-every) ;;
       max-load)
         [ "$a" = '*' ] || { CONF_ERR="config/rollover line $n: max-load applies to every session"; return 1; }
@@ -620,6 +629,19 @@ conf_get() {  # <key> <id> <default>
     $1 == k && $2 == id { s = $3 } $1 == k && $2 == "*" { g = $3 }
     END { if (s != "") print s; else if (g != "") print g }')
   printf '%s' "${v:-$3}"
+}
+
+# The roll threshold in tokens. A `threshold-tokens` line may name one session
+# or one kind (secondmate, ship, scout, primary) where other keys name only a
+# session: the session's line wins, then its kind's, then the line for every
+# session, then 250000.
+threshold_tokens() {  # <id> <kind>
+  local v
+  v=$(printf '%s' "$CONF_LINES" | awk -F '\t' -v id="$1" -v kind="$2" '
+    $1 != "threshold-tokens" { next }
+    $2 == id { s = $3 } $2 == kind { k = $3 } $2 == "*" { g = $3 }
+    END { if (s != "") print s; else if (k != "") print k; else if (g != "") print g }')
+  printf '%s' "${v:-250000}"
 }
 
 ncpu() {
@@ -961,10 +983,7 @@ session_of() {  # <id>
 
 judge_context() {  # <id>
   local id=$1 threshold floor ctx src pct
-  case "$RV_KIND" in
-    secondmate|primary) threshold=$(conf_get threshold "$id" 35) ;;
-    *) threshold=$(conf_get threshold "$id" 30) ;;
-  esac
+  threshold=$(threshold_tokens "$id" "$RV_KIND")
   floor=$(conf_get floor "$id" 87000)
   if ! RV_SID=$(session_of "$id"); then
     RV_SID=
@@ -980,14 +999,19 @@ judge_context() {  # <id>
 $(printf '%s' "$ctx" | jq -r '[(.source // "-"), (.percent // "-"), (.input_tokens // "-"), (.window // "-"), (.background_tasks // "-"), (.usage_epoch // "-"), (.ts // "-")] | map(tostring) | @tsv' 2>/dev/null)
 EOF
   [ "$src" != - ] && [ -n "$src" ] || { rv ineligible "no gauge record for session $RV_SID, so its context is unknown"; return 1; }
-  if [ "$pct" = - ] || [ "$RV_WINDOW" = - ] || [ "$RV_TOKENS" = - ]; then
-    rv ineligible "its context is unknown (gauge percent, window, or tokens missing)"; return 1
-  fi
-  RV_PCT=$(awk -v p="$pct" 'BEGIN { printf "%d", p + 0.5 }')
+  # Only the token count decides. The percent and window are printed where known
+  # and never read for this: a model's percent can count against a smaller size
+  # than the window it reports.
+  case "$RV_TOKENS" in
+    ''|*[!0-9]*) RV_TOKENS=; rv ineligible "its context is unknown (gauge tokens missing)"; return 1 ;;
+  esac
+  [ "$RV_WINDOW" != - ] || RV_WINDOW='?'
+  RV_PCT=
+  [ "$pct" = - ] || RV_PCT=$(awk -v p="$pct" 'BEGIN { printf "%d", p + 0.5 }')
   RV_THRESHOLD=$threshold
-  if ! awk -v p="$pct" -v t="$threshold" 'BEGIN { exit !(p + 0 >= t + 0) }'; then
+  if [ "$RV_TOKENS" -lt "$threshold" ]; then
     RV_OVER=0
-    rv ineligible "context ${RV_PCT}% of its $RV_WINDOW window is below the ${threshold}% threshold"; return 1
+    rv ineligible "its context of $RV_TOKENS tokens is below the ${threshold}-token threshold"; return 1
   fi
   RV_OVER=1
   if [ "$RV_TOKENS" -lt $((2 * floor)) ]; then
@@ -1262,7 +1286,7 @@ judge() {  # <id>
   if [ "$state" = busy ]; then
     state='busy (its request waits in its steering inbox until its turn ends)' flight='nothing else in flight'
   fi
-  detail="context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), $state, $RV_CACHE_TEXT, $flight"
+  detail="context ${RV_PCT:-?}% ($RV_TOKENS of $RV_WINDOW tokens), $state, $RV_CACHE_TEXT, $flight"
   case "$RV_BG" in
     -) detail="$detail; its background-task count is unknown (it has not ended a turn, so there is no gauge Stop record), so it would be asked to list every one it started under \"## Restart list\" and the gate reads the count after its answer" ;;
     0) ;;
@@ -1328,7 +1352,7 @@ judge_primary() {
     return 1
   fi
   cache_clock
-  out="context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), idle, $RV_CACHE_TEXT, nothing in flight"
+  out="context ${RV_PCT:-?}% ($RV_TOKENS of $RV_WINDOW tokens), idle, $RV_CACHE_TEXT, nothing in flight"
   case "$RV_BG" in
     ''|0|*[!0-9]*) ;;
     *) out="$out; it has $RV_BG background tasks it would be asked to list under \"## Restart list\" (the clear leaves them running)" ;;
@@ -1417,7 +1441,7 @@ track_over() {  # <id>
   live_for "$id" "$RV_KIND" || return 0
   key=$(verdict_key "$RV_CODE" "$RV_DETAIL")
   grep -Fxq -- "$key" "$n" 2>/dev/null && return 0
-  if fm_wake_append check "rollover-stuck-$id-$(now)" "$(one_line "check: rollover $id has stayed at ${RV_PCT}% of its context, over its ${RV_THRESHOLD}% threshold, for $(short_age "$age") with no successful roll; $RV_CODE: $RV_DETAIL - run bin/fm-rollover.sh report and tell the captain")"; then
+  if fm_wake_append check "rollover-stuck-$id-$(now)" "$(one_line "check: rollover $id has stayed at $RV_TOKENS tokens of context, over its ${RV_THRESHOLD}-token threshold, for $(short_age "$age") with no successful roll; $RV_CODE: $RV_DETAIL - run bin/fm-rollover.sh report and tell the captain")"; then
     printf '%s\n' "$key" >> "$n" 2>/dev/null || true
   else
     rlog "$id" "the stuck notice could not be queued"
@@ -1483,8 +1507,8 @@ report_line() {  # <id>
     esac
   fi
   last=$(last_attempt_text "$id") || last='no attempt yet'
-  printf '%s | %s | %s%% of %s%% | blocker: %s | held %s | next try: %s | last attempt: %s\n' \
-    "$id" "$RV_KIND" "${RV_PCT:-?}" "${RV_THRESHOLD:-?}" "$blocker" "$since_text" "$next_text" "$last"
+  printf '%s | %s | %s of %s tokens | blocker: %s | held %s | next try: %s | last attempt: %s\n' \
+    "$id" "$RV_KIND" "${RV_TOKENS:-?}" "${RV_THRESHOLD:-?}" "$blocker" "$since_text" "$next_text" "$last"
 }
 
 # The report: every Claude session over its threshold, and every one rolled in
@@ -1498,6 +1522,9 @@ cmd_report() {
   esac
   if off_switch; then echo "rollover is off: config/rollover-off is present, so no session is rolled"; fi
   conf_load || { echo "config-error: $CONF_ERR"; exit 1; }
+  if printf '%s' "$CONF_LINES" | grep -q '^threshold	'; then
+    echo "config/rollover has a \`threshold\` line, which is ignored: the roll threshold is a token count now (\`threshold-tokens\`, default 250000)"
+  fi
   # This home's own session, when it is the primary or an opted-in leader and is registered.
   if [ ! -f "$FM_HOME/.fm-secondmate-home" ] || leader_opt_in "$FM_HOME"; then
     judge_primary
@@ -1522,7 +1549,7 @@ cmd_report() {
       # when that was in the last day.
       ts=$(grep -F -- " id=$id " "$RDIR/audit.log" 2>/dev/null | tail -n 1 | sed -n 's/^ts=\([0-9]*\) .*/\1/p')
       [ -n "$ts" ] && [ $(( $(now) - ts )) -lt 86400 ] || continue
-      rolled="$rolled$(printf '%s | %s | %s%% of %s%% | under its threshold now | last attempt: %s' "$id" "$RV_KIND" "${RV_PCT:-?}" "${RV_THRESHOLD:-?}" "$last")
+      rolled="$rolled$(printf '%s | %s | %s of %s tokens | under its threshold now | last attempt: %s' "$id" "$RV_KIND" "${RV_TOKENS:-?}" "${RV_THRESHOLD:-?}" "$last")
 "
     fi
   done
@@ -2029,7 +2056,7 @@ handoff_facts() {  # <id>
   status=$(tail -n 3 "$STATE/$id.status" 2>/dev/null | cut -c1-240 | sed 's/^/    /')
   printf '## Facts at roll time (read by firstmate at %s)\n\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   printf -- '- the session you replace: %s, at %s%% of its %s-token window (%s tokens)%s.\n' \
-    "$RV_SID" "$RV_PCT" "$RV_WINDOW" "$RV_TOKENS" "${log:+; its log is $log}"
+    "$RV_SID" "${RV_PCT:-?}" "$RV_WINDOW" "$RV_TOKENS" "${log:+; its log is $log}"
   printf -- '- local copy %s: branch %s at %s, %s ahead of and %s behind %s.\n' \
     "$wt" "$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null)" "$(git -C "$wt" rev-parse --short=12 HEAD 2>/dev/null)" \
     "$ahead" "$behind" "${base:-no base branch that resolves}"
@@ -2235,7 +2262,7 @@ roll_mate() {  # <id>
   fi
   ROLL_START=$(now)
   roll_wait_begin "$id" "$ROLL_DOC" "$ROLL_START" || { rlog "$id" "roll not started: its waiting record is unwritable"; exit 1; }
-  rlog "$id" "roll started at ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID, $RV_CACHE_TEXT): asking for its pointer document at $ROLL_DOC and the whole stow"
+  rlog "$id" "roll started at ${RV_PCT:-?}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID, $RV_CACHE_TEXT): asking for its pointer document at $ROLL_DOC and the whole stow"
   out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_ROLLOVER_BG="$RV_BG" \
     "$SCRIPT_DIR/fm-secondmate-restart.sh" --rollover "$ROLL_DOC" "$id" 2>&1)
   line=$(printf '%s\n' "$out" | grep -v '^summary:' | sed -n '/./{p;q;}')
@@ -2270,7 +2297,7 @@ roll_worker() {  # <id>
   record_attempt "$id" "$RV_BG" || { rlog "$id" "roll not started: its attempt ledger is unwritable"; exit 1; }
   ROLL_START=$(now)
   roll_wait_begin "$id" "$ROLL_DOC" "$ROLL_START" || { rlog "$id" "roll not started: its waiting record is unwritable"; exit 1; }
-  rlog "$id" "roll started at ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID, $(bg_text "$RV_BG") background tasks, $RV_CACHE_TEXT): asking for everything written down and its $ROLL_NOTE_MODE note at $ROLL_DOC"
+  rlog "$id" "roll started at ${RV_PCT:-?}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID, $(bg_text "$RV_BG") background tasks, $RV_CACHE_TEXT): asking for everything written down and its $ROLL_NOTE_MODE note at $ROLL_DOC"
   request=$(worker_request "$RV_KIND" "$corr" "$ROLL_DOC" "$DATA/$id/report.md" "$RV_DIRTY" "$RV_BG" "$ROLL_NOTE_MODE" "$DATA/$id/brief.md" \
     "$(fm_task_inbox_dir "$STATE" "$id")")
   if ! out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-send.sh" "$id" "$request" 2>&1); then
@@ -2378,7 +2405,7 @@ cmd_roll() {  # <id>|--primary
   if ! live_for "$id" "$RV_KIND"; then rlog "$id" "roll not started: config/$(live_name "$RV_KIND") does not cover it (dry-run)"; exit 0; fi
   judge "$id"
   [ "$RV_CODE" = eligible ] || { rlog "$id" "roll not started: $RV_DETAIL"; exit 0; }
-  old_sid=$RV_SID pct=$RV_PCT tokens=$RV_TOKENS window=$RV_WINDOW cache=$RV_CACHE cache_age=$RV_CACHE_AGE
+  old_sid=$RV_SID pct=${RV_PCT:-?} tokens=$RV_TOKENS window=$RV_WINDOW cache=$RV_CACHE cache_age=$RV_CACHE_AGE
   VERIFY=skipped VERIFY_DETAIL='' NEW_SID=''
   if [ "$RV_KIND" = secondmate ]; then
     roll_mate "$id"
@@ -2495,7 +2522,7 @@ cmd_roll_primary() {
   judge_primary
   [ "$RV_CODE" = eligible ] || { rlog "$id" "roll not started: $RV_DETAIL"; exit 0; }
   [ ! -f "$FM_HOME/.fm-secondmate-home" ] || fm_owner_stamp_attempt "$FM_HOME" self
-  old_sid=$RV_SID pct=$RV_PCT tokens=$RV_TOKENS window=$RV_WINDOW cache=$RV_CACHE cache_age=$RV_CACHE_AGE
+  old_sid=$RV_SID pct=${RV_PCT:-?} tokens=$RV_TOKENS window=$RV_WINDOW cache=$RV_CACHE cache_age=$RV_CACHE_AGE
   regpid=$(fm_meta_get "$STATE/.primary-control" lock_pid)
   hdir=$(primary_handoff_dir) || { rlog "$id" "roll not started: config/rollover-primary-handoff-dir names no existing absolute directory"; exit 1; }
   # Only firstmate's own default directory is created; a configured one must

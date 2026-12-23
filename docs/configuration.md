@@ -1728,7 +1728,7 @@ The skill text owns the marker spelling, the tick order, and the reinforcement r
 
 ## Context rollover (config/rollover-live, config/rollover-crew-live, config/rollover-off, config/rollover)
 
-When a Claude second mate's, crewmate's, or scout's context passes a threshold of its own window, the watcher can ask it to persist what it holds only in conversation, restart it, and check its successor.
+When a Claude second mate's, crewmate's, or scout's context reaches a threshold in tokens, the watcher can ask it to persist what it holds only in conversation, restart it, and check its successor.
 `bin/fm-watch.sh` runs one detached `bin/fm-rollover.sh tick` pass every `FM_ROLLOVER_SECS`, and that script's header owns the eligibility list, the requests, the successor checks, and the record formats.
 Local Claude sessions roll, and so does this home's own Claude session once it is registered, under its own switches ("The primary session" below), and a secondmate home's own session when that home opted in ("A leader's own session" below); other harnesses and remote second mates are skipped with a logged reason.
 
@@ -1833,10 +1833,11 @@ A task that survives the restart because it was started detached from Claude get
 ### Guardrails and tunables
 
 The optional local, gitignored `config/rollover` file holds one tunable per line as `<key> <value>`, or `<key> <session-id> <value>` for one session, which wins over the line for every session.
+`threshold-tokens` alone also takes a kind where the session id goes (`secondmate`, `ship`, `scout`, or `primary`): a session's line wins over its kind's, which wins over the line for every session.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `threshold` | `35` for a second mate, `30` for a crewmate or scout | percent of the session's own context window at which it becomes eligible, 1 to 100; a line for every session sets both kinds |
+| `threshold-tokens` | `250000` for every kind of session | input-side tokens at which a session becomes eligible; the gauge's percent and window are never read for this |
 | `floor` | `87000` | restart floor in tokens; a session rolls only with at least twice this many, so a roll at least halves its context |
 | `min-interval` | `7200` | seconds since the start of the session's last attempt, after a roll that restarted it; a held or unanswered attempt has the retry clock instead (below) |
 | `retry-base` | `600` | seconds a session waits after an attempt that ended held or unanswered; doubled for each such attempt in a row |
@@ -1850,6 +1851,8 @@ The optional local, gitignored `config/rollover` file holds one tunable per line
 | `fresh-every` | `0` | `0` is off; with N above 0, every Nth roll of a crewmate or scout asks for a note written from scratch instead of an update (5 is the value to try first, and nothing sets it); the roll count is the number of finished rolls in `state/rollover/<id>.sizes`, so `reset <id>` starts it again, and `FM_ROLLOVER_FRESH_EVERY`, when it is a number, overrides every line |
 | `max-load` | 8 per CPU | 1-minute load average above which no session rolls; set for every session only |
 
+The earlier percent key `threshold` is ignored, and `bin/fm-rollover.sh report` says so while a line of it remains.
+The threshold counts tokens because a model's percent can count against a smaller size than the window it reports, which made a percent threshold roll far earlier than intended.
 An attempt is any roll that sent its request, restarted or not, because writing everything down is the cost.
 The long `min-interval` is counted from the start of an attempt that restarted the session, or is still under way.
 Blank lines and lines starting with `#` are skipped, and any other malformed line stops every roll until it is fixed.
@@ -1883,13 +1886,13 @@ The alternative cost is higher: a session that waits for a quiet host reaches th
 
 ### Seeing why a session is not rolling
 
-`bin/fm-rollover.sh report` prints one line per Claude session of this home that is at or above its threshold, and per session rolled in the last day: its percent and threshold, its kind, the blocker in plain words, since when that blocker has held, when the next try is due, and how its last attempt ended.
+`bin/fm-rollover.sh report` prints one line per Claude session of this home that is at or above its threshold, and per session rolled in the last day: its context tokens and threshold, its kind, the blocker in plain words, since when that blocker has held, when the next try is due, and how its last attempt ended.
 It reads the same verdict a pass does and changes nothing.
 The time a blocker has held is the time of the pass that first logged it, kept in `state/rollover/<id>.since`.
 The next try is the time a pacing blocker lifts (the retry clock or the minimum interval); for any other blocker it is the pass after the blocker clears, and a dry-run session is never tried.
 
 A live session that stays at or above its threshold for `stuck-after` seconds with no restart also queues one `check:` notice per blocker, so a stuck session reaches firstmate instead of sitting silent.
-The notice names the percent, how long the session has been over, and the blocker, in this script's own words, and points at `report`.
+The notice names the tokens, how long the session has been over, and the blocker, in this script's own words, and points at `report`.
 It is queued once for each blocker the session has had, so a session that moves from one blocker to another is reported again.
 A session in dry-run, a finished task, and the primary queue none, and a session read below its threshold, or restarted, ends the record (`state/rollover/<id>.over` and `<id>.notified`).
 
@@ -1931,7 +1934,7 @@ Without it every `bin/fm-primary-control.sh` subcommand but `hook` refuses in a 
 
 With it the home's own session is the primary of that home: it registers with `bin/fm-primary-control.sh register`, is judged by that home's own `bin/fm-rollover.sh tick` only after it registered and only when `config/rollover-primary-live` exists in that home (without it a pass logs what it would do), and `config/rollover-primary-off` and `config/rollover-off` stop it.
 Every check, the request, the answer, the gate, and the `/clear` typed into the registered pane are the primary's, unchanged: the session identity proofs, the quiet-state rule, the governor charter's five compaction checks, and the pointer-document gate.
-Its tunables are the `primary` lines of that home's `config/rollover`, with the second mate's 35 percent threshold by default, and the pointer documents go to that home's `data/handoffs/`.
+Its tunables are the `primary` lines of that home's `config/rollover`, and the pointer documents go to that home's `data/handoffs/`.
 Three things differ from the main primary.
 The gauge is read from the parent's state directory, because the settings file the parent launched the leader with writes its statusLine and Stop records there (and its statusLine outranks any in the home), so a leader whose parent's state directory is gone is never judged.
 `fm-primary-control.sh wiring` prints only the four busy-state hooks for a leader, because the home's tracked `.claude/settings.json` already runs the session-start digest on every session start, `/clear` included, so the successor's first digest line names the pointer document.

@@ -6,8 +6,8 @@
 # fm-crew-state.sh, and fm-control relaunch) against a tmux stub that models
 # one worker session and a no-mistakes stub that models its validation run:
 #
-#   1. A worker past its own default threshold (30%, below the second mate's
-#      35%) is eligible; the check names its own live switch.
+#   1. A worker past the default threshold (250000 tokens) is eligible; the
+#      check names its own live switch.
 #   2. The same refusals as the second mate path: busy, unknown busy-state, an
 #      open decision, the worker analog of an owed reply (an unhandled steering
 #      message), host load, the minimum interval and daily cap, the threshold
@@ -433,13 +433,13 @@ test_eligible_at_the_worker_threshold() {
   dir=$(new_case baseline)
   set_gauge "$dir" 32 1000000 320000 0
   out=$(rollover "$dir" check "$(cat "$dir/id")"); rc=$?
-  expect_code 0 "$rc" "a worker at 32% should pass the 30% worker default"$'\n'"$out"
+  expect_code 0 "$rc" "a worker at 320000 tokens should pass the default threshold"$'\n'"$out"
   assert_contains "$out" "eligible: context 32% (320000 of 1000000 tokens), idle, last turn 1m ago, cache warm, nothing in flight" \
     "the verdict should carry the gauge numbers and the cache clock"
   assert_contains "$out" "dry-run: config/rollover-crew-live does not cover it" "check must name the worker live switch"
   dir=$(new_case scout scout)
   rollover "$dir" check "$(cat "$dir/id")" >/dev/null || fail "an idle scout past its threshold should be eligible"
-  pass "a ship and a scout past the 30% worker default are eligible, and check names the worker live switch"
+  pass "a ship and a scout past the default threshold are eligible, and check names the worker live switch"
 }
 
 # --- 2. the second mate path's refusals ------------------------------------------
@@ -470,13 +470,14 @@ test_same_refusals_as_the_secondmate_path() {
   expect_refusal "$dir" "under the 7200s minimum interval" "a recent attempt must block the roll"
   rm -f "$dir/home/state/rollover/$id.attempts"
 
-  set_gauge "$dir" 25 1000000 250000 0
-  expect_refusal "$dir" "context 25% of its 1000000 window is below the 30% threshold" "a worker under its threshold must not roll"
-  printf 'threshold %s 20\n' "$id" > "$dir/home/config/rollover"
-  rollover "$dir" check "$id" >/dev/null || fail "a per-task threshold should win over the worker default"
-  rm -f "$dir/home/config/rollover"
+  set_gauge "$dir" 24 1000000 240000 0
+  expect_refusal "$dir" "its context of 240000 tokens is below the 250000-token threshold" "a worker under its threshold must not roll"
+  printf 'threshold-tokens %s 200000\n' "$id" > "$dir/home/config/rollover"
+  rollover "$dir" check "$id" >/dev/null || fail "a per-task threshold should win over the default"
   set_gauge "$dir" 40 200000 80000 0
+  printf 'threshold-tokens 50000\n' > "$dir/home/config/rollover"
   expect_refusal "$dir" "under twice the 87000-token restart floor" "a small-window worker must not roll into its own floor"
+  rm -f "$dir/home/config/rollover"
   rm -f "$dir/home/state/ctx/old-w-1.json" "$dir/home/state/ctx/old-w-1.stop.json"
   expect_refusal "$dir" "no gauge record names its session" "a worker with no gauge record must not roll"
   pass "refuses when unknown, with an open decision or unhandled steer, under load, by pacing, threshold, floor, and without a gauge record"
@@ -1785,7 +1786,7 @@ test_the_report_names_the_blocker_since_when_and_the_next_try() {
   assert_not_contains "$out" "No such file" "a session with no retry record must not leak a shell error into the report"
   assert_contains "$out" "rollover report, 20" "the report must open with a header line"
   assert_contains "$out" "1 over their threshold, 0 rolled in the last day" "the header must count both groups"
-  assert_contains "$out" "$id | ship | 40% of 30% | blocker: it is eligible, but dry-run (config/rollover-crew-live does not cover it), so nothing is sent | held - | next try: never while it is dry-run | last attempt: no attempt yet" \
+  assert_contains "$out" "$id | ship | 400000 of 250000 tokens | blocker: it is eligible, but dry-run (config/rollover-crew-live does not cover it), so nothing is sent | held - | next try: never while it is dry-run | last attempt: no attempt yet" \
     "an eligible dry-run session must say so, with no blocker held"
 
   # A held attempt: the blocker is the retry clock, held since the pass that logged it, next try at its end.
@@ -1795,7 +1796,7 @@ test_the_report_names_the_blocker_since_when_and_the_next_try() {
   rollover "$dir" tick >/dev/null
   printf '%s\n' "$((now - 3700))" > "$dir/home/state/rollover/$id.since"
   out=$(rollover "$dir" report)
-  line=$(printf '%s\n' "$out" | grep "^$id | ship | 40% of 30% | blocker: its last attempt ended without a restart")
+  line=$(printf '%s\n' "$out" | grep "^$id | ship | 400000 of 250000 tokens | blocker: its last attempt ended without a restart")
   [ -n "$line" ] || fail "the report must name the retry clock as the blocker"$'\n'"$out"
   assert_contains "$line" "| held for 1h |" "the report must say since when the blocker has held"
   assert_contains "$line" "| next try: in " "a pacing blocker must say when it lifts"
@@ -1820,7 +1821,7 @@ test_the_report_shows_a_session_rolled_in_the_last_day() {
   out=$(rollover "$dir" report)
   assert_not_contains "$out" "No such file" "an attempt with no retry record must not leak a shell error into the report"
   assert_contains "$out" "0 over their threshold, 1 rolled in the last day" "a rolled session under its threshold must be counted"
-  assert_contains "$out" "$id | ship | 8% of 30% | under its threshold now | last attempt: restarted " "its last attempt must be shown"
+  assert_contains "$out" "$id | ship | 80000 of 250000 tokens | under its threshold now | last attempt: restarted " "its last attempt must be shown"
   pass "a session rolled in the last day shows its last attempt under its threshold"
 }
 
@@ -1844,7 +1845,7 @@ test_a_session_over_its_threshold_for_two_hours_is_reported_once_per_blocker() {
   assert_equals 0 "$(stuck_notices "$dir")" "under two hours must queue no notice"
   printf '%s\n' "$((now - 7300))" > "$dir/home/state/rollover/$id.over"
   rollover "$dir" tick >/dev/null
-  assert_grep "check: rollover $id has stayed at 40% of its context, over its 30% threshold, for 2h with no successful roll; ineligible: it has an open decision or captain hold on its status log (key q1) - run bin/fm-rollover.sh report and tell the captain" \
+  assert_grep "check: rollover $id has stayed at 400000 tokens of context, over its 250000-token threshold, for 2h with no successful roll; ineligible: it has an open decision or captain hold on its status log (key q1) - run bin/fm-rollover.sh report and tell the captain" \
     "$dir/home/state/.wake-queue" "two hours over the threshold must queue one notice naming the blocker"
   rollover "$dir" tick >/dev/null
   assert_equals 1 "$(stuck_notices "$dir")" "the same blocker must be reported once"

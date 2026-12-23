@@ -731,7 +731,7 @@ test_a_leader_home_needs_the_opt_in_and_then_works_like_the_primary() {
   assert_contains "$out" "dry-run: config/rollover-primary-live is absent" "a leader is dry-run until the primary switch exists"
 
   out=$(run "$DIR" "$ROLLOVER" report)
-  assert_contains "$out" "primary | primary | 40% of 35% | blocker: it is eligible, but dry-run (config/rollover-primary-live does not cover it), so nothing is sent" \
+  assert_contains "$out" "primary | primary | 400000 of 250000 tokens | blocker: it is eligible, but dry-run (config/rollover-primary-live does not cover it), so nothing is sent" \
     "the report must list the leader's own session when it is over its threshold"
 
   wiring=$(pc "$DIR" wiring)
