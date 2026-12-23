@@ -140,6 +140,12 @@
 # and state/.claude-autoarm-failure-alarmed bounds the attended fail-open and
 # suppresses any later automatic continuation in that unresolved episode.
 #
+# Every exit between the event filter and the generation claim appends one line
+# with its reason to state/.claude-autoarm.log (autoarm_stood_aside), so a turn
+# end that armed nothing can be explained afterwards. A failed scope check is
+# recorded only in a home that has claimed before. No line for such a turn end
+# means this script never ran or was stopped before it got that far.
+#
 # In hook mode it never blocks the Stop decision itself or prints to stdout:
 # exit 0 is silent, and exit 2 carries the rewake banner on stderr.
 # On any uncertainty such as unresolvable ancestry, malformed lock state, or
@@ -271,8 +277,28 @@ case "$HOOK_EVENT" in
   *) exit 0 ;;
 esac
 
+# --- record of every exit before the claim ----------------------------------
+# One line per exit: time, event, hook pid, reason. Past 400 lines the log is
+# cut to 200. A failed write never changes what the hook does.
+STOOD_ASIDE_LOG="$STATE/.claude-autoarm.log"
+autoarm_stood_aside() {  # <reason>
+  local lines
+  printf '%s\t%s\tpid=%s\t%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$HOOK_EVENT" "$$" "$1" \
+    2>/dev/null >> "$STOOD_ASIDE_LOG" || return 0
+  lines=$(wc -l 2>/dev/null < "$STOOD_ASIDE_LOG") || return 0
+  [ "${lines:-0}" -gt 400 ] || return 0
+  if tail -n 200 "$STOOD_ASIDE_LOG" 2>/dev/null > "$STOOD_ASIDE_LOG.tmp.$$"; then
+    mv -f "$STOOD_ASIDE_LOG.tmp.$$" "$STOOD_ASIDE_LOG" 2>/dev/null
+  fi
+}
+
 # --- scope: genuine primary checkout only -----------------------------------
-fm_primary_scope_matches "$FM_ROOT" "$STATE" || exit 0
+# The scope check runs git, which can fail on a loaded host. Only a home that
+# has claimed before gets a line, so a child worktree is never written to.
+if ! fm_primary_scope_matches "$FM_ROOT" "$STATE"; then
+  [ ! -e "$STATE/.claude-autoarm-epoch" ] || autoarm_stood_aside not-primary-scope
+  exit 0
+fi
 
 # --- identity: only the lock-owning session's hooks may arm ------------------
 # A prior session may have died after leaving its harness identity in .lock.
@@ -281,18 +307,19 @@ fm_primary_scope_matches "$FM_ROOT" "$STATE" || exit 0
 # session is still recoverable rather than being read as a malformed lock nobody
 # may ever clear.
 # Defer the mutating claim until after the unchanged AFK and need gates, so an
-# idle or away home remains byte-for-byte inert. Missing or malformed locks are
-# uncertainty rather than stale-owner evidence and remain inert.
+# idle or away home changes nothing but the stand-aside log. Missing or
+# malformed locks are uncertainty rather than stale-owner evidence and remain
+# inert.
 RECOVER_SESSION_LOCK=0
 if ! fm_session_lock_owned_by_self "$STATE"; then
   LOCK_PID=$(cat "$STATE/.lock" 2>/dev/null || true)
-  fm_session_pid_valid "$LOCK_PID" || exit 0
-  fm_session_lock_pid_blocks_reclaim "$LOCK_PID" && exit 0
+  fm_session_pid_valid "$LOCK_PID" || { autoarm_stood_aside no-valid-session-lock; exit 0; }
+  fm_session_lock_pid_blocks_reclaim "$LOCK_PID" && { autoarm_stood_aside "not-lock-owner lock_pid=$LOCK_PID"; exit 0; }
   RECOVER_SESSION_LOCK=1
 fi
 
 # --- AFK: the away daemon owns the watcher and triage; never rewake ----------
-[ -e "$STATE/.afk" ] && exit 0
+[ -e "$STATE/.afk" ] && { autoarm_stood_aside afk; exit 0; }
 
 # --- need: whatever bin/fm-supervision-lib.sh counts as supervision need ------
 need_supervision() {
@@ -302,7 +329,7 @@ need_supervision() {
   # with no work in flight.
   [ "$HOOK_EVENT" = SessionStart ] && [ -s "$STATE/.wake-queue" ]
 }
-need_supervision || exit 0
+need_supervision || { autoarm_stood_aside no-supervision-need; exit 0; }
 
 # After the arm: main is needed while supervision is, or when the host handed
 # back captain outcomes (header "Supervision host").
@@ -317,8 +344,8 @@ need_main() {
 # remain the single acquisition owner, then re-verify current-session identity
 # before touching any auto-arm state.
 if [ "$RECOVER_SESSION_LOCK" -eq 1 ]; then
-  "$SCRIPT_DIR/fm-lock.sh" >/dev/null 2>&1 || exit 0
-  fm_session_lock_owned_by_self "$STATE" || exit 0
+  "$SCRIPT_DIR/fm-lock.sh" >/dev/null 2>&1 || { autoarm_stood_aside lock-reclaim-refused; exit 0; }
+  fm_session_lock_owned_by_self "$STATE" || { autoarm_stood_aside not-owner-after-reclaim; exit 0; }
 fi
 
 # --- single-flight generation claim --------------------------------------------
@@ -348,18 +375,21 @@ fi
 case "$HOOK_SESSION" in
   *[!A-Za-z0-9._-]*) HOOK_SESSION= ;;
 esac
-fm_autoarm_claim_open "$STATE" "$GRACE" "$HOOK_SESSION" && exit 0
+if fm_autoarm_claim_open "$STATE" "$GRACE" "$HOOK_SESSION"; then
+  autoarm_stood_aside "claim-open epoch=$FM_AUTOARM_GEN owner_pid=$FM_AUTOARM_OWNER"
+  exit 0
+fi
 fm_autoarm_claim_next "$STATE" "$GRACE" "$HOOK_SESSION"
 CLAIM_RC=$?
 if [ "$CLAIM_RC" -ne 0 ]; then
-  [ "$CLAIM_RC" -eq 2 ] && exit 0
+  [ "$CLAIM_RC" -eq 2 ] && { autoarm_stood_aside claim-lost-race; exit 0; }
   ROLE=$(fm_lock_role "$OWNER_LOCK" 2>/dev/null || true)
-  [ -n "$ROLE" ] || exit 0
-  fm_autoarm_release_abandoned "$STATE" "$GRACE" || exit 0
-  fm_autoarm_claim_next "$STATE" "$GRACE" "$HOOK_SESSION" || exit 0
+  [ -n "$ROLE" ] || { autoarm_stood_aside "claim-failed rc=$CLAIM_RC"; exit 0; }
+  fm_autoarm_release_abandoned "$STATE" "$GRACE" || { autoarm_stood_aside "legacy-claim-live role=$ROLE"; exit 0; }
+  fm_autoarm_claim_next "$STATE" "$GRACE" "$HOOK_SESSION" || { autoarm_stood_aside claim-failed-after-release; exit 0; }
 fi
 MY_GEN=$FM_AUTOARM_MY_GEN
-[ -n "$MY_GEN" ] || exit 0
+[ -n "$MY_GEN" ] || { autoarm_stood_aside claim-without-generation; exit 0; }
 
 # Commit <outcome> (optionally with the once-per-episode notice marker) for
 # this generation. Success means this generation's translation WINS and the

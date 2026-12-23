@@ -359,6 +359,9 @@ So outside away mode the guard does not count a healthy watcher when the last cl
 It waits for this Stop's own claim instead, and a turn that armed nothing is blocked.
 A read-only session ([foreign session-lock owner](#foreign-session-lock-owner)) and a pi-code-delivered payload still count the watcher, because no claim is due from either.
 
+The auto-arm records why it stood aside before its claim in `state/.claude-autoarm.log`, one line per exit, so a turn end that armed nothing can be explained afterwards.
+Its header owns which exits are recorded.
+
 #### Auto-arm generation claim
 
 The claim is the ledger entry itself.

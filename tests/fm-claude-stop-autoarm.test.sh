@@ -305,6 +305,7 @@ test_inert_in_child_worktree() {
   expect_code 0 "$status" "hook must stay inert in a child task worktree"
   [ ! -e "$dir/state/arm-ran" ] || fail "hook armed inside a child worktree"
   [ ! -e "$dir/state/.claude-autoarm-epoch" ] || fail "hook wrote an epoch inside a child worktree"
+  assert_absent "$dir/state/.claude-autoarm.log" "hook recorded a stand-aside inside a child worktree"
   pass "auto-arm: inert in a linked child worktree even when in-flight"
 }
 
@@ -2578,6 +2579,159 @@ test_fm_lock_status_still_works_with_shared_lib() {
   pass "fm-lock: shared session-lock lib preserves the status path"
 }
 
+# --- the record of every exit before the claim --------------------------------
+
+# A home in which the hook would claim and arm, so each case adds only the one
+# condition that makes it step aside.
+make_stand_aside_dir() {  # <name>
+  local dir
+  dir=$(make_primary_dir "$TMP_ROOT/aside-$1")
+  : > "$dir/state/task1.meta"
+  write_arm_fixture "$dir" actionable
+  printf '%s\n' "$dir"
+}
+
+# Exactly one record, carrying this reason, and no arm.
+assert_stood_aside() {  # <dir> <reason-regex>
+  local log="$1/state/.claude-autoarm.log" tab=$'\t'
+  assert_present "$log" "no record was left for: $2"
+  [ "$(wc -l < "$log" | tr -d ' ')" -eq 1 ] || fail "expected one record for '$2', got: $(cat "$log")"
+  grep -Eq "^[0-9T:+-]+${tab}Stop${tab}pid=[0-9]+${tab}$2\$" "$log" \
+    || fail "expected reason '$2', got: $(cat "$log")"
+  assert_absent "$1/state/arm-ran" "the hook armed although it should have stepped aside: $2"
+}
+
+test_every_gate_before_the_claim_leaves_its_reason() {
+  local dir fakegit other out status
+  dir=$(make_stand_aside_dir scope)
+  record_autoarm_epoch "$dir" 3 999999 rewake
+  fakegit=$(fm_fakebin "$TMP_ROOT/aside-failing-git")
+  printf '#!/usr/bin/env bash\nexit 128\n' > "$fakegit/git"
+  chmod +x "$fakegit/git"
+  out=$(PATH="$fakegit:$PATH" run_autoarm "$dir" 2>/dev/null); status=$?
+  expect_code 0 "$status" "a failed scope check must stay silent"
+  [ -z "$out" ] || fail "a failed scope check printed: $out"
+  assert_stood_aside "$dir" 'not-primary-scope'
+
+  dir=$(make_stand_aside_dir no-lock)
+  out=$(printf '%s\n' '{"session_id":"s"}' | FM_HOME="$dir" bash "$dir/bin/fm-claude-stop-autoarm.sh" 2>&1)
+  [ -z "$out" ] || fail "the no-lock exit printed: $out"
+  assert_stood_aside "$dir" 'no-valid-session-lock'
+
+  dir=$(make_stand_aside_dir other-owner)
+  "$FAKE_CLAUDE" -c 'sleep 60; :' &
+  other=$!
+  printf '%s\n' "$other" > "$dir/state/.lock"
+  printf '%s\n' '{"session_id":"s"}' \
+    | FM_HOME="$dir" "$FAKE_CLAUDE" -c '"$FM_HOME/bin/fm-claude-stop-autoarm.sh"; :' >/dev/null 2>&1
+  kill "$other" 2>/dev/null || true
+  wait "$other" 2>/dev/null || true
+  assert_stood_aside "$dir" "not-lock-owner lock_pid=$other"
+
+  dir=$(make_stand_aside_dir afk)
+  : > "$dir/state/.afk"
+  run_autoarm "$dir" >/dev/null 2>&1
+  assert_stood_aside "$dir" 'afk'
+
+  dir=$(make_stand_aside_dir idle)
+  mv "$dir/state/task1.meta" "$dir/state/task1.done"
+  run_autoarm "$dir" >/dev/null 2>&1
+  assert_stood_aside "$dir" 'no-supervision-need'
+
+  dir=$(make_stand_aside_dir reclaim-refused)
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$dir/bin/fm-lock.sh"
+  printf '9999999\n' > "$dir/state/.lock"
+  printf '%s\n' '{"session_id":"s"}' \
+    | FM_HOME="$dir" "$FAKE_CLAUDE" -c '"$FM_HOME/bin/fm-claude-stop-autoarm.sh"; :' >/dev/null 2>&1
+  assert_stood_aside "$dir" 'lock-reclaim-refused'
+
+  dir=$(make_stand_aside_dir reclaim-lost)
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/bin/fm-lock.sh"
+  printf '9999999\n' > "$dir/state/.lock"
+  printf '%s\n' '{"session_id":"s"}' \
+    | FM_HOME="$dir" "$FAKE_CLAUDE" -c '"$FM_HOME/bin/fm-claude-stop-autoarm.sh"; :' >/dev/null 2>&1
+  assert_stood_aside "$dir" 'not-owner-after-reclaim'
+
+  pass "auto-arm: every gate before the claim leaves one record with its reason"
+}
+
+test_every_claim_exit_leaves_its_reason() {
+  local dir holder out status
+  dir=$(make_stand_aside_dir claim-open)
+  : > "$dir/state/.last-watcher-beat"
+  printf '%s\n' '{"session_id":"sess-autoarm"}' \
+    | FM_HOME="$dir" "$FAKE_CLAUDE" -c '
+        printf "%s\n" "$$" > "$FM_HOME/state/.lock"
+        sleep 60 &
+        owner=$!
+        printf "%s\n" "$owner" > "$FM_HOME/state/open-owner"
+        identity=$(. "$FM_HOME/bin/fm-wake-lib.sh"; fm_pid_identity "$owner") || exit 97
+        printf "epoch=464 owner_pid=%s outcome=arming updated_at=1\n%s\n" "$owner" "$identity" \
+          > "$FM_HOME/state/.claude-autoarm-epoch"
+        "$FM_HOME/bin/fm-claude-stop-autoarm.sh"
+        kill "$owner" 2>/dev/null
+      ' >/dev/null 2>&1
+  assert_stood_aside "$dir" "claim-open epoch=464 owner_pid=$(cat "$dir/state/open-owner")"
+
+  # The write lock is held with no role: the shape of a short ledger section.
+  dir=$(make_stand_aside_dir mutex-held)
+  sleep 60 >/dev/null 2>&1 &
+  holder=$!
+  mkdir -p "$dir/state/.claude-autoarm.lock"
+  printf '%s\n' "$holder" > "$dir/state/.claude-autoarm.lock/pid"
+  run_autoarm "$dir" >/dev/null 2>&1
+  kill "$holder" 2>/dev/null || true
+  assert_stood_aside "$dir" 'claim-failed rc=1'
+
+  dir=$(make_stand_aside_dir legacy-live)
+  sleep 60 >/dev/null 2>&1 &
+  holder=$!
+  record_autoarm_owner "$dir" "$holder"
+  printf 'epoch=7 owner_pid=%s outcome=arming updated_at=1\n' "$holder" > "$dir/state/.claude-autoarm-epoch"
+  run_autoarm "$dir" >/dev/null 2>&1
+  kill "$holder" 2>/dev/null || true
+  assert_stood_aside "$dir" 'legacy-claim-live role=autoarm'
+
+  # The last three need a claim primitive to fail in a way no fixture state
+  # reaches on demand, so the fixture's own library copy is overridden.
+  dir=$(make_stand_aside_dir lost-race)
+  printf '\nfm_autoarm_claim_next() { return 2; }\n' >> "$dir/bin/fm-wake-lib.sh"
+  run_autoarm "$dir" >/dev/null 2>&1
+  assert_stood_aside "$dir" 'claim-lost-race'
+
+  dir=$(make_stand_aside_dir after-release)
+  record_autoarm_owner "$dir" 999999
+  printf '\nfm_autoarm_claim_next() { return 1; }\nfm_autoarm_release_abandoned() { return 0; }\n' \
+    >> "$dir/bin/fm-wake-lib.sh"
+  run_autoarm "$dir" >/dev/null 2>&1
+  assert_stood_aside "$dir" 'claim-failed-after-release'
+
+  dir=$(make_stand_aside_dir no-generation)
+  printf '\nfm_autoarm_claim_next() { FM_AUTOARM_MY_GEN=; return 0; }\n' >> "$dir/bin/fm-wake-lib.sh"
+  run_autoarm "$dir" >/dev/null 2>&1
+  assert_stood_aside "$dir" 'claim-without-generation'
+
+  dir=$(make_stand_aside_dir claims)
+  out=$(run_autoarm "$dir" 2>/dev/null); status=$?
+  expect_code 2 "$status" "control: with nothing in the way the hook must claim, arm, and rewake"
+  assert_absent "$dir/state/.claude-autoarm.log" "a firing that claimed recorded a stand-aside: $out"
+
+  pass "auto-arm: every way out of the claim leaves one record with its reason"
+}
+
+test_stand_aside_record_is_bounded() {
+  local dir log i
+  dir=$(make_stand_aside_dir bounded)
+  : > "$dir/state/.afk"
+  log="$dir/state/.claude-autoarm.log"
+  for i in $(seq 1 400); do printf 'old-%s\n' "$i"; done > "$log"
+  run_autoarm "$dir" >/dev/null 2>&1
+  [ "$(wc -l < "$log" | tr -d ' ')" -eq 200 ] || fail "the record was not cut to 200 lines: $(wc -l < "$log")"
+  [ "$(head -n 1 "$log")" = old-202 ] || fail "the cut kept the wrong end: $(head -n 1 "$log")"
+  tail -n 1 "$log" | grep -q 'afk$' || fail "the newest record was lost in the cut: $(tail -n 1 "$log")"
+  pass "auto-arm: the stand-aside record is cut to its newest 200 lines"
+}
+
 test_inert_in_child_worktree
 test_inert_without_session_lock
 test_reclaims_stale_session_lock_before_arming
@@ -2656,3 +2810,6 @@ test_host_crash_is_retried_then_reported
 test_arguments_never_arm
 test_fm_lock_status_still_works_with_shared_lib
 test_stands_down_only_on_pi_code_transcript_path
+test_every_gate_before_the_claim_leaves_its_reason
+test_every_claim_exit_leaves_its_reason
+test_stand_aside_record_is_bounded
