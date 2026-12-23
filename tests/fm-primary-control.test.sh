@@ -25,7 +25,9 @@
 #   5. Through bin/fm-rollover.sh: dry-run logs and does nothing, and a live
 #      roll queues the request, waits for the primary's own answer, clears
 #      once, rebinds the record to the successor session, and writes one audit
-#      record and one notice.
+#      record and one notice. On top of the queued request the roll types one
+#      line into an idle pane (bin/fm-roll-route-lib.sh); any skip leaves the
+#      queued request as the only delivery.
 #   6. The session-start digest's first line names the primary's pointer
 #      document.
 set -u
@@ -56,7 +58,9 @@ trap 'stop_primaries; fm_test_cleanup' EXIT
 # lands in the composer and in `typed`, and Enter on a composer holding /clear
 # empties it, appends to `clears`, and, when `successor-sid` exists, writes that
 # id to the home's state/.lock-session the way the successor's session start
-# re-keys the lock.
+# re-keys the lock. Enter on the roll's wake-up line submits it. The stub Claude
+# beside it lists no session unless a case writes `claude-listing`, so no case
+# reads this machine's own sessions.
 make_herdr() {  # <case-dir>
   local fb="$1/fakebin"
   mkdir -p "$fb"
@@ -80,6 +84,11 @@ screen() {
 }
 case "${1:-} ${2:-}" in
   'status --json') printf '{"server":{"running":true}}\n' ;;
+  'pane list')
+    printf '{"result":{"panes":[{"pane_id":"w1:p1","tab_id":"w1:t1","workspace_id":"w1","agent":"%s","agent_status":"%s","agent_session":{"kind":"id","value":"%s"}}]}}\n' \
+      "$(cat "$D/agent")" "$(cat "$D/agent-status")" "$(cat "$D/agent-session")" ;;
+  'pane layout')
+    printf '{"result":{"layout":{"panes":[{"pane_id":"w1:p1","rect":{"width":120,"height":40}}]}}}\n' ;;
   'pane get')
     if [ -f "$D/pane-gone" ]; then printf '{"error":{"code":"pane_not_found"}}\n'; exit 1; fi
     printf '{"result":{"pane":{"pane_id":"%s","tab_id":"w1:t1","workspace_id":"w1"}}}\n' "$3" ;;
@@ -101,6 +110,8 @@ case "${1:-} ${2:-}" in
           : > "$D/composer"
           printf 'clear\n' >> "$D/clears"
           if [ -f "$D/successor-sid" ]; then cat "$D/successor-sid" > "$(cat "$D/home")/state/.lock-session"; fi
+        elif [ "$(head -c 1 "$D/composer" 2>/dev/null)" = : ]; then
+          : > "$D/composer"
         fi ;;
       ctrl+u) : > "$D/composer" ;;
     esac ;;
@@ -109,6 +120,11 @@ esac
 exit 0
 SH
   chmod +x "$fb/herdr"
+  cat > "$fb/claude" <<'SH'
+#!/usr/bin/env bash
+cat "$FM_FAKE_DIR/claude-listing" 2>/dev/null || printf '[]\n'
+SH
+  chmod +x "$fb/claude"
   cat > "$fb/sleep" <<'SH'
 #!/usr/bin/env bash
 case "${1:-}" in
@@ -164,7 +180,7 @@ case_env() {  # <case-dir> -> prints env assignments for `env`
     "FM_BACKEND_HERDR_BIN=$1/fakebin/herdr" "FM_PRIMARY_CONTROL_POLL=0.01" "FM_PRIMARY_CONTROL_SETTLE=0.01" \
     "FM_ROLLOVER_TEST_LOAD=${FM_ROLLOVER_TEST_LOAD:-0.5}" "FM_TEST_SEAM=1" "FM_ROLLOVER_POLL=1" \
     "FM_ROLLOVER_IDLE_WAIT=${FM_TEST_IDLE_WAIT:-60}" "FM_ROLLOVER_VERIFY_WAIT=60" \
-    "FM_ROLLOVER_PRIMARY_ANSWER_WAIT=${FM_TEST_ANSWER_WAIT:-60}"
+    "FM_ROLLOVER_PRIMARY_ANSWER_WAIT=${FM_TEST_ANSWER_WAIT:-60}" "FM_WHO_CLAUDE_CONFIG_DIRS=$1/claude-config"
 }
 
 run() {  # <case-dir> <command> <args...>
@@ -714,6 +730,80 @@ test_a_reopened_leader_is_sized_from_its_transcript() {
 
 # --- 6. the successor's digest ------------------------------------------------
 
+# live_roll_case <name> [leader]: a registered case with the live switch whose Claude
+# lists the primary's session as idle, so the roll's typed line can find it.
+live_roll_case() {  # <name> [leader]
+  new_case "$@"
+  printf '%s\n' "$DIR/handoffs" > "$DIR/home/config/rollover-primary-handoff-dir"
+  : > "$DIR/home/config/rollover-primary-live"
+  printf '[{"sessionId":"%s","pid":%s,"status":"idle","kind":"interactive"}]\n' "$SID" "$PRIMARY_PID" \
+    > "$DIR/fake/claude-listing"
+}
+
+# One roll nobody answers: it queues the request, tries the typed line, and ends.
+unanswered_roll() {  # <case-dir>
+  FM_TEST_ANSWER_WAIT=1 run "$1" "$ROLLOVER" roll --primary >/dev/null
+}
+
+WAKE_LINE=': Firstmate instruction waiting: run bin/fm-wake-drain.sh'
+
+# Lets the same case roll again: no earlier attempt, no queued wake, no log.
+forget_roll() {  # <case-dir>
+  : > "$1/home/state/rollover/primary.attempts"
+  : > "$1/home/state/rollover/log"
+  : > "$1/home/state/.wake-queue"
+}
+
+expect_queued_request() {  # <case-dir> <label>
+  assert_grep "rollover-primary-request-" "$1/home/state/.wake-queue" "$2: the request must stay queued"
+  assert_grep "and the whole stow" "$1/home/state/rollover/log" "$2: the roll must go on to wait for the answer"
+}
+
+test_a_roll_types_one_line_on_top_of_the_queued_request() {
+  live_roll_case ring-reached
+  unanswered_roll "$DIR"
+  expect_queued_request "$DIR" "reached"
+  assert_equals "$WAKE_LINE" "$(typed "$DIR")" "an idle primary gets exactly the one wake-up line"
+  assert_grep "typed line reached; request " "$DIR/home/state/rollover/log" "the roll line must record the ring"
+
+  # A leader's own pass rings too, whether or not its parent holds a record of
+  # it under a fleet name.
+  live_roll_case ring-reached-leader leader
+  unanswered_roll "$DIR"
+  expect_queued_request "$DIR" "leader"
+  assert_equals "$WAKE_LINE" "$(typed "$DIR")" "an idle leader gets exactly the one wake-up line"
+  assert_grep "typed line reached; request " "$DIR/home/state/rollover/log" "the leader's roll line must record the ring"
+  pass "a roll queues its request and types one line into an idle pane"
+}
+
+test_a_skipped_line_leaves_the_queued_request() {
+  local status
+  live_roll_case ring-skipped
+  # The proof's other answers, from a stub in its place.
+  fm_ring_idle_wake() {
+    FM_RING_IDLE_STATUS=$STUB_RING FM_RING_IDLE_REASON="stubbed $STUB_RING" FM_RING_IDLE_LOCATED=1
+    return 1
+  }
+  export -f fm_ring_idle_wake
+  for status in skipped-busy skipped-pending skipped-unproven failed; do
+    STUB_RING=$status unanswered_roll "$DIR"
+    expect_queued_request "$DIR" "$status"
+    assert_grep "typed line $status: stubbed $status; request " "$DIR/home/state/rollover/log" \
+      "$status: the roll line must record it"
+    forget_roll "$DIR"
+  done
+  unset -f fm_ring_idle_wake
+
+  # A tab that cannot be found: Claude lists no session.
+  printf '[]\n' > "$DIR/fake/claude-listing"
+  unanswered_roll "$DIR"
+  expect_queued_request "$DIR" "unreachable"
+  assert_grep "unreachable by typed line: no running Claude session is known for it" "$DIR/home/state/rollover/log" \
+    "the roll line must record the unreachable reason"
+  assert_equals '' "$(typed "$DIR")" "no skip or failure may type anything"
+  pass "a skipped, failed or impossible typed line leaves the queued request to deliver the roll"
+}
+
 test_digest_names_the_primary_pointer_document() {
   local dir home doc first
   dir="$TMP_ROOT/digest"
@@ -952,6 +1042,8 @@ test_live_clear_types_exactly_one_clear
 test_rollover_dry_run_and_unregistered
 test_live_roll_asks_clears_and_rebinds
 test_live_roll_through_the_request_commands
+test_a_roll_types_one_line_on_top_of_the_queued_request
+test_a_skipped_line_leaves_the_queued_request
 test_digest_names_the_primary_pointer_document
 test_a_leader_home_needs_the_opt_in_and_then_works_like_the_primary
 test_a_reopened_leader_is_sized_from_its_transcript

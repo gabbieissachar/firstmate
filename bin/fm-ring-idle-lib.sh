@@ -3,9 +3,11 @@
 # fm-ring-idle-lib.sh - type ONE wake-up line into an idle Claude target's Herdr
 # tab, and only when the target is proven idle.
 #
-# ONE owner of that decision and of the line's wording for a leader. bin/fm-ask.sh
-# is its only caller. A request that fm-ask records durably reaches a target that
-# is idle at its prompt only when something starts that target's turn: its
+# ONE owner of that decision and of the line's wording for a leader. Its callers
+# are bin/fm-ask.sh and bin/fm-roll-route-lib.sh, which types a leader's own roll
+# request on top of the queued wake (kind `rollover` below).
+# A request that fm-ask records durably reaches a target that is idle at its
+# prompt only when something starts that target's turn: its
 # watcher (a listening leader), or its Stop-hook waiter (a worker with its task
 # setup). A leader Herdr reopened after a restart runs with no watcher, and a
 # worker Herdr reopened with a plain `claude --resume` has neither its
@@ -22,7 +24,9 @@
 # while fm-who reads it open-not-listening (open, but nothing will start its
 # turn): a listening leader's watcher wakes it, and a leader no Claude process
 # holds has no tab to type into. A worker is in scope whenever its endpoint is
-# alive, which is when fm-ask has always rung it.
+# alive, which is when fm-ask has always rung it. A rollover ring is for the
+# rolling session's own tab, listening or not: its queued request may wait long
+# for the watcher to hand it over, and the line makes it drain at once.
 #
 # The proof, every item of which must hold, in this order:
 #   1. The target's session id is known: the one recorded beside a leader's lock
@@ -62,6 +66,8 @@
 #           (the first action a reopened leader's SessionStart nudge asks for,
 #           and the digest it prints lists the unread notes), or the shorter
 #           `... run bin/fm-session-start.sh`.
+#   rollover `... run bin/fm-wake-drain.sh`: the roll request is a queued wake,
+#           and the drain is what presents it to a session already running.
 #   worker  with its task setup, the constant steering doorbell
 #           (bin/fm-task-inbox-lib.sh fm_task_inbox_doorbell_line); without it
 #           (or when that cannot be told), the same line naming the inbox folder
@@ -69,13 +75,16 @@
 #           is too wide, the path-free pointer to the inbox the worker's brief
 #           names (fm_task_inbox_pointer_doorbell_line).
 #
-# Interface. fm_ring_idle_wake <leader|child> <fm-who-json> <record> [<inbox-record>]
+# Interface. fm_ring_idle_wake <leader|child|rollover> <fm-who-json> <record> [<inbox-record>]
 # returns 0 when the line was typed and its submit confirmed, 1 when nothing was
 # typed, 2 when typing was attempted and failed or was not confirmed. It leaves
 # one word in FM_RING_IDLE_STATUS and one plain sentence in FM_RING_IDLE_REASON
 # (empty after a success), the typed text in FM_RING_IDLE_LINE and the tab in
 # FM_RING_IDLE_TARGET. A caller must read them in the shell that called it, not
-# through a command substitution. The words:
+# through a command substitution. FM_RING_IDLE_LOCATED is 1 once steps 1-3 found
+# the target's tab, so a caller can tell a tab that cannot be found from one that
+# is only not provably idle; fm_ring_idle_locate <kind> <fm-who-json> <record>
+# runs those steps alone, reading and typing nothing. The words:
 #   reached           the line was typed and the submit confirmed
 #   skipped-busy      Claude, Herdr or the screen says the target is mid-turn or
 #                     waiting on a prompt
@@ -121,6 +130,7 @@ FM_RING_IDLE_STATUS=
 FM_RING_IDLE_REASON=
 FM_RING_IDLE_LINE=
 FM_RING_IDLE_TARGET=
+FM_RING_IDLE_LOCATED=
 
 _fm_ring_idle_refuse() {  # <status> <reason>
   FM_RING_IDLE_STATUS=$1
@@ -169,13 +179,16 @@ _fm_ring_idle_pane_width() {  # <herdr-session> <pane>
 }
 
 # The wake-up line for <kind> that fits in <capacity> columns, widest first.
-_fm_ring_idle_pick_line() {  # <leader|child> <task-setup> <inbox-record> <capacity>
+_fm_ring_idle_pick_line() {  # <leader|child|rollover> <task-setup> <inbox-record> <capacity>
   local kind=$1 setup=$2 record=$3 capacity=$4 line
   local -a candidates=()
   case "$kind" in
     leader)
       candidates+=(": Firstmate instruction waiting: peer request in your inbox, run bin/fm-session-start.sh")
       candidates+=(": Firstmate instruction waiting: run bin/fm-session-start.sh")
+      ;;
+    rollover)
+      candidates+=(": Firstmate instruction waiting: run bin/fm-wake-drain.sh")
       ;;
     *)
       if [ "$setup" = true ]; then
@@ -195,14 +208,17 @@ _fm_ring_idle_pick_line() {  # <leader|child> <task-setup> <inbox-record> <capac
   return 1
 }
 
-fm_ring_idle_wake() {  # <leader|child> <fm-who-json> <record> [<inbox-record>]
-  local kind=$1 who=$2 record=$3 inbox_record=${4:-}
+# Steps 1-3 of the proof: the target's tab is found by its session id and holds
+# that Claude process. On success the readings the later steps need are left in
+# _FM_RING_IDLE_*.
+fm_ring_idle_locate() {  # <leader|child|rollover> <fm-who-json> <record>
+  local kind=$1 who=$2 record=$3
   local session sid cdir setup pane agent target row lpid lstatus lkind agent_pids
-  local width capacity line hstatus rendered cstate dialog verdict notes='' note=''
   FM_RING_IDLE_STATUS=not-applicable
   FM_RING_IDLE_REASON=
   FM_RING_IDLE_LINE=
   FM_RING_IDLE_TARGET=
+  FM_RING_IDLE_LOCATED=
   fm_ring_idle_applies "$record" || return 1
   command -v jq >/dev/null 2>&1 \
     || { _fm_ring_idle_refuse skipped-unproven "jq is not installed, so nothing could be proven"; return 1; }
@@ -260,6 +276,26 @@ fm_ring_idle_wake() {  # <leader|child> <fm-who-json> <record> [<inbox-record>]
     _fm_ring_idle_refuse skipped-unproven "the Claude process ${lpid:-of that session} is not among the agent processes in the foreground of $target"
     return 1
   fi
+
+  _FM_RING_IDLE_SESSION=$session
+  _FM_RING_IDLE_PANE=$pane
+  _FM_RING_IDLE_SETUP=$setup
+  _FM_RING_IDLE_CLAUDE_STATUS=$lstatus
+  _FM_RING_IDLE_CLAUDE_KIND=$lkind
+  FM_RING_IDLE_LOCATED=1
+}
+
+fm_ring_idle_wake() {  # <leader|child|rollover> <fm-who-json> <record> [<inbox-record>]
+  local kind=$1 who=$2 record=$3 inbox_record=${4:-}
+  local session setup pane target lstatus lkind
+  local width capacity line hstatus rendered cstate dialog verdict notes='' note=''
+  fm_ring_idle_locate "$kind" "$who" "$record" || return 1
+  session=$_FM_RING_IDLE_SESSION
+  pane=$_FM_RING_IDLE_PANE
+  setup=$_FM_RING_IDLE_SETUP
+  lstatus=$_FM_RING_IDLE_CLAUDE_STATUS
+  lkind=$_FM_RING_IDLE_CLAUDE_KIND
+  target=$FM_RING_IDLE_TARGET
 
   # 6. A line that fits one row. Chosen before the volatile readings so they
   # stay adjacent to the typing.

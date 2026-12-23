@@ -356,7 +356,10 @@
 # count above 0 as the other sessions do. A roll records the attempt, names the
 # pointer document in state/.pending-handoff (line 1, read by the digest, and
 # a `session=<old id>` line 2), and queues the request as a check: wake, so the
-# Stop-hook rewake delivers it at a turn boundary. It waits up to
+# Stop-hook rewake delivers it at a turn boundary. It then tries once to type
+# one line into the session's idle tab so it drains that wake at once
+# (bin/fm-roll-route-lib.sh owns the per-harness route and its result, which the
+# roll log line records); the queued wake stands either way. It waits up to
 # FM_ROLLOVER_PRIMARY_ANSWER_WAIT for the primary's own answer (no answer: no
 # clear, and the notice tells firstmate to tell the captain, because the
 # primary has no supervisor of its own to recover it), then retries
@@ -443,6 +446,8 @@ esac
 . "$SCRIPT_DIR/fm-roll-request-lib.sh"
 # shellcheck source=bin/fm-roll-cost-lib.sh
 . "$SCRIPT_DIR/fm-roll-cost-lib.sh"
+# shellcheck source=bin/fm-roll-route-lib.sh
+. "$SCRIPT_DIR/fm-roll-route-lib.sh"
 
 IDLE_WAIT=${FM_ROLLOVER_IDLE_WAIT:-600}
 VERIFY_WAIT=${FM_ROLLOVER_VERIFY_WAIT:-1200}
@@ -2588,7 +2593,11 @@ cmd_roll_primary() {
     rlog "$id" "roll not started: the request wake could not be queued"
     exit 1
   fi
-  rlog "$id" "roll started at ${pct}% ($tokens of $window tokens, session $old_sid, $RV_CACHE_TEXT): request $corr queued for its pointer document at $handoff and the whole stow"
+  # One typed line on top of the queued wake, tried once: a skip or a failure
+  # leaves the wake to deliver the request.
+  fm_roll_ring "$FM_HOME" "$STATE" || true
+  # The ring result goes first: the log line is cut at a fixed width.
+  rlog "$id" "roll started at ${pct}% ($tokens of $window tokens, session $old_sid, $RV_CACHE_TEXT): $(fm_roll_ring_note); request $corr queued for its pointer document at $handoff and the whole stow"
   outcome='' detail=''
   deadline=$(( $(now) + PRIMARY_ANSWER_WAIT ))
   while :; do

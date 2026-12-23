@@ -1953,6 +1953,7 @@ One whose records stopped is sized from its log and is not asked either, because
 
 The primary, the captain's own Claude session in a home that is not a secondmate home, rolls in place: it is asked for its pointer document and the whole `/stow` through the wake queue, so the request lands at a turn boundary, and after its own answer firstmate types `/clear` into its pane.
 Its background tasks and cron jobs stay running through that clear, so the request has it list them instead of stopping them ("Background tasks and the restart list" above).
+[How the request reaches the session](#how-the-request-reaches-the-session) covers the faster delivery on top of the queue.
 `bin/fm-primary-control.sh` is its control plane, and its header owns the record, the pane-identity checks, the quiet-state checks, the governor charter's five compaction checks, and the clear itself.
 The primary is judged only after it runs `bin/fm-primary-control.sh register` from its own Claude session in a Herdr pane, and its Claude settings need the entries `bin/fm-primary-control.sh wiring` prints: its busy-state hooks, the context gauge, and a session-start entry so the successor's digest names the pointer document on its first line.
 It has its own switch pair, because typing into the captain's own pane has the highest blast radius.
@@ -1995,6 +1996,44 @@ To arm it in one leader's home, run these steps there, in order; nothing in firs
 4. Create the live switch: `touch config/rollover-primary-live`. Until then `bin/fm-rollover.sh check --primary` and the pass's log lines show what it would do.
 
 Disarm by removing `config/rollover-primary-live` (dry-run), or `config/rollover-primary-leader` (the parent rolls it again).
+
+### How the request reaches the session
+
+A roll of the primary, or of a leader by its own pass, puts the request in that session's own wake queue.
+The session sees a queued wake only when its supervision next hands it over, which can take many minutes.
+So the roll also tries once to type one line into the session's tab, `: Firstmate instruction waiting: run bin/fm-wake-drain.sh`, which starts a turn that drains the queued request.
+The wake is queued first and stands whatever happens, so a line that is not typed costs only speed.
+The line is typed only into a tab found by the registered session id and proven idle, with an empty input line and no dialog; `bin/fm-ring-idle-lib.sh` owns that proof.
+
+The `harness` and `backend` of the home's `state/.primary-control` record choose the route:
+
+| Harness on backend | Delivery |
+|---|---|
+| `claude` on `herdr` | the queued wake, plus the typed line |
+| anything else, or no record | the queued wake only |
+
+The roll's `state/rollover/log` line records what happened, followed by the reason for every result but the first:
+
+| Log phrase | Meaning |
+|---|---|
+| `typed line reached` | the line was typed and its submit confirmed |
+| `typed line skipped-busy` | the session is mid-turn or waiting on a prompt |
+| `typed line skipped-pending` | its input line holds text |
+| `typed line skipped-unproven` | the tab was found, but not proven idle, or too narrow for the line |
+| `typed line skipped-away` | the home is away, where a typed line would read as the captain's return; quiet mode does not skip |
+| `typed line failed` | typing was attempted and not confirmed; the clear holds while any of the line is left in the input line |
+| `unreachable by typed line` | the tab cannot be found, for example because the record's Herdr session is not running |
+| `typed line queued` | the route table has no typed line for this session |
+
+`fm_roll_reachable <home>` in `bin/fm-roll-route-lib.sh` says whether a home's session can be found by typed line now, and why not, reading only and typing nothing.
+It does not say whether the session is idle or the home away.
+
+To add a harness or backend:
+
+1. Add its `<harness>/<backend>` row to `fm_roll_route_of` in `bin/fm-roll-route-lib.sh`, naming the route.
+2. Add `fm_roll_ring_<route> <home> <record>`, which types only into a session proven idle and sets `FM_ROLL_RING_STATUS` and `FM_ROLL_RING_REASON` with the words above.
+3. Add `fm_roll_find_<route> <home> <record>`, which types nothing and sets `_FM_ROLL_WHY` when the session cannot be found.
+4. Add the row to the table above and cover it in `tests/fm-roll-route.test.sh`.
 
 ## Stow guard (config/stow-guard)
 

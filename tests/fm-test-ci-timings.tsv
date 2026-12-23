@@ -278,6 +278,7 @@ tests/fm-review-only.test.sh	14000
 tests/fm-ring-idle.test.sh	111203
 tests/fm-roll-note.test.sh	30000
 tests/fm-roll-payback.test.sh	17000
+tests/fm-roll-route.test.sh	14000
 tests/fm-rollover-coverage.test.sh	70000
 tests/fm-rollover-crew.test.sh	159469
 tests/fm-rollover-threshold.test.sh	61000
