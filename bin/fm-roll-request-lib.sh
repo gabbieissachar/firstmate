@@ -15,6 +15,8 @@
 # Functions only, with no side effect when sourced. fm_roll_find and
 # fm_roll_base_ref need fm_meta_get (bin/fm-backend.sh) from the caller.
 
+# The FM_ROLL_* results are read by the scripts that source this.
+# shellcheck disable=SC2034
 FM_ROLL_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 fm_roll_quote() {  # <value>

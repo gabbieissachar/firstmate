@@ -710,7 +710,7 @@ test_a_leader_home_needs_the_opt_in_and_then_works_like_the_primary() {
   mkdir -p "$dir/home/state" "$dir/home/data" "$dir/home/config" "$dir/fakebin"
   printf 'leader-sm\n' > "$dir/home/.fm-secondmate-home"
   for sub in register wiring status; do
-    out=$(pc "$dir" $sub); rc=$?
+    out=$(pc "$dir" "$sub"); rc=$?
     expect_code 1 "$rc" "a secondmate home without the opt-in must refuse $sub"$'\n'"$out"
     assert_contains "$out" "its own session is rolled by its parent home unless the home opts in by creating config/rollover-primary-leader" \
       "the refusal for $sub must name the opt-in file"
