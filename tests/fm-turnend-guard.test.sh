@@ -2142,13 +2142,18 @@ test_hook_claude_mode_concurrent_recovery_resets_are_idempotent() {
 # no rewake can commit), or signal (the hook is TERMed mid-arm).
 assert_autoarm_commits_attended_alarm_on_exhausted_continuation() {
   local variant=$1 dir i guard_status auto_status pid identity
-  local alarmed=-1 loud=0 suppressed_reasons=0 empty=0
+  local alarmed=-1 loud=0 suppressed_reasons=0 empty=0 hold
+  # The arm fixtures hold until this Stop's guard has returned, so the guard
+  # always runs beside an open claim and the alarm is the auto-arm's to commit,
+  # however slow the host is. The bound only stops a broken run from hanging.
+  # shellcheck disable=SC2016 # Expands in the fixture script, not here.
+  hold='for _ in $(seq 1 1200); do [ ! -e "$FM_HOME/arm-release-$FM_FIXTURE_STOP" ] || break; sleep 0.05; done'
   dir=$(make_primary_dir "$TMP_ROOT/hook-claude-autoarm-alarm-$variant")
   : > "$dir/state/task1.meta"
   install_integrated_autoarm "$dir"
   case "$variant" in
     arm|alarm-signal)
-      printf '#!/usr/bin/env bash\nsleep 1\nprintf '"'"'watcher: FAILED - persistent fixture failure\\n'"'"'\nexit 1\n' > "$dir/bin/fm-watch-arm.sh"
+      printf '#!/usr/bin/env bash\n%s\nprintf '"'"'watcher: FAILED - persistent fixture failure\\n'"'"'\nexit 1\n' "$hold" > "$dir/bin/fm-watch-arm.sh"
       ;;
     signal)
       printf '#!/usr/bin/env bash\nexec sleep 30\n' > "$dir/bin/fm-watch-arm.sh"
@@ -2158,7 +2163,7 @@ assert_autoarm_commits_attended_alarm_on_exhausted_continuation() {
       [ "$variant" = lost-handback ] || marker=announced
       rm -f "$dir/config/supervision-host-off"
       {
-        printf '#!/usr/bin/env bash\nsleep 1\n'
+        printf '#!/usr/bin/env bash\n%s\n' "$hold"
         printf "printf '%s:handling:fixture-generation\\\\n' > \"\$FM_HOME/state/.watcher-down\"\n" "$marker"
         cat <<'SH'
 printf 'signal: fixture.status\n'
@@ -2193,6 +2198,7 @@ SH
   # lock as its own session's however the test itself is launched.
   cat > "$dir/stop-driver.sh" <<'SH'
 i=$1 variant=$2
+export FM_FIXTURE_STOP=$i
 # Each Stop is a new fake-claude pid, as a real Stop is a new hook process.
 # The session lock sidecar is what makes those Stops the same session, so an
 # interrupted episode can still exhaust its budget instead of resetting.
@@ -2204,17 +2210,18 @@ printf '{"session_id":"sess-claude-mode","stop_hook_active":false}\n' \
 auto_pid=$!
 # Fire the guard only once this generation's claim is observed open, so the
 # guard deterministically takes its step-aside observe branch instead of racing
-# the pre-claim ledger (the fixture still runs for ~1s).
+# the pre-claim ledger. A loaded host can take more than 5s to claim.
 waited=0
-while [ "$waited" -lt 100 ]; do
+while [ "$waited" -lt 600 ]; do
   [ "$(sed -n '1s/^.*outcome=\([a-z][a-z-]*\) .*$/\1/p' "$FM_HOME/state/.claude-autoarm-epoch" 2>/dev/null)" = arming ] && break
   sleep 0.05
   waited=$((waited + 1))
 done
-[ "$waited" -lt 100 ] || : > "$FM_HOME/noclaim-$i"
+[ "$waited" -lt 600 ] || : > "$FM_HOME/noclaim-$i"
 printf '{"stop_hook_active":false,"session_id":"sess-claude-mode"}' \
   | CLAUDECODE=1 FM_CLAUDE_AUTOARM_SYNC_WAIT_MS=200 bash "$FM_HOME/bin/fm-turnend-guard.sh" --claude > "$FM_HOME/guard-$i.out" 2>&1
 printf '%s' "$?" > "$FM_HOME/guard-$i.status"
+: > "$FM_HOME/arm-release-$i"
 [ "$variant" != signal ] || kill -TERM "$auto_pid" 2>/dev/null || : > "$FM_HOME/nokill-$i"
 wait "$auto_pid"
 printf '%s' "$?" > "$FM_HOME/auto-$i.status"
