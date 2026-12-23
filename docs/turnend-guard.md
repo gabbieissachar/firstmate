@@ -36,7 +36,7 @@ The turn-end guard closes the remaining gap at the primary's own turn boundary.
 The guard acts at that boundary when both of these hold:
 
 - Work, a process-event source, a registered custom check, or Relay polling needs supervision.
-- No identity-matched watcher has a fresh beacon.
+- No identity-matched watcher has a fresh beacon, or, in the Claude mode, the one that does has no hook waiting on it ([Claude cooperative mode](#claude-cooperative-mode)).
 
 The beacon is `state/.last-watcher-beat`, which `bin/fm-watch.sh` touches at cycle start and at bounded step boundaries, as [Guard grace and the poll cadence](#guard-grace-and-the-poll-cadence) describes.
 When the guard acts, the harness integration must do one of two things:
@@ -345,13 +345,19 @@ Before the Claude cooperative budget can re-block a Stop, the guard checks for a
 
 The Claude mode waits up to `FM_CLAUDE_AUTOARM_SYNC_WAIT_MS` (default 8000 milliseconds, never more than 10000), measured on the wall clock and polled every 100 milliseconds.
 A loaded host needs seconds, not milliseconds, to start the auto-arm, so the old 800 millisecond wait printed the blind-turn banner a few seconds before the successor existed.
-The healthy path returns at the first success; only a stop that would have shown that false alarm now waits.
-Every stop that did not find a healthy watcher at once appends one line to `state/.turnend-guard.log` with the observed claim latency, or with the time waited when no claim came, so the bound can be tuned from evidence.
+The healthy path returns at the first success; only a stop that cannot be allowed at once waits.
+Every stop that waited, or was allowed by a claim alone, appends one line to `state/.turnend-guard.log` with the observed claim latency, or with the time waited when no claim came, so the bound can be tuned from evidence.
 It allows the stop when any of these holds:
 
-- The watcher is healthy.
+- The watcher is healthy and a hook can still wait on it.
 - The auto-arm's generation claim is open.
 - `state/.claude-autoarm-epoch` contains a fresh actionable rewake owned by this event epoch.
+
+A healthy watcher proves that something reads events, not that anything will wake this session.
+After a wake, the watcher still running is the successor left for that turn, and no hook waits on it.
+So outside away mode the guard does not count a healthy watcher when the last claim ended in a rewake, or when it still says `arming` but is no longer open.
+It waits for this Stop's own claim instead, and a turn that armed nothing is blocked.
+A read-only session ([foreign session-lock owner](#foreign-session-lock-owner)) and a pi-code-delivered payload still count the watcher, because no claim is due from either.
 
 #### Auto-arm generation claim
 
@@ -619,6 +625,7 @@ That warning uses `bin/fm-supervision-instructions.sh --repair-line`, so it alwa
 - `FM_HOME` and `FM_STATE_OVERRIDE` precedence.
 - The live-lock and fresh-beacon guard predicate.
 - The cooperative `--claude` open-generation claim wait.
+- The `--claude` refusal to count a watcher no hook waits on, the wait for this turn's claim beside it, and the away, pi-code, and read-only stops that still count it.
 - Monotonic failed-epoch progression.
 - Bounded attended fail-open.
 - Auto-arm-owned exhaustion alarms while the guard steps aside for open claims, including ordinary failures, pending and announced lost host hand-backs, and interruptions.

@@ -242,13 +242,9 @@ fm_hook_payload_is_foreign_host "$PAYLOAD" && exit 0
 # the declared multi-hour timeout - the same wedge as Cursor above (issue
 # #3343). Pi's own native extensions own Pi supervision, so stand down on a
 # pi-code-delivered payload. The signal is again the PAYLOAD, not the
-# environment: pi-code stamps every hook payload's transcript_path with Pi's
-# own session file under .pi/, which a Claude transcript path never contains.
-# Fail direction matches the guard above: no payload, no jq, or no
-# transcript_path means the hook RUNS.
-if [ -n "$PAYLOAD" ] && command -v jq >/dev/null 2>&1; then
-  printf '%s' "$PAYLOAD" | jq -e '(.transcript_path // "") | type == "string" and contains("/.pi/")' >/dev/null 2>&1 && exit 0
-fi
+# environment (fm_hook_payload_is_pi_compat). Fail direction matches the guard
+# above: no payload, no jq, or no transcript_path means the hook RUNS.
+fm_hook_payload_is_pi_compat "$PAYLOAD" && exit 0
 
 # --- event: Stop, StopFailure, or a resumed session's SessionStart ----------
 # The tracked settings register this script on three events, all asyncRewake:

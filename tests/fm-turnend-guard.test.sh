@@ -2317,6 +2317,129 @@ test_hook_claude_mode_stale_rewake_epoch_blocks() {
   pass "fm-turnend-guard --claude: stale rewake epoch does not allow a blind stop"
 }
 
+# What a wake leaves behind: work in flight, a healthy watcher that no hook
+# waits on, and the finished claim that rewoke the session. Sets
+# LEFT_WATCHER_PID.
+seed_left_watcher() {  # <dir>
+  local dir=$1 identity
+  : > "$dir/state/task1.meta"
+  sleep 60 >/dev/null 2>&1 &
+  LEFT_WATCHER_PID=$!
+  identity=$(watcher_identity "$dir" "$LEFT_WATCHER_PID")
+  record_watcher_lock "$dir" "$LEFT_WATCHER_PID" "$identity"
+  touch "$dir/state/.last-watcher-beat"
+  printf 'epoch=465 owner_pid=999999 outcome=rewake updated_at=1\ngone\n' > "$dir/state/.claude-autoarm-epoch"
+  touch -t 202001010000 "$dir/state/.claude-autoarm-epoch"
+}
+
+run_left_watcher_hook() {  # <dir> [payload]
+  local dir=$1 payload=${2:-'{"stop_hook_active":false,"session_id":"s1"}'} home
+  home=$(cd "$dir" && pwd)
+  printf '%s' "$payload" \
+    | PATH="$BLIND_BIN:$PATH" CLAUDECODE=1 FM_HOME="$home" FM_CLAUDE_AUTOARM_SYNC_WAIT_MS=500 \
+      bash "$dir/bin/fm-turnend-guard.sh" --claude 2>&1
+}
+
+# The watcher left running for a wake turn is healthy, but no hook waits on it.
+# If that turn ends and the auto-arm claims nothing, the guard must say so.
+test_hook_claude_mode_blocks_when_only_a_left_watcher_remains() {
+  local dir out status
+  dir=$(make_primary_dir "$TMP_ROOT/hook-left-watcher")
+  seed_left_watcher "$dir"
+  out=$(run_left_watcher_hook "$dir"); status=$?
+  kill "$LEFT_WATCHER_PID" 2>/dev/null || true
+  expect_code 2 "$status" "a watcher no hook waits on must not stand in for this turn's claim"
+  assert_contains "$out" 'no hook waits on the running watcher' "the block must name the real gap"
+  pass "fm-turnend-guard --claude: a left-behind watcher does not excuse a turn that armed nothing"
+}
+
+# A claim whose script died half way still reads arming. Nothing waits on the
+# watcher it left either.
+test_hook_claude_mode_blocks_on_a_dead_arming_claim_beside_a_watcher() {
+  local dir out status
+  dir=$(make_primary_dir "$TMP_ROOT/hook-left-watcher-arming")
+  seed_left_watcher "$dir"
+  printf 'epoch=466 owner_pid=%s outcome=arming updated_at=1\ngone\n' "$(nonexistent_pid)" \
+    > "$dir/state/.claude-autoarm-epoch"
+  out=$(run_left_watcher_hook "$dir"); status=$?
+  kill "$LEFT_WATCHER_PID" 2>/dev/null || true
+  expect_code 2 "$status" "a dead arming claim must not let a left-behind watcher end the turn"
+  assert_contains "$out" 'no hook waits on the running watcher' "the block must name the real gap"
+  pass "fm-turnend-guard --claude: an arming claim nobody holds does not excuse the turn end"
+}
+
+# The ordinary turn end after a wake: the guard and the real auto-arm fire on
+# the same Stop, the auto-arm a little late, and the guard waits for its claim.
+test_hook_claude_mode_waits_for_this_turns_claim_beside_a_left_watcher() {
+  local dir home
+  dir=$(make_primary_dir "$TMP_ROOT/hook-left-watcher-claim")
+  install_integrated_autoarm "$dir"
+  seed_left_watcher "$dir"
+  # The arm parks until the guard has answered, so the claim stays open.
+  cat > "$dir/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+i=0
+while [ ! -e "$FM_HOME/guard.status" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+SH
+  chmod +x "$dir/bin/fm-watch-arm.sh"
+  cat > "$dir/turn-end.sh" <<'SH'
+export CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=sess-claude-mode CLAUDE_PID=$$
+printf '%s\n' "$$" > "$FM_HOME/state/.lock"
+printf '%s\n' "$CLAUDE_CODE_SESSION_ID" > "$FM_HOME/state/.lock-session"
+payload='{"session_id":"sess-claude-mode","stop_hook_active":false}'
+{ sleep 0.5; printf '%s\n' "$payload" | "$FM_HOME/bin/fm-claude-stop-autoarm.sh" > "$FM_HOME/auto.out" 2>&1; } &
+printf '%s\n' "$payload" \
+  | FM_CLAUDE_AUTOARM_SYNC_WAIT_MS=10000 bash "$FM_HOME/bin/fm-turnend-guard.sh" --claude > "$FM_HOME/guard.out" 2>&1
+printf '%s' "$?" > "$FM_HOME/guard.status"
+wait
+SH
+  home=$(cd "$dir" && pwd)
+  FM_HOME="$home" "$dir/fake-claude" "$dir/turn-end.sh"
+  kill "$LEFT_WATCHER_PID" 2>/dev/null || true
+  expect_code 0 "$(cat "$dir/guard.status")" "this turn's claim must let it end: $(cat "$dir/guard.out")"
+  [ ! -s "$dir/guard.out" ] || fail "an ordinary turn end after a wake printed: $(cat "$dir/guard.out")"
+  assert_grep 'autoarm claim observed after' "$dir/state/.turnend-guard.log" \
+    "the guard must wait for the claim instead of accepting the left-behind watcher"
+  pass "fm-turnend-guard --claude: a turn end after a wake waits for its own claim and then ends"
+}
+
+# Where no claim is due, the running watcher still counts and the turn ends.
+test_hook_claude_mode_counts_a_left_watcher_where_no_claim_is_due() {
+  local dir out status home owner
+  dir=$(make_primary_dir "$TMP_ROOT/hook-left-watcher-away")
+  seed_left_watcher "$dir"
+  : > "$dir/state/.afk"
+  out=$(run_left_watcher_hook "$dir"); status=$?
+  kill "$LEFT_WATCHER_PID" 2>/dev/null || true
+  expect_code 0 "$status" "away mode must keep accepting the daemon's watcher"
+  [ -z "$out" ] || fail "away mode printed: $out"
+
+  dir=$(make_primary_dir "$TMP_ROOT/hook-left-watcher-pi-code")
+  seed_left_watcher "$dir"
+  out=$(run_left_watcher_hook "$dir" \
+    '{"stop_hook_active":false,"session_id":"s1","transcript_path":"/home/u/.pi/agent/sessions/s.jsonl"}'); status=$?
+  kill "$LEFT_WATCHER_PID" 2>/dev/null || true
+  expect_code 0 "$status" "the auto-arm stands down under pi-code, so no claim can be required there"
+  [ -z "$out" ] || fail "a pi-code-delivered stop printed: $out"
+
+  dir=$(make_primary_dir "$TMP_ROOT/hook-left-watcher-readonly")
+  seed_left_watcher "$dir"
+  mkdir -p "$dir/harness"
+  ln -s /bin/bash "$dir/harness/claude"
+  "$dir/harness/claude" -c 'sleep 60; :' &
+  owner=$!
+  printf '%s\n' "$owner" > "$dir/state/.lock"
+  home=$(cd "$dir" && pwd)
+  # shellcheck disable=SC2016 # the fake harness expands FM_HOME inside its child shell.
+  out=$(printf '{"stop_hook_active":false,"session_id":"s1"}' \
+    | CLAUDECODE=1 FM_HOME="$home" "$dir/harness/claude" -c \
+      'bash "$FM_HOME/bin/fm-turnend-guard.sh" --claude; exit "$?"' 2>&1); status=$?
+  kill "$owner" "$LEFT_WATCHER_PID" 2>/dev/null || true
+  expect_code 0 "$status" "a read-only session cannot claim, so the running watcher counts"
+  [ -z "$out" ] || fail "a read-only session beside a healthy watcher printed: $out"
+  pass "fm-turnend-guard --claude: away, pi-code, and read-only stops still count the running watcher"
+}
+
 test_hook_claude_mode_budget_without_verified_failure_keeps_blocking() {
   local dir out status i
   dir=$(make_primary_dir "$TMP_ROOT/hook-claude-budget")
@@ -2869,6 +2992,10 @@ test_hook_claude_mode_autoarm_commits_attended_alarm_on_exhausted_continuation
 test_hook_claude_mode_autoarm_commits_attended_alarm_on_lost_handback
 test_hook_claude_mode_autoarm_commits_attended_alarm_on_interruption
 test_hook_claude_mode_stale_rewake_epoch_blocks
+test_hook_claude_mode_blocks_when_only_a_left_watcher_remains
+test_hook_claude_mode_blocks_on_a_dead_arming_claim_beside_a_watcher
+test_hook_claude_mode_waits_for_this_turns_claim_beside_a_left_watcher
+test_hook_claude_mode_counts_a_left_watcher_where_no_claim_is_due
 test_hook_claude_mode_budget_without_verified_failure_keeps_blocking
 test_hook_claude_mode_verified_failure_alarm_is_loud_and_once
 test_hook_claude_mode_fail_open_requires_notice_and_failure_epoch

@@ -64,8 +64,13 @@
 # (docs/turnend-guard.md records the 2026-07-21 incident). In --claude mode this
 # guard ignores stop_hook_active and instead cooperates with the Stop-owned
 # auto-arm (bin/fm-claude-stop-autoarm.sh), which fires on the same Stop event:
-#   1. a live identity-matched watcher with a fresh beacon - or, in away mode, a
-#      live identity-matched daemon with a fresh beacon - allows immediately;
+#   1. supervision that can still wake this session allows immediately: a live
+#      identity-matched watcher with a fresh beacon that a hook can wait on, or,
+#      in away mode, a live identity-matched daemon with a fresh beacon.
+#      Outside away mode a watcher nobody waits on does not count, so the guard
+#      goes on to step 3: the last claim ended in a rewake, or it still says
+#      arming but is no longer open (watcher_left_unattended owns the rule and
+#      its exceptions);
 #   2. an unhealthy session with a live session-lock owner it does not
 #      own under the shared ancestry-or-trusted-id verdict exits with a read-only
 #      diagnostic instead of blocking a session that cannot repair supervision
@@ -246,7 +251,26 @@ allow_supervised_stop() {
   exit 2
 }
 
-if fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME"; then
+# A healthy watcher proves that something reads events, not that anything will
+# wake this Claude session. After a rewake, the watcher still running is the
+# successor left for that turn, and no hook waits on it. The same is true under
+# an arming claim that is no longer open. Either way this turn end needs a claim
+# of its own. The rule is off where no claim is due: away mode, and a
+# pi-code-delivered payload, on which the auto-arm stands down.
+watcher_left_unattended() {
+  [ "$CLAUDE_MODE" -eq 1 ] && [ ! -e "$STATE/.afk" ] || return 1
+  ! fm_hook_payload_is_pi_compat "$PAYLOAD" || return 1
+  fm_autoarm_ledger_read "$STATE" || return 1
+  case "$FM_AUTOARM_OUTCOME" in
+    rewake) return 0 ;;
+    arming) ! fm_autoarm_claim_open "$STATE" "$GRACE" ;;
+    *) return 1 ;;
+  esac
+}
+
+# A read-only session has no claim to wait for, so the watcher still counts there.
+if fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME" \
+  && { ! watcher_left_unattended || fm_session_lock_foreign_owner_live "$STATE"; }; then
   allow_supervised_stop
 fi
 
@@ -296,14 +320,18 @@ block_stop() {
   msg=$(
     printf '●%s\n' "$rule"
     printf '●  TURN WOULD END BLIND - SUPERVISION IS OFF\n'
+    gap='no live watcher holds this home lock'
+    if fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME" && watcher_left_unattended; then
+      gap='no hook waits on the running watcher, so nothing can wake this session'
+    fi
     if [ "$FM_SUP_IN_FLIGHT" -gt 0 ]; then
-      printf '●  %s task(s) in flight, but no live watcher holds this home lock (last beat: %s).\n' "$FM_SUP_IN_FLIGHT" "$FM_SUP_BEACON_DESC"
+      printf '●  %s task(s) in flight, but %s (last beat: %s).\n' "$FM_SUP_IN_FLIGHT" "$gap" "$FM_SUP_BEACON_DESC"
     elif [ "$FM_SUP_SOURCES" -gt 0 ]; then
-      printf '●  %s process-event source(s) registered, but no live watcher holds this home lock (last beat: %s).\n' "$FM_SUP_SOURCES" "$FM_SUP_BEACON_DESC"
+      printf '●  %s process-event source(s) registered, but %s (last beat: %s).\n' "$FM_SUP_SOURCES" "$gap" "$FM_SUP_BEACON_DESC"
     elif [ "$FM_SUP_CHECKS" -gt 0 ]; then
-      printf '●  %s registered custom check(s), but no live watcher holds this home lock (last beat: %s).\n' "$FM_SUP_CHECKS" "$FM_SUP_BEACON_DESC"
+      printf '●  %s registered custom check(s), but %s (last beat: %s).\n' "$FM_SUP_CHECKS" "$gap" "$FM_SUP_BEACON_DESC"
     else
-      printf '●  X-mode relay polling needs supervision, but no live watcher holds this home lock (last beat: %s).\n' "$FM_SUP_BEACON_DESC"
+      printf '●  X-mode relay polling needs supervision, but %s (last beat: %s).\n' "$gap" "$FM_SUP_BEACON_DESC"
     fi
     if [ "$CLAUDE_MODE" -eq 1 ]; then
       printf '●  The Stop-owned auto-arm did not claim this home either, so recovery is NOT already under way.\n'
@@ -416,7 +444,7 @@ budget_account_current_epoch() {  # [observe|block]
 
 autoarm_owns_recovery() {
   local pid role outcome age
-  fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME" && return 0
+  fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME" && ! watcher_left_unattended && return 0
   # An open generation claim owns recovery; fm_autoarm_claim_open in
   # bin/fm-wake-lib.sh owns the full predicate, including session reachability.
   # The outcome cases below still cover a claim that finished moments ago, so
@@ -550,9 +578,10 @@ failure_episode_verified() {
 
 # The wait is bounded and polled, and the healthy path returns at the first
 # success, so only a stop that would have shown a false "no claim yet" alarm
-# changes: it waits for the claim instead of blocking. Every stop that did not
-# find a healthy watcher at once records how long the claim took (or that none
-# came), so the bound can be tuned from evidence.
+# changes: it waits for the claim instead of blocking. A turn end after a wake
+# waits here too (watcher_left_unattended). Every stop that waited, or was
+# allowed by a claim alone, records how long the claim took (or that none came),
+# so the bound can be tuned from evidence.
 TURNEND_LOG="$STATE/.turnend-guard.log"
 TURNEND_LOG_MAX_BYTES=65536
 turnend_log() {  # <text>

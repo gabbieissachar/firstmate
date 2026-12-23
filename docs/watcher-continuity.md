@@ -208,7 +208,7 @@ The next eligible firing then re-arms as before.
 ### Durable queue and turn-end backstop
 
 The durable wake queue preserves actionable events between a watcher close and the next drain.
-The bounded turn-end guard enforces recovery at Stop when no watcher is live and no open generation claim is still deciding.
+The bounded turn-end guard enforces recovery at Stop when no watcher it counts is live and no open generation claim is still deciding ([`turnend-guard.md`](turnend-guard.md#claude-cooperative-mode) owns which watcher counts in the Claude mode).
 So a finished, hung, or identity-mismatched claim cannot suppress that recovery ([`turnend-guard.md`](turnend-guard.md#harness-integrations) owns that boundary).
 
 The recovery-episode contract below owns once-per-generation announcement.

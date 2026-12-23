@@ -34,3 +34,17 @@ fm_hook_payload_is_foreign_host() {  # <payload>
     type == "object" and has("cursor_version") and (.cursor_version | type) == "string"
   ' >/dev/null 2>&1
 }
+
+# Return 0 when payload $1 was delivered by pi-code, Pi's Claude-hook
+# compatibility extension, which loads the same tracked settings. It stamps
+# transcript_path with Pi's own session file under .pi/, which a Claude
+# transcript path never holds. Kept apart from the foreign-host predicate above
+# because only hooks that depend on Claude's asyncRewake care.
+fm_hook_payload_is_pi_compat() {  # <payload>
+  local payload=${1-}
+  [ -n "$payload" ] || return 1
+  command -v jq >/dev/null 2>&1 || return 1
+  printf '%s' "$payload" | jq -e '
+    (.transcript_path // "") | type == "string" and contains("/.pi/")
+  ' >/dev/null 2>&1
+}
