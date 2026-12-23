@@ -1886,6 +1886,46 @@ test_a_session_over_its_threshold_for_two_hours_is_reported_once_per_blocker() {
   pass "a live session over its threshold for two hours is reported once per blocker, and a dry-run session or one back under its threshold is not"
 }
 
+# The request's doorbell and the note calls land in the old session's log while
+# the roll waits, as Claude writes them; the audit record prices them.
+test_the_audit_carries_what_the_roll_cost() {
+  local dir id audit
+  dir=$(new_case cost)
+  id=$(cat "$dir/id")
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  jq -c --arg p "$dir/old.jsonl" '. + {transcript_path: $p}' "$dir/home/state/ctx/old-w-1.json" > "$dir/record" \
+    && mv "$dir/record" "$dir/home/state/ctx/old-w-1.json"
+  mv "$dir/fakebin/tmux" "$dir/fakebin/tmux.worker"
+  cat > "$dir/fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+# Before the modelled worker acts on its request, log the calls it makes for it.
+D=$FM_FAKE_DIR
+msg=$(find "$(cat "$D/answer-inbox")" -maxdepth 1 -name '*.msg' 2>/dev/null | head -1)
+if [ -n "$msg" ] && [ ! -e "${D%/fake}/old.jsonl" ]; then
+  at=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+  call() {  # <message-id> <read> <write>
+    jq -nc --arg at "$at" --arg id "$1" --argjson r "$2" --argjson w "$3" \
+      '{type: "assistant", timestamp: $at, message: {id: $id, model: "claude-sonnet-5-6", content: [],
+        usage: {cache_read_input_tokens: $r, cache_creation_input_tokens: $w, output_tokens: 10}}}'
+  }
+  {
+    jq -nc --arg at "$at" '{type: "user", timestamp: $at, message: {content: ": Firstmate instruction waiting: read it"}}'
+    call n1 400000 1000
+    jq -nc --arg at "$at" --rawfile body "$msg" '{type: "user", timestamp: $at, message: {content: [{type: "tool_result", content: $body}]}}'
+    call n2 401000 0
+  } > "${D%/fake}/old.jsonl"
+fi
+exec "$0.worker" "$@"
+SH
+  chmod +x "$dir/fakebin/tmux"
+  rollover "$dir" roll "$id" >/dev/null
+  audit=$(cat "$dir/home/state/rollover/audit.log")
+  # 801000 read + 1000 written x 40 + the successor's 80000 x 40.
+  assert_contains "$audit" ".md note_calls=2 note_read_tokens=801000 note_write_tokens=1000 note_output_tokens=20 model=claude-sonnet-5-6 units_spent=4041000 detail=" \
+    "the audit must carry what the roll cost, after its earlier fields"$'\n'"$audit"
+  pass "a roll's audit record carries the note calls, their tokens, the model, and the units spent"
+}
+
 test_eligible_at_the_worker_threshold
 test_same_refusals_as_the_secondmate_path
 test_background_tasks_no_longer_block_eligibility
@@ -1902,6 +1942,7 @@ test_a_worker_with_no_stop_record_is_asked_and_the_gate_reads_the_count_after_it
 test_live_roll_relaunches_with_the_note
 test_live_roll_through_the_finish_command
 test_a_finish_after_the_roll_gave_up_is_refused
+test_the_audit_carries_what_the_roll_cost
 test_a_busy_worker_is_asked_but_an_unknown_or_dead_one_is_not
 test_the_restart_still_waits_for_a_trusted_idle_after_the_answer
 test_a_busy_worker_gets_its_answer_wait_from_the_moment_it_reads

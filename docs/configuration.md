@@ -1901,6 +1901,14 @@ A session in dry-run, a finished task, and the primary queue none, and a session
 A worker's gauge is not trusted when its newest record is more than `FM_ROLLOVER_GAUGE_STALE_SECS` (3600) older than the last line of its own status log: the session now running is not the one the hooks of its worktree describe, for example after the captain restarted it from another folder.
 Its verdict then says so, instead of rolling a session on a context reading that is days old.
 
+### What a roll cost, and whether it paid back
+
+Each audit record also says what the roll cost: `note_calls=` (the model calls the replaced session made from the moment the request reached it to the end of the roll), `note_read_tokens=`, `note_write_tokens=`, `note_output_tokens=`, `model=`, and `units_spent=`, where a unit is one cached read at that model's price.
+A value that could not be counted reads `-`, and a held or unanswered roll whose request was never read counts 0.
+`bin/fm-roll-cost-lib.sh` owns how the calls are counted, the price table, and the formula.
+`bin/fm-roll-payback.sh` reads those records and each successor's session log, writes one line per restarted roll to `state/rollover/payback.jsonl`, and prints a table with totals; its header owns the fields and what `paid_back` means.
+It changes nothing else, and nothing runs it on its own.
+
 ### The cache clock
 
 The verdict that `bin/fm-rollover.sh check <id>` prints, the lines a pass logs, the line a roll writes when it sends its request, and the roll's audit record (`cache=`, `cache_age=`) say how long ago the session's last turn was and whether its prompt cache is warm.

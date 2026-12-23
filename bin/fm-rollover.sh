@@ -262,6 +262,9 @@
 #                  fresh), and score= how the hand-off worked, read from the
 #                  successor's first ten turns (counts only: errs, rederive,
 #                  chain_reads; - when not scored; see successor_score).
+#                  note_calls= through units_spent=, after handoff=, are what
+#                  the roll cost (bin/fm-roll-cost-lib.sh owns them);
+#                  bin/fm-roll-payback.sh reads whether it paid back.
 #   <id>.attempts  epoch of every attempt; min-interval and daily-cap read it.
 #   <id>.bg        the session's background-task count when the last attempt's
 #                  request went out; the gate reads it to know whether a
@@ -438,6 +441,8 @@ esac
 . "$SCRIPT_DIR/fm-rollover-owner-lib.sh"
 # shellcheck source=bin/fm-roll-request-lib.sh
 . "$SCRIPT_DIR/fm-roll-request-lib.sh"
+# shellcheck source=bin/fm-roll-cost-lib.sh
+. "$SCRIPT_DIR/fm-roll-cost-lib.sh"
 
 IDLE_WAIT=${FM_ROLLOVER_IDLE_WAIT:-600}
 VERIFY_WAIT=${FM_ROLLOVER_VERIFY_WAIT:-1200}
@@ -2416,7 +2421,7 @@ roll_worker() {  # <id>
 }
 
 cmd_roll() {  # <id>|--primary
-  local id=${1:-} reason new_tokens old_sid pct tokens window cache cache_age stem note_bytes
+  local id=${1:-} reason new_tokens old_sid pct tokens window cache cache_age stem note_bytes cost
   [ "$id" != --primary ] || cmd_roll_primary
   case "$id" in ''|*[!A-Za-z0-9._-]*) echo "error: roll needs a task id" >&2; exit 2 ;; esac
   roll_lock_take || { rlog "$id" "roll not started: another roll in this home is under way"; exit 0; }
@@ -2476,10 +2481,12 @@ cmd_roll() {  # <id>|--primary
         || rlog "$id" "the breaker notice could not be queued"
     fi ;;
   esac
-  printf 'ts=%s id=%s kind=%s outcome=%s verify=%s pct=%s tokens=%s window=%s old_session=%s new_session=%s new_tokens=%s cache=%s cache_age=%s secs=%s note_bytes=%s note=%s score=%s handoff=%s detail=%s\n' \
+  cost=$(fm_roll_cost_fields "$(fm_roll_cost_transcript "$old_sid" "$CONFIG" "$STATE")" \
+    "$ROLL_START" "$(now)" "$ROLL_DOC" "${new_tokens:--}" "$ROLL_OUTCOME")
+  printf 'ts=%s id=%s kind=%s outcome=%s verify=%s pct=%s tokens=%s window=%s old_session=%s new_session=%s new_tokens=%s cache=%s cache_age=%s secs=%s note_bytes=%s note=%s score=%s handoff=%s %s detail=%s\n' \
     "$(now)" "$id" "$RV_KIND" "$ROLL_OUTCOME" "$VERIFY" "$pct" "$tokens" "$window" "$old_sid" "${NEW_SID:--}" "${new_tokens:--}" \
     "$cache" "$cache_age" "$(( $(now) - ROLL_START ))" "$note_bytes" "$ROLL_NOTE_MODE" \
-    "$(printf '%s' "${ROLL_SCORE:--}" | tr ' ' ',')" "$ROLL_DOC" "$(one_line "${VERIFY_DETAIL:-$ROLL_DETAIL}")" >> "$RDIR/audit.log"
+    "$(printf '%s' "${ROLL_SCORE:--}" | tr ' ' ',')" "$ROLL_DOC" "$cost" "$(one_line "${VERIFY_DETAIL:-$ROLL_DETAIL}")" >> "$RDIR/audit.log"
   rlog "$id" "roll ended: $ROLL_OUTCOME, successor check $VERIFY: $(one_line "${VERIFY_DETAIL:-$ROLL_DETAIL}")"
   # A held or unanswered attempt starts or extends the session's retry clock; a
   # restart ends it, and with it the over-threshold record the stuck notice reads.
@@ -2527,7 +2534,7 @@ verify_primary() {  # <old-sid> <registered-pid>
 
 cmd_roll_primary() {
   local id=primary hdir stamp handoff marker tmp start corr wake out rc verb outcome detail reason
-  local old_sid pct tokens window regpid deadline new_tokens cache cache_age
+  local old_sid pct tokens window regpid deadline new_tokens cache cache_age cost
   roll_lock_take || { rlog "$id" "roll not started: another roll in this home is under way"; exit 0; }
   trap 'roll_wait_end; roll_lock_release' EXIT
   if off_switch; then rlog "$id" "roll not started: config/rollover-off is present"; exit 0; fi
@@ -2655,9 +2662,11 @@ cmd_roll_primary() {
   esac
   new_tokens=-
   [ -z "$NEW_SID" ] || new_tokens=$(gauge_session_json "$NEW_SID" | jq -r '.input_tokens // "-"' 2>/dev/null)
-  printf 'ts=%s id=%s outcome=%s verify=%s pct=%s tokens=%s window=%s old_session=%s new_session=%s new_tokens=%s cache=%s cache_age=%s secs=%s handoff=%s detail=%s\n' \
+  cost=$(fm_roll_cost_fields "$(fm_roll_cost_transcript "$old_sid" "$CONFIG" "$(fm_gauge_state_for_session "$FM_HOME" "$STATE" "$old_sid")" "$STATE")" \
+    "$start" "$(now)" "$handoff" "${new_tokens:--}" "$outcome")
+  printf 'ts=%s id=%s outcome=%s verify=%s pct=%s tokens=%s window=%s old_session=%s new_session=%s new_tokens=%s cache=%s cache_age=%s secs=%s handoff=%s %s detail=%s\n' \
     "$(now)" "$id" "$outcome" "$VERIFY" "$pct" "$tokens" "$window" "$old_sid" "${NEW_SID:--}" "${new_tokens:--}" \
-    "$cache" "$cache_age" "$(( $(now) - start ))" "$handoff" "$(one_line "${VERIFY_DETAIL:-$detail}")" >> "$RDIR/audit.log"
+    "$cache" "$cache_age" "$(( $(now) - start ))" "$handoff" "$cost" "$(one_line "${VERIFY_DETAIL:-$detail}")" >> "$RDIR/audit.log"
   rlog "$id" "roll ended: $outcome, successor check $VERIFY: $(one_line "${VERIFY_DETAIL:-$detail}")"
   retry_note "$id" "$outcome" "$ATTEMPT_AT"
   [ "$outcome" != cleared ] || rm -f "$RDIR/$id.over" "$RDIR/$id.notified"

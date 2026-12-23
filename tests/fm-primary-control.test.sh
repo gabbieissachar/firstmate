@@ -619,15 +619,37 @@ test_live_roll_through_the_request_commands() {
   pass "a primary that follows the request's two commands is checked, answered, and cleared"
 }
 
+# The calls the primary's own log gets for the request, as Claude writes them:
+# the wake, the read of the request, and one more call.
+log_request_calls() {  # <case-dir> <log>
+  local req="$1/home/state/rollover/.primary.request" i=0 at handoff
+  while ! grep -q '^handoff=' "$req" 2>/dev/null; do
+    /bin/sleep 0.1
+    i=$((i + 1))
+    [ "$i" -lt 600 ] || return 1
+  done
+  handoff=$(sed -n 's/^handoff=//p' "$req")
+  at=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+  {
+    printf '{"type":"attachment","timestamp":"%s","attachment":{"type":"queued_command","prompt":"Stop hook feedback"}}\n' "$at"
+    printf '{"type":"assistant","timestamp":"%s","message":{"id":"n1","model":"claude-sonnet-5-6","content":[],"usage":{"cache_read_input_tokens":400000,"output_tokens":5}}}\n' "$at"
+    printf '{"type":"user","timestamp":"%s","message":{"content":[{"type":"tool_result","content":"Write a pointer document at %s"}]}}\n' "$at" "$handoff"
+    printf '{"type":"assistant","timestamp":"%s","message":{"id":"n2","model":"claude-sonnet-5-6","content":[],"usage":{"cache_read_input_tokens":401000,"cache_creation_input_tokens":1000,"output_tokens":7}}}\n' "$at"
+  } > "$2"
+}
+
 test_live_roll_asks_clears_and_rebinds() {
-  local i=0 audit answerer
+  local i=0 audit answerer logger
   new_case roll
   printf '%s\n' "$DIR/handoffs" > "$DIR/home/config/rollover-primary-handoff-dir"
   : > "$DIR/home/config/rollover-primary-live"
   printf 'successor-session-2\n' > "$DIR/fake/successor-sid"
   answer_request "$DIR" &
   answerer=$!
-  run "$DIR" "$ROLLOVER" tick >/dev/null
+  mkdir -p "$DIR/claude/projects/p"
+  log_request_calls "$DIR" "$DIR/claude/projects/p/$SID.jsonl" &
+  logger=$!
+  CLAUDE_CONFIG_DIR="$DIR/claude" run "$DIR" "$ROLLOVER" tick >/dev/null
   audit="$DIR/home/state/rollover/audit.log"
   # The notice follows the audit record, and the roll lock goes when it exits.
   while [ ! -s "$audit" ] || [ -d "$DIR/home/state/rollover/.rolling" ]; do
@@ -635,8 +657,11 @@ test_live_roll_asks_clears_and_rebinds() {
     i=$((i + 1))
     [ "$i" -lt 900 ] || fail "the live roll never finished"$'\n'"$(cat "$DIR/home/state/rollover/log" 2>/dev/null)"
   done
-  wait "$answerer"
+  wait "$answerer" "$logger"
   assert_grep "outcome=cleared verify=pass" "$audit" "the roll must clear and confirm its successor"$'\n'"$(cat "$audit")"
+  # 801000 read, 1000 written and a successor of unknown size: no total yet.
+  assert_grep " note_calls=2 note_read_tokens=801000 note_write_tokens=1000 note_output_tokens=12 model=claude-sonnet-5-6 units_spent=" \
+    "$audit" "the audit must carry what the roll cost"$'\n'"$(cat "$audit")"
   assert_grep "new_session=successor-session-2" "$audit" "the audit must name the successor session"
   assert_equals "/clear" "$(typed "$DIR")" "a live roll must type exactly one /clear, and nothing else"
   assert_equals 1 "$(clears "$DIR")" "a live roll must clear exactly once"
