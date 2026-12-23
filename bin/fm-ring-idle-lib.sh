@@ -4,8 +4,8 @@
 # tab, and only when the target is proven idle.
 #
 # ONE owner of that decision and of the line's wording for a leader. Its callers
-# are bin/fm-ask.sh and bin/fm-roll-route-lib.sh, which types a leader's own roll
-# request on top of the queued wake (kind `rollover` below).
+# are bin/fm-ask.sh and bin/fm-roll-route-lib.sh, which types the primary's or a
+# leader's own roll request on top of the queued wake (kind `rollover` below).
 # A request that fm-ask records durably reaches a target that is idle at its
 # prompt only when something starts that target's turn: its
 # watcher (a listening leader), or its Stop-hook waiter (a worker with its task
