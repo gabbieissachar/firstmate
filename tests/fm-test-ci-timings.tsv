@@ -276,6 +276,7 @@ tests/fm-review-check.test.sh	1569
 tests/fm-review-diff.test.sh	28704
 tests/fm-review-only.test.sh	14000
 tests/fm-ring-idle.test.sh	111203
+tests/fm-roll-done.test.sh	31000
 tests/fm-roll-note.test.sh	30000
 tests/fm-roll-payback.test.sh	17000
 tests/fm-roll-route.test.sh	14000

@@ -1791,6 +1791,7 @@ So that those sessions do not look things up one call at a time, their facts add
 One lists what was recorded since the last roll began: captain calls answered, work items closed, done and resolved status events, notes and replies handled, and commits landed or still on a branch.
 It takes that start from `state/rollover/audit.log`, and with no earlier roll it covers 72 hours and says so.
 The other lists what the `/stow` pass would look up: open and captain-held backlog items, where durable knowledge goes, and the startup memory budget report.
+The two blocks are sized to what one tool result can still show, and a shortened list says how to see the rest.
 `bin/fm-roll-done-lib.sh` owns both blocks.
 These sessions still use more calls than a crewmate or scout.
 

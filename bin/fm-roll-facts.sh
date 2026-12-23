@@ -114,6 +114,26 @@ listed() {  # <n>
     END { if (n == 0) print "  none"; else if (n > max) print "  ... and " (n - max) " more" }'
 }
 
+# A home session's facts so far are held in a file until their size is known, so
+# the two blocks below get what is left of one tool result.
+HELD='' USED=0
+release_held() {
+  [ -n "$HELD" ] || return 0
+  exec >&3 3>&-
+  cat "$HELD"
+  rm -f "$HELD"
+  HELD=''
+}
+case "$KIND" in
+  primary|secondmate)
+    HELD=$(mktemp "${TMPDIR:-/tmp}/fm-roll-facts.XXXXXX") || HELD=''
+    if [ -n "$HELD" ]; then
+      trap release_held EXIT
+      exec 3>&1 >"$HELD"
+    fi
+    ;;
+esac
+
 printf 'roll facts for %s (%s, read %s)\n' "$NOTE" "$KIND" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # --- working copy ---------------------------------------------------------------
@@ -304,9 +324,10 @@ case "$KIND" in
     fi
     ;;
 esac
+[ -z "$HELD" ] || USED=$(wc -c <"$HELD")
+release_held
 if [ -n "$OWN_HOME" ] && [ -d "$OWN_HOME" ]; then
-  fm_roll_done_block "$OWN_HOME" "$HOME_STATE" "$OWN_DATA" "$WORK" "$UP_STATE" "$UP_ID"
-  fm_roll_stow_block "$OWN_HOME" "$OWN_DATA" "$OWN_CONFIG"
+  fm_roll_home_blocks "$USED" "$OWN_HOME" "$HOME_STATE" "$OWN_DATA" "$OWN_CONFIG" "$WORK" "$UP_STATE" "$UP_ID"
 fi
 
 case "$KIND" in

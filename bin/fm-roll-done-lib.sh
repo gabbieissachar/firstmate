@@ -22,7 +22,10 @@
 #
 # Done since (fm_roll_done_block), newest first, each list capped:
 #   - captain calls answered: card_answered events of state/ask-records, and
-#     closed captain-held items that carry a resolution record;
+#     closed captain-held items whose newest resolution record carries the
+#     captain's answer (reconciled, forge-closed, and forge-released records
+#     carry evidence instead). An answer that released a task which is still
+#     open is not listed, because its record carries no time;
 #   - work items closed: Done rows of data/backlog.md and data/done-archive.md.
 #     Those rows carry a date only, so every item closed on the day of the last
 #     roll is listed, some possibly closed before it. A backend other than
@@ -43,7 +46,13 @@
 #
 # For /stow (fm_roll_stow_block): the home's open backlog items (in flight,
 # held for the captain, queued), where durable knowledge goes (AGENTS.md section
-# 6), and bin/fm-startup-memory-budget.sh report.
+# 6), and bin/fm-startup-memory-budget.sh report. The knowledge destinations and
+# the report come first and are never shortened.
+#
+# Size (fm_roll_home_blocks): one tool result shows 30000 characters, so the two
+# blocks get what the facts before them leave under FM_ROLL_FACTS_MAX_BYTES. The
+# lists of a block share its bytes, and a shortened list says how many more there
+# are and where to see them.
 #
 # Needs the status readers (bin/fm-classify-lib.sh), fm_pending_reply_dir and
 # fm_pending_reply_get (bin/fm-pending-reply-lib.sh), fm_task_inbox_body
@@ -53,10 +62,12 @@ FM_ROLL_DONE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bin/fm-tasks-axi-lib.sh
 . "$FM_ROLL_DONE_LIB_DIR/fm-tasks-axi-lib.sh"
 FM_ROLL_DONE_WINDOW_SECS=259200
-# The whole of each block is cut past this many bytes, so the facts stay inside
-# what one tool result can show.
+# The whole facts result, and the most and the least each block may take of it.
+FM_ROLL_FACTS_MAX_BYTES=28000
 FM_ROLL_DONE_MAX_BYTES=12000
+FM_ROLL_DONE_MIN_BYTES=3000
 FM_ROLL_STOW_MAX_BYTES=5000
+FM_ROLL_STOW_MIN_BYTES=2500
 
 fm_roll_iso() {  # <epoch>
   date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ
@@ -67,24 +78,54 @@ fm_roll_day() {  # <epoch>
   date -r "$1" +%Y-%m-%d 2>/dev/null || date -d "@$1" +%Y-%m-%d
 }
 
-# stdin as "  <title>:" and up to <max> lines of it, or "  <title>: none".
-fm_roll_section() {  # <title> <max>
-  awk -v title="$1" -v max="$2" '
-    NF { n++; if (n <= max) out[n] = "    " substr($0, 1, 200) }
-    END {
-      if (n == 0) { print "  " title ": none"; exit }
-      print "  " title ":"
-      for (i = 1; i <= n && i <= max; i++) print out[i]
-      if (n > max) print "    ... and " (n - max) " more"
-    }'
+# A list for fm_roll_fit: stdin's non-blank lines under <title>, at most <cap>
+# of them (0 for no cap), and <rest>, where to see those left out. A line that is
+# already indented is kept as it is.
+fm_roll_list() {  # <title> <cap> <rest>
+  printf 'L\t%s\t%s\t%s\n' "$1" "$2" "$3"
+  awk 'NF { print "I\t" (/^ / ? $0 : "    " substr($0, 1, 200)) }'
 }
 
-fm_roll_bounded() {  # <max-bytes>
-  LC_ALL=C awk -v max="$1" '
-    cut { next }
-    { n += length($0) + 1 }
-    n > max { print "  ... cut here: this block passed " max " bytes"; cut = 1; next }
-    { print }'
+# A line fm_roll_fit prints as it is.
+fm_roll_line() {  # <text>
+  printf 'T\t%s\n' "$1"
+}
+
+# The lists and lines on stdin in at most <max-bytes> bytes. Every list keeps its
+# title; the items share what is left, a short list giving its spare share to the
+# long ones.
+fm_roll_fit() {  # <max-bytes>
+  LC_ALL=C awk -F'\t' -v max="$1" '
+    BEGIN { left = max }
+    $1 == "L" { n++; title[n] = $2; cap[n] = $3 + 0; rest[n] = $4; open++; left -= length($2) + length($4) + 40; next }
+    $1 == "T" { n++; text[n] = substr($0, 3); left -= length(text[n]) + 1; next }
+    $1 == "I" && n {
+      total[n]++
+      if (!cap[n] || total[n] <= cap[n]) { item[n, ++kept[n]] = substr($0, 3); want[n] += length($0) - 1 }
+    }
+    END {
+      do {
+        moved = 0
+        share = open ? int(left / open) : 0
+        for (i = 1; i <= n; i++)
+          if ((i in title) && !(i in room) && want[i] + 0 <= share) { room[i] = want[i] + 0; left -= room[i]; open--; moved = 1 }
+      } while (moved && open)
+      share = open ? int(left / open) : 0
+      for (i = 1; i <= n; i++) {
+        if (i in text) { print text[i]; continue }
+        if (!total[i]) { print "  " title[i] ": none"; continue }
+        print "  " title[i] ":"
+        limit = (i in room) ? room[i] : share
+        used = 0; shown = 0
+        for (j = 1; j <= kept[i]; j++) {
+          used += length(item[i, j]) + 1
+          if (used > limit) break
+          print item[i, j]
+          shown++
+        }
+        if (shown < total[i]) print "    ... and " (total[i] - shown) " more: " rest[i]
+      }
+    }'
 }
 
 # stdin with each absolute path that no longer exists written without its
@@ -153,7 +194,9 @@ fm_roll_since() {  # <now> <home-state> <up-state> <up-id>
 }
 
 # "D<TAB>date<TAB>item" for each Done item closed on or after <day>, and
-# "C<TAB>date<TAB>answer" for each of them that carries a captain resolution.
+# "C<TAB>date<TAB>answer" for each of them the captain answered. A newer
+# resolution record is written above an older one, so the first one in the body
+# is the one that stands.
 fm_roll_closed_items() {  # <data-dir> <day>
   local f
   local -a files=()
@@ -166,12 +209,12 @@ fm_roll_closed_items() {  # <data-dir> <day>
       if (id != "" && date >= day && !(id in seen)) {
         seen[id] = 1
         printf "D\t%s\t%s (%s %s)\n", date, title, verb, date
-        if (rec) {
+        if (rec && mode !~ /^(reconciled|forge-closed|forge-released)$/) {
           answer = (sel != "" ? sel : first)
           printf "C\t%s\t%s: %s%s\n", date, id, answer, (mode != "" ? " (" mode ")" : "")
         }
       }
-      id = ""; rec = 0; sel = ""; first = ""; mode = ""; want = 0
+      id = ""; rec = 0; older = 0; sel = ""; first = ""; mode = ""; want = 0
     }
     FNR == 1 { flush(); sec = "" }
     /^## / { flush(); sec = $0; next }
@@ -190,10 +233,11 @@ fm_roll_closed_items() {  # <data-dir> <day>
     /^- / { flush(); next }
     id != "" {
       t = $0; sub(/^[[:space:]]+/, "", t)
-      if (t ~ /^Resolution recorded by fm-(captain|decision)-hold\.$/) { rec = 1; sel = ""; first = ""; mode = "" }
+      if (t ~ /^Resolution recorded by fm-(captain|decision)-hold\.$/) { if (rec) older = 1; rec = 1 }
+      else if (older) next
       else if (rec && t ~ /^Resolution mode: /) mode = substr(t, 18)
       else if (rec && t ~ /^Selected answer: /) sel = substr(t, 18)
-      else if (rec && (t == "Captain decision:" || t == "Reconciliation evidence:")) want = 1
+      else if (rec && t == "Captain decision:") want = 1
       else if (want && t != "") { first = t; want = 0 }
     }
     END { flush() }' "${files[@]}"
@@ -339,7 +383,7 @@ fm_roll_repo_commits() {  # <repo> <label> <since>
     branches="$branches      $name ($ahead not on $main, newest: $(git -C "$r" log -n 1 --format='%h %s' "refs/heads/$name" -- 2>/dev/null))"$'\n'
   done < <(git -C "$r" for-each-ref --sort=-committerdate --format='%(refname:short)%09%(committerdate:unix)' refs/heads 2>/dev/null)
   if [ "${n:-0}" -gt 0 ]; then
-    printf '    %s, landed on local %s (%s):\n' "$label" "$main" "$n"
+    printf '    %s, landed on local %s (%s, from any source):\n' "$label" "$main" "$n"
     printf '%s\n' "$list" | awk 'NF { print "      " substr($0, 1, 160) }'
     [ "$n" -le 6 ] || printf '      ... and %s more\n' "$((n - 6))"
   fi
@@ -374,49 +418,31 @@ fm_roll_commits() {  # <since> <home> <work>
     one=$(fm_roll_repo_commits "$repo" "$label" "$since")
     [ -z "$one" ] || out="$out$one"$'\n'
   done
-  if [ -z "$out" ]; then
-    echo '  commits: none'
-  else
-    echo '  commits:'
-    printf '%s' "$out"
-  fi
+  printf '%s' "$out"
 }
 
 # The answered captain calls, closed work items, status events, handled
 # messages, and commits since the last roll.
-fm_roll_done_block() {  # <home> <home-state> <data> <work> <up-state> <up-id>
-  fm_roll_done_lines "$@" | fm_roll_live_paths | fm_roll_bounded "$FM_ROLL_DONE_MAX_BYTES"
+fm_roll_done_block() {  # <max-bytes> <home> <home-state> <data> <work> <up-state> <up-id>
+  fm_roll_done_lines "$@" | fm_roll_live_paths
 }
 
-fm_roll_done_lines() {  # <home> <home-state> <data> <work> <up-state> <up-id>
-  local home=$1 state=$2 data=$3 work=$4 up_state=$5 up_id=$6 now minutes day backend closed f
+fm_roll_done_lines() {  # <max-bytes> <home> <home-state> <data> <work> <up-state> <up-id>
+  local max=$1 home=$2 state=$3 data=$4 work=$5 up_state=$6 up_id=$7 now minutes day backend closed head f
   local -a logs=()
   now=$(date +%s)
   fm_roll_since "$now" "$state" "$up_state" "$up_id"
   minutes=$(((now - FM_ROLL_SINCE) / 60 + 2))
   day=$(fm_roll_day "$FM_ROLL_SINCE")
   if [ "$FM_ROLL_SINCE_ROLLED" = 1 ]; then
-    printf 'done since the last roll (since %s, when your last roll began%s):\n' \
-      "$(fm_roll_iso "$FM_ROLL_SINCE")" "${FM_ROLL_SINCE_NOTE:+; its note: $FM_ROLL_SINCE_NOTE}"
+    head="done since the last roll (since $(fm_roll_iso "$FM_ROLL_SINCE"), when your last roll began${FM_ROLL_SINCE_NOTE:+; its note: $FM_ROLL_SINCE_NOTE}):"
   else
-    printf 'done since the last roll (no previous roll on record for this session, so the last %s hours, since %s):\n' \
-      "$((FM_ROLL_DONE_WINDOW_SECS / 3600))" "$(fm_roll_iso "$FM_ROLL_SINCE")"
+    head="done since the last roll (no previous roll on record for this session, so the last $((FM_ROLL_DONE_WINDOW_SECS / 3600)) hours, since $(fm_roll_iso "$FM_ROLL_SINCE")):"
   fi
+  printf '%s\n' "$head"
 
   closed=$(fm_roll_closed_items "$data" "$day" | sort -t"$(printf '\t')" -k2,2r -s)
-  {
-    fm_roll_card_answers "$state" "$FM_ROLL_SINCE" "$minutes"
-    printf '%s\n' "$closed" | awk -F'\t' '$1 == "C" { print $3 }'
-  } | fm_roll_section 'captain calls answered' 10
-
   backend=$(fm_tasks_axi_backend_resolve "${data%/*}" 2>/dev/null) || backend=markdown
-  if [ -n "$backend" ] && [ "$backend" != markdown ]; then
-    printf '  work items closed: not read (the backlog backend is %s; check bin/fm-tasks-axi.sh list --state done)\n' "$backend"
-  else
-    printf '%s\n' "$closed" | awk -F'\t' '$1 == "D" { print $3 }' \
-      | fm_roll_section "work items closed (by date, so some closed on $day may predate the last roll)" 20
-  fi
-
   for f in "$state"/*.status "$data"/*/status*.log; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     case "$f" in
@@ -425,14 +451,32 @@ fm_roll_done_lines() {  # <home> <home-state> <data> <work> <up-state> <up-id>
     logs+=("$f")
   done
   [ -z "$up_id" ] || [ ! -f "$up_state/$up_id.status" ] || logs+=("$up_state/$up_id.status")
-  if [ "${#logs[@]}" -gt 0 ]; then
-    fm_roll_status_events "$FM_ROLL_SINCE" "${logs[@]}"
-  fi | fm_roll_section 'done and resolved status events' 20
 
-  fm_roll_handled "$state" "$up_state" "$up_id" "$FM_ROLL_SINCE" "$minutes" \
-    | fm_roll_section 'notes and replies handled' 15
+  {
+    {
+      fm_roll_card_answers "$state" "$FM_ROLL_SINCE" "$minutes"
+      printf '%s\n' "$closed" | awk -F'\t' '$1 == "C" { print $3 }'
+    } | fm_roll_list 'captain calls answered (not those that released a task still open: their records carry no time)' 10 \
+      'bin/fm-tasks-axi.sh list --state done, and state/ask-records'
 
-  fm_roll_commits "$FM_ROLL_SINCE" "$home" "$work"
+    if [ -n "$backend" ] && [ "$backend" != markdown ]; then
+      fm_roll_line "  work items closed: not read (the backlog backend is $backend; check bin/fm-tasks-axi.sh list --state done)"
+    else
+      printf '%s\n' "$closed" | awk -F'\t' '$1 == "D" { print $3 }' \
+        | fm_roll_list "work items closed (by date, so some closed on $day may predate the last roll)" 20 \
+          'bin/fm-tasks-axi.sh list --state done'
+    fi
+
+    if [ "${#logs[@]}" -gt 0 ]; then
+      fm_roll_status_events "$FM_ROLL_SINCE" "${logs[@]}"
+    fi | fm_roll_list 'done and resolved status events' 20 'your status logs'
+
+    fm_roll_handled "$state" "$up_state" "$up_id" "$FM_ROLL_SINCE" "$minutes" \
+      | fm_roll_list 'notes and replies handled (of those that arrived since)' 15 \
+        'the handled records under state/inbox and your supervisor inbox'
+
+    fm_roll_commits "$FM_ROLL_SINCE" "$home" "$work" | fm_roll_list commits 0 'git log in each repository'
+  } | fm_roll_fit "$((max - ${#head} - 1))"
 }
 
 # "F|H|Q<TAB>item" for each open backlog item: in flight, held for the captain,
@@ -449,18 +493,36 @@ fm_roll_open_records() {  # <data-dir>
 }
 
 # The open records and knowledge destinations a /stow pass would look up.
-fm_roll_stow_block() {  # <home> <data> <config>
+fm_roll_stow_block() {  # <max-bytes> <home> <data> <config>
   # The heading stays out of the path filter, which would read /stow as a path.
-  echo 'for your /stow pass (already gathered; do not look these up again):'
-  fm_roll_stow_lines "$@" | fm_roll_live_paths | fm_roll_bounded "$FM_ROLL_STOW_MAX_BYTES"
+  local head='for your /stow pass (already gathered; do not look up again what is printed here):'
+  echo "$head"
+  fm_roll_stow_lines "$(($1 - ${#head} - 1))" "$2" "$3" "$4" | fm_roll_live_paths
 }
 
-fm_roll_stow_lines() {  # <home> <data> <config>
-  local home=$1 data=$2 config=$3 records file present tiers=''
+fm_roll_stow_lines() {  # <max-bytes> <home> <data> <config>
+  local max=$1 home=$2 data=$3 config=$4 records fixed backend
+  fixed=$(fm_roll_stow_fixed "$home" "$data" "$config")
+  printf '%s\n' "$fixed"
+  backend=$(fm_tasks_axi_backend_resolve "${data%/*}" 2>/dev/null) || backend=markdown
+  if [ -n "$backend" ] && [ "$backend" != markdown ]; then
+    printf '  open work records: not read (the backlog backend is %s; check bin/fm-tasks-axi.sh list)\n' "$backend"
+    return 0
+  fi
   records=$(fm_roll_open_records "$data")
-  printf '%s\n' "$records" | awk -F'\t' '$1 == "F" { print $2 }' | fm_roll_section 'open work, in flight' 15
-  printf '%s\n' "$records" | awk -F'\t' '$1 == "H" { print $2 }' | fm_roll_section 'held for the captain' 15
-  printf '%s\n' "$records" | awk -F'\t' '$1 == "Q" { print $2 }' | fm_roll_section 'queued, not held' 8
+  {
+    printf '%s\n' "$records" | awk -F'\t' '$1 == "F" { print $2 }' \
+      | fm_roll_list 'open work, in flight' 15 'bin/fm-tasks-axi.sh list --state in_flight'
+    printf '%s\n' "$records" | awk -F'\t' '$1 == "H" { print $2 }' \
+      | fm_roll_list 'held for the captain' 15 'bin/fm-tasks-axi.sh list --state held'
+    printf '%s\n' "$records" | awk -F'\t' '$1 == "Q" { print $2 }' \
+      | fm_roll_list 'queued, not held' 8 'bin/fm-tasks-axi.sh list --state queued'
+  } | fm_roll_fit "$((max - $(printf '%s\n' "$fixed" | wc -c)))"
+}
+
+# Where durable knowledge goes, and the startup memory budget report.
+fm_roll_stow_fixed() {  # <home> <data> <config>
+  local home=$1 data=$2 config=$3 file present tiers=''
   echo '  where durable knowledge goes (AGENTS.md section 6):'
   for file in captain.md captain-shared.md learnings.md; do
     present=absent
@@ -476,8 +538,25 @@ fm_roll_stow_lines() {  # <home> <data> <config>
   echo '    a backlog item note (bin/fm-tasks-axi.sh show <id> --full, then update <id> --body-file): task-scoped notes'
   echo '    data/<task>/report.md: investigation findings'
   echo '    a project'"'"'s AGENTS.md: human edits only, so propose one as a captain-held item'
-  printf '    declared memory tiers: %s\n' "${tiers:+a Memory layering section in $tiers - read it first}${tiers:-none declared}"
+  [ -z "$tiers" ] || tiers="a Memory layering section in $tiers - read it first"
+  printf '    declared memory tiers: %s\n' "${tiers:-none declared}"
   echo '  startup memory budget report (run before any write):'
   FM_HOME="$home" FM_DATA_OVERRIDE="$data" FM_CONFIG_OVERRIDE="$config" \
     bash "$FM_ROLL_DONE_LIB_DIR/fm-startup-memory-budget.sh" report 2>&1 | awk '{ print "    " $0 }'
+}
+
+# Both blocks, sized to what the <used> bytes of facts before them leave: the
+# /stow block up to half of it, and the done block the rest. Each keeps a floor,
+# so a session whose other facts are already long still gets both.
+fm_roll_home_blocks() {  # <used> <home> <home-state> <data> <config> <work> <up-state> <up-id>
+  local room=$((FM_ROLL_FACTS_MAX_BYTES - $1)) max stow
+  max=$((room / 2))
+  [ "$max" -ge "$FM_ROLL_STOW_MIN_BYTES" ] || max=$FM_ROLL_STOW_MIN_BYTES
+  [ "$max" -le "$FM_ROLL_STOW_MAX_BYTES" ] || max=$FM_ROLL_STOW_MAX_BYTES
+  stow=$(fm_roll_stow_block "$max" "$2" "$4" "$5")
+  max=$((room - $(printf '%s\n' "$stow" | wc -c)))
+  [ "$max" -ge "$FM_ROLL_DONE_MIN_BYTES" ] || max=$FM_ROLL_DONE_MIN_BYTES
+  [ "$max" -le "$FM_ROLL_DONE_MAX_BYTES" ] || max=$FM_ROLL_DONE_MAX_BYTES
+  fm_roll_done_block "$max" "$2" "$3" "$4" "$6" "$7" "$8"
+  printf '%s\n' "$stow"
 }

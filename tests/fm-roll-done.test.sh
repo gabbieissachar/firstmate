@@ -12,7 +12,10 @@
 #   3. a main session and a leader rolling itself get the blocks from their own
 #      request, a leader since the roll its parent recorded;
 #   4. the second mate's, main session's and leader's requests each name the
-#      block and the whole /stow and never the lean case.
+#      block and the whole /stow and never the lean case;
+#   5. a busy home's facts still fit one tool result, with the knowledge
+#      destinations and budget report whole and each shortened list saying how
+#      to see the rest.
 # Nothing here reaches a real session: the main session is a stand-in process in
 # a temporary home, and Herdr is a stub that answers reads only.
 set -u
@@ -78,6 +81,34 @@ seed_records() {  # <home>
 
   Captain decision:
   Call it amber
+- [x] moot1 - Drop the old plan (done $TODAY)
+  Resolution recorded by fm-captain-hold.
+  Decision digest: def
+  Resolution mode: reconciled
+
+  Reconciliation evidence:
+  The plan shipped without us
+- [x] forge1 - Merge the parser (merged $TODAY)
+  Resolution recorded by fm-captain-hold.
+  Decision digest: ghi
+  Resolution mode: forge-closed
+
+  Reconciliation evidence:
+  The merge request was merged
+- [x] twice - Choose the colour (done $TODAY)
+  Resolution recorded by fm-captain-hold.
+  Decision digest: jkl
+  Resolution mode: answered
+
+  Captain decision:
+  Blue after all
+
+  Resolution recorded by fm-captain-hold.
+  Decision digest: mno
+  Resolution mode: released
+
+  Captain decision:
+  Wait a week
 - [x] fresh - Fixed the flake (merged $TODAY)
 - [x] stale - Old finished thing (done 2001-01-01)
 BACKLOG
@@ -173,6 +204,12 @@ test_a_mate_with_a_previous_roll() {
   assert_contains "$out" "done since the last roll (since $(iso "$SINCE"), when your last roll began; its note: $MATE/data/handoffs/prev.md):" \
     "since must be the start of the newest roll that happened"
   assert_contains "$out" "call1: Call it amber (answered)" "a resolved captain hold must be listed"
+  assert_contains "$out" "captain calls answered (not those that released a task still open" "the list must say what it leaves out"
+  assert_contains "$out" "moot1 - Drop the old plan" "a call closed on evidence is still closed work"
+  assert_not_contains "$out" "The plan shipped without us" "reconciliation evidence is not the captain's answer"
+  assert_not_contains "$out" "The merge request was merged" "a pull request event is not the captain's answer"
+  assert_contains "$out" "twice: Blue after all (answered)" "the newest record, written first, is the one that stands"
+  assert_not_contains "$out" "Wait a week" "an older record must not replace the newest one"
   assert_contains "$out" "Z1=yes: Release card - Ship on Friday?" "a card answered since must be listed"
   assert_not_contains "$out" "too-early" "a card answered before the roll must not be listed"
   assert_contains "$out" "fresh - Fixed the flake (merged $TODAY)" "a closed item must be listed"
@@ -191,12 +228,12 @@ test_a_mate_with_a_previous_roll() {
   assert_contains "$out" "message from your supervisor, handled: Please check the flake" "a handled steer must be listed"
   assert_not_contains "$out" "handled: Context rollover" "the rollover request is not a handled message"
   assert_contains "$out" "task1 answered your request: report the parser" "a resolved reply must be listed"
-  assert_contains "$out" "projects/alpha, landed on local main (1):" "what landed since must be counted"
+  assert_contains "$out" "projects/alpha, landed on local main (1, from any source):" "what landed since must be counted"
   assert_contains "$out" "alpha: old commit landed after the roll" "a landing of an older commit must be listed"
   assert_not_contains "$out" "alpha: before the roll" "an earlier landing must not be listed"
   assert_contains "$out" "fm/open (1 not on main, newest: " "a branch with newer commits must be listed"
 
-  assert_contains "$out" "for your /stow pass (already gathered; do not look these up again):" "the stow block must be printed"
+  assert_contains "$out" "for your /stow pass (already gathered; do not look up again what is printed here):" "the stow block must be printed"
   assert_contains "$out" "flying - Ship the flying fix" "open work must be listed"
   assert_contains "$out" "held1 - Pick the plan" "a captain-held item must be listed"
   assert_contains "$out" "later - Tidy the notes" "a queued item must be listed"
@@ -218,7 +255,7 @@ test_without_a_previous_roll() {
     "a first roll must say there is no previous one"
   assert_contains "$out" "inside the window" "an event inside the window must be listed"
   assert_not_contains "$out" "outside the window" "an event before the window must not be listed"
-  assert_contains "$out" "captain calls answered: none" "an empty list must say none"
+  assert_contains "$out" "captain calls answered (not those that released a task still open: their records carry no time): none" "an empty list must say none"
   assert_contains "$out" "work items closed (by date, so some closed on " "the closed list names its date rule"
   assert_contains "$out" "commits: none" "no commit must be said"
   assert_contains "$out" "note case: full (" "a quiet mate still writes the full note"
@@ -238,6 +275,60 @@ test_a_crewmate_is_unchanged() {
   assert_not_contains "$out" "done since the last roll" "a crewmate gets no done block"
   assert_not_contains "$out" "for your /stow pass" "a crewmate gets no stow block"
   pass "facts: a crewmate gets neither block"
+}
+
+# A home with far more of everything than fits, and a long first part.
+seed_busy_home() {  # <home> <state>
+  local home=$1 i long
+  long='with a title long enough that a whole list of these items cannot fit in the space the block has'
+  seed_records "$home"
+  {
+    printf '# Backlog\n\n## In flight\n'
+    for i in $(seq 1 40); do printf -- '- [ ] flight%s - Ship fix %s, %s (since %s)\n' "$i" "$i" "$long" "$TODAY"; done
+    printf '## Queued\n'
+    for i in $(seq 1 40); do
+      printf -- '- [ ] ask%s - Pick plan %s, %s (since %s) (hold: captain call) (hold-kind: captain)\n' "$i" "$i" "$long" "$TODAY"
+    done
+    for i in $(seq 1 30); do printf -- '- [ ] wait%s - Tidy %s, %s (since %s)\n' "$i" "$i" "$long" "$TODAY"; done
+    printf '## Done\n'
+    for i in $(seq 1 40); do printf -- '- [x] shut%s - Closed %s, %s (done %s)\n' "$i" "$i" "$long" "$TODAY"; done
+  } > "$home/data/backlog.md"
+  # Long task lines, open decisions, and uncommitted paths make the facts before
+  # the two blocks nearly fill a result by themselves.
+  for i in $(seq 1 30); do
+    printf 'done [at=%s]: event %s %s %s\nneeds-decision [key=pick%s]: choose %s %s\n' \
+      "$((SINCE + 100 + i))" "$i" "$long" "$long" "$i" "$long" "$long" > "$home/state/busy$i.status"
+    fm_write_meta "$home/state/busy$i.meta" kind=ship "worktree=$home" harness=claude
+  done
+  for i in $(seq 1 45); do : > "$home/uncommitted-$i-$(printf '%0200d' 0)"; done
+}
+
+test_a_busy_home_fits_one_result() {
+  local out size list
+  mate_case busy
+  seed_busy_home "$MATE"
+  printf 'Memory layering\n' > "$MATE/data/captain.md"
+  out=$(mate_facts) || fail "facts failed"$'\n'"$out"
+  size=$(printf '%s\n' "$out" | wc -c)
+  [ "$size" -le 29000 ] || fail "the facts must fit one tool result, got $((size)) bytes"$'\n'"$out"
+  [ "$(printf '%s\n' "$out" | sed -n '1,/^done since the last roll/p' | wc -c)" -ge 18000 ] \
+    || fail "fixture: the facts before the blocks must be long enough to squeeze them"
+  assert_contains "$out" "working copy: $MATE" "the first part must still be printed"
+  assert_contains "$out" "data/learnings.md (absent)" "the knowledge destinations must never be cut"
+  printf '%s\n' "$out" | grep -qx '    declared memory tiers: a Memory layering section in data/captain.md - read it first' \
+    || fail "a declared memory tier must never be cut"$'\n'"$out"
+  assert_contains "$out" "budget_status=" "the budget report must never be cut"
+  for list in in_flight held queued 'done'; do
+    assert_contains "$out" " more: bin/fm-tasks-axi.sh list --state $list" "a shortened list must say how to see the $list rest"
+  done
+  for list in 'open work, in flight:' 'held for the captain:' 'queued, not held:' 'commits:'; do
+    assert_contains "$out" "  $list" "every list must keep its title"
+  done
+  assert_contains "$out" "flight1 - Ship fix 1," "a shortened open list must still show its first items"
+  assert_contains "$out" "ask1 - Pick plan 1," "a shortened captain list must still show its first items"
+  assert_contains "$out" "alpha: old commit landed after the roll" "what landed must not be crowded out"
+  assert_contains "$out" "Z1=yes: Release card" "the captain's answer must not be crowded out"
+  pass "facts: a busy home's blocks share one result and say what they left out"
 }
 
 # --- a main session and a leader rolling itself ---------------------------------
@@ -373,6 +464,7 @@ test_a_leader_rolling_itself() {
 
 test_a_mate_with_a_previous_roll
 test_without_a_previous_roll
+test_a_busy_home_fits_one_result
 test_a_crewmate_is_unchanged
 test_the_mate_request
 test_a_main_session

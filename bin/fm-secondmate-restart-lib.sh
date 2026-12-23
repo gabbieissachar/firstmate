@@ -50,7 +50,7 @@ FM_SECONDMATE_PERSIST_REQUEST='Firstmate was updated and I am about to restart y
 # secondmates and no record holds those instructions yet. The user-level
 # handoff skill is not agent-invocable (disable-model-invocation), so the
 # pointer document's contract is spelled out here as prose. The mate reads the
-# facts in one call (bin/fm-roll-facts.sh, which names the lean or full case)
+# facts in one call (bin/fm-roll-facts.sh, which names the full case)
 # and finishes in one call (bin/fm-roll-finish.sh, which sends its done line),
 # because every model call of a session being rolled re-reads its whole
 # conversation. A blocked answer is the mate's way to stop the restart;
@@ -91,7 +91,7 @@ fm_roll_facts_text() {
 }
 
 fm_roll_stow_text() {
-  printf '%s' "Run the whole /stow skill: every pass, not only its open-record persistence. Count everything the captain told you directly in this conversation - instructions, preferences, decisions, and corrections - as conversation-only knowledge that must be persisted to its durable home. The facts already give what was done, your open records, where knowledge goes and the budget report to read before writing: do not look those up again, read the memory files it needs in one turn, and stow the knowledge that is not yet in a file."
+  printf '%s' "Run the whole /stow skill: every pass, not only its open-record persistence. Count everything the captain told you directly in this conversation - instructions, preferences, decisions, and corrections - as conversation-only knowledge that must be persisted to its durable home. The facts already give what was done, your open records, where knowledge goes and the budget report to read before writing: do not look up again what is printed (a shortened list says how to see the rest), read the memory files it needs in one turn, and stow the knowledge that is not yet in a file."
 }
 
 fm_roll_document_text() {
