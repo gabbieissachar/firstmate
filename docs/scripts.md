@@ -35,6 +35,8 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-roll-facts.sh`       | One result with everything a rollover note needs, and whether the note is the lean or the full case |
 | `fm-roll-finish.sh`      | Check a rollover note, acknowledge its request, and give the session's ready answer in one call |
 | `fm-roll-request-lib.sh` | Find the open rollover request that names a note, and build the commands a request names |
+| `fm-rollover-coverage.sh` | Read-only report of every home's own session: supervision loop, size reading, typed-line reach, live switch, last roll, and one coverage verdict each; stamps `state/rollover/coverage.json` |
+| `fm-rollover-coverage-lib.sh` | Single owner of whether anything would wake a home's session, and of the one-line warning that its supervision loop is off |
 | `fm-on.sh`               | Execute one tracked Firstmate command in a configured remote secondmate home, using its job worker except for the doctor bootstrap |
 | `fm-remote-job-lib.sh`   | Shared bounded remote job queue, worker readiness, LaunchAgent contract, and filesystem-composed PATH |
 | `fm-remote-job-worker.sh` | Long-lived remote queue worker for tracked `fm-*.sh` commands in the account runtime |

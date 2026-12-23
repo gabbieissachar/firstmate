@@ -1909,6 +1909,20 @@ A value that could not be counted reads `-`, and a held or unanswered roll whose
 `bin/fm-roll-payback.sh` reads those records and each successor's session log, writes one line per restarted roll to `state/rollover/payback.jsonl`, and prints a table with totals; its header owns the fields and what `paid_back` means.
 It changes nothing else, and nothing runs it on its own.
 
+### Which homes are covered
+
+`bin/fm-rollover.sh report` lists the sessions that are over their threshold, and says nothing about a home whose size cannot be read or whose session nothing would wake.
+`bin/fm-rollover-coverage.sh` prints one row per home, the main home and every leader home, and writes nothing but its own stamp.
+Each row has the running session, the supervision loop, the rollover registration, the size reading and its source, the idle time and cache state, the live switch, the last roll, and whether a line could be typed into its tab.
+The verdict is `covered`, `deaf`, `unreachable`, `unreadable`, or `not-a-session`, with what to do for each home that is not covered; the script's header owns the fields and which verdict wins.
+A fresh heartbeat alone never counts for a Claude session: its loop is on only while one of its own Stop hooks holds an open claim, and a session working right now reads `mid-turn` until it is idle.
+While a home's away or quiet daemon flag (`state/.afk`) is set, that daemon and a fresh heartbeat decide instead.
+A home with nothing under way arms no loop, so its idle session reads `deaf`, and the row says that this is by design.
+Every run stamps the same report to the main home's `state/rollover/coverage.json`.
+A timer job passes `--timer`, and `--check-stamp` then exits 1 once that job's last run is older than `FM_COVERAGE_STALE_SECS` (900), so a stopped timer shows.
+No timer job exists yet.
+`fm_coverage_loop_off_line` in `bin/fm-rollover-coverage-lib.sh` prints `this home's supervision loop is off: <reason>` for another script to show; nothing calls it yet.
+
 ### The cache clock
 
 The verdict that `bin/fm-rollover.sh check <id>` prints, the lines a pass logs, the line a roll writes when it sends its request, and the roll's audit record (`cache=`, `cache_age=`) say how long ago the session's last turn was and whether its prompt cache is warm.
