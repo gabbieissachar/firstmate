@@ -1774,11 +1774,13 @@ A worker that answered ready but is not restarted gets one message calling the r
 Each model call a session makes to write its note re-reads the whole conversation.
 Every request therefore asks for three things in as few turns as possible: one command for the facts, the note, and one command to finish, with independent commands and checks in the same turn.
 `bin/fm-roll-facts.sh <note>` prints what the note needs in one result: the git state, the status log tail, open decisions, unread messages and captain notes, open pending replies, the background tasks and cron jobs of the session's last gauge Stop record, and which of two cases the note is.
-The lean case is a clean working copy with nothing running and no open decision or reply, so the facts are already on disk and the note carries only the reasoning, the next step, and anything surprising.
+The lean case is a clean working copy with nothing running and no open decision or reply, so the note leaves out only what git, the status log, or the report already shows, and keeps everything that exists only in the conversation.
 Otherwise the note is the full case, and it also says what each uncommitted change, running job, open decision and pending reply is for.
 The script's header owns that rule.
+The facts also acknowledge the request, which is how the roll knows the session has read it and starts `FM_ROLLOVER_ANSWER_WAIT`.
 The case changes what the session writes, not what the gate requires, and the headings are the same in both.
-`bin/fm-roll-finish.sh <note>` runs the gate's checks on the note and, only when they pass, acknowledges the request and gives the session's ready answer.
+`bin/fm-roll-finish.sh <note>` runs the gate's checks on the note and, only when they pass, gives the session's ready answer.
+Once the roll has stopped waiting, both commands say so and give no answer, so a session that comes late carries on with its work instead of stopping for a restart that is not coming.
 The successor's checks and score (below) do not depend on either command.
 A second mate and a session cleared in place are also asked to run the whole `/stow`, so they use more calls than a crewmate or scout.
 
@@ -1820,7 +1822,7 @@ A task still running when that session answers ends with the restart, because th
 A worker's request also asks for each cron job or scheduled wake-up, which ends with the restart too.
 The primary, and a leader rolling its own session, are cleared in place, and `/clear` leaves their background tasks and cron jobs running.
 Their request asks them to stop nothing and to list each one still running as `not needed: survives the clear - <what it is for>`.
-The successor is told to start those entries again: a second mate's or the primary's session-start digest says so on its first line, and a worker's note opens that list with a line telling it to.
+The successor is told to start again each entry that gives a command, and to leave a `not needed` one as it is: a second mate's or the primary's session-start digest says so on its first line, and a worker's note opens that list with a line telling it to start them.
 The count is recorded with the attempt as the request goes out, or as unknown when there was none.
 After the answer the gate needs a count from a gauge Stop record written since the answer, so a stale record cannot pass, and it does not need 0.
 It needs the heading with at least as many non-empty entries as that record counts as still running, and as the gauge counted when the request went out.

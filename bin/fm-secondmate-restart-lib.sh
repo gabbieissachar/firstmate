@@ -60,12 +60,12 @@ FM_SECONDMATE_PERSIST_REQUEST='Firstmate was updated and I am about to restart y
 # when the request goes out (fm-secondmate-restart.sh reads it from
 # FM_ROLLOVER_BG); the mate is asked to stop those it can and to list how to
 # start each again.
-fm_secondmate_rollover_request() {  # <handoff-path> [<dirty-paths>] [<background-tasks>]
-  local handoff=$1 dirty=${2:-} bg=${3:-} named finish
-  finish=$(fm_roll_command fm-roll-finish.sh "$handoff")
+fm_secondmate_rollover_request() {  # <handoff-path> [<dirty-paths>] [<background-tasks>] [<inbox>]
+  local handoff=$1 dirty=${2:-} bg=${3:-} inbox=${4:-} named finish
+  finish=$(fm_roll_command fm-roll-finish.sh "$handoff" ${inbox:+"FM_TASK_INBOX=$inbox"})
   printf '%s\n' "Context rollover: your session has passed its context threshold, so I am about to restart your agent to save tokens. The restart drops this conversation and keeps every durable record. Before that, do these in order. Every model call now re-reads your whole conversation, so use as few as you can: put independent commands and checks in the same turn."
-  printf '%s\n' "1. Run this once: $(fm_roll_command fm-roll-facts.sh "$handoff")"
-  printf '%s\n' "   $(fm_roll_facts_text)"
+  printf '%s\n' "1. Run this once: $(fm_roll_command fm-roll-facts.sh "$handoff" ${inbox:+"FM_TASK_INBOX=$inbox"})"
+  printf '%s\n' "   It acknowledges this message, so do not do that yourself. $(fm_roll_facts_text)"
   printf '%s\n' "2. Run the whole /stow skill: every pass, not only its open-record persistence. Count everything the captain told you directly in this conversation - instructions, preferences, decisions, and corrections - as conversation-only knowledge that must be persisted to its durable home."
   printf '%s\n' "3. Write a short pointer document for your successor at $handoff: the next step; every item that existed only in this conversation, including each direct captain instruction, with where you persisted it; pointers to the records and files that hold your state; the skills your successor should load first; any recurring loop or scheduled job you run, so your successor can start it again; and nothing sensitive - no secrets, credentials, tokens, or personal data."
   printf '%s\n' "   $(fm_roll_document_cases_text)"
@@ -76,7 +76,8 @@ fm_secondmate_rollover_request() {  # <handoff-path> [<dirty-paths>] [<backgroun
   printf '%s\n' "   $(fm_rollover_restart_list_text "that document" "$bg")"
   printf '%s\n' "4. Stop the background tasks and monitors you can stop without losing work (any still running when you reply ends with the restart, so it must be on the restart list)."
   printf '%s\n' "5. Finish with this command, in the same turn as writing the document and after it: $finish"
-  printf '%s\n' "   It checks the document, acknowledges this message, and sends your done line on your parent channel, so do neither yourself. If you deliberately left something out, say what and why in quotes as a second argument. If it refuses, it says what is wrong and changes nothing: fix that and run it again. If something you hold cannot be persisted, do not run it: reply on your parent channel with a blocked line naming it instead, and I will not restart you. Start no new work after replying."
+  printf '%s\n' "   It checks the document and sends your done line on your parent channel, so do not send that yourself. If you deliberately left something out, say what and why in quotes as a second argument. If it refuses, it says why and changes nothing: do what it says. If something you hold cannot be persisted, do not run it: reply on your parent channel with a blocked line naming it instead, and I will not restart you. Start no new work after replying."
+  printf '%s\n' "   If a command cannot run at all (your permission mode refuses it), do its part by hand: check what it would print or check yourself, and reply done on your parent channel yourself, naming the document."
 }
 
 # What a request says the facts command prints (bin/fm-roll-facts.sh owns the
@@ -115,7 +116,7 @@ fm_rollover_restart_list_text() {  # <where> [<background-tasks>]
 
 fm_rollover_running_list_text() {  # <where> [<background-tasks>]
   local where=$1
-  printf '%s' "Stop no background task, monitor or cron job: they keep running through the clear. Under a heading \"## Restart list\" in $where, list every one still running, one entry per line, as \"not needed: survives the clear - <what it is for>\". $(fm_rollover_restart_count_text "${2:-}")"
+  printf '%s' "Stop no background task, monitor or cron job: they keep running through the clear. Under a heading \"## Restart list\" in $where, list every one still running, those started since your last turn ended included, one entry per line, as \"not needed: survives the clear - <what it is for>\". $(fm_rollover_restart_count_text "${2:-}")"
 }
 
 fm_rollover_restart_count_text() {  # [<background-tasks>]

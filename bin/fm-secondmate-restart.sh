@@ -360,7 +360,11 @@ while [ "$i" -lt "${#IDS[@]}" ]; do
       i=$((i + 1))
       continue
     fi
-    request=$(fm_secondmate_rollover_request "$ROLLOVER_HANDOFF" "$(printf '%s\n' "$dirty" | cut -c4-)" "${FM_ROLLOVER_BG:-}")
+    # The request's commands carry the mate's steering inbox, which finds the
+    # request again in a session that lacks FM_TASK_INBOX.
+    # shellcheck source=bin/fm-task-inbox-lib.sh
+    inbox=$(. "$SCRIPT_DIR/fm-task-inbox-lib.sh" && fm_task_inbox_dir "$STATE" "$id")
+    request=$(fm_secondmate_rollover_request "$ROLLOVER_HANDOFF" "$(printf '%s\n' "$dirty" | cut -c4-)" "${FM_ROLLOVER_BG:-}" "$inbox")
   fi
   if ! corr=$(fm_pending_reply_create "$FM_HOME" "$STATE" "$id" "$request"); then
     REASON[i]="its answer about the open work cannot be tracked, so a clean reload could not be proven"

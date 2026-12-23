@@ -824,7 +824,7 @@ test_digest_first_line_names_pending_handoff() {
   printf '# Handoff\n' > "$doc"
   first=$(env -u CLAUDECODE -u PI_CODING_AGENT -u FM_PI_HARNESS -u GROK_AGENT \
     FM_HOME="$home" PATH="$dir/fakebin:$PATH" "$ROOT/bin/fm-session-start.sh" 2>/dev/null | sed -n '1p')
-  assert_equals "PENDING HANDOFF: read $doc first - the pointer document your previous session wrote before this context rollover. If it has a \"## Restart list\" heading, start every entry under it again now." \
+  assert_equals "PENDING HANDOFF: read $doc first - the pointer document your previous session wrote before this context rollover. If it has a \"## Restart list\" heading, start again now each entry under it that gives a command; an entry marked \"not needed\" stays as it is." \
     "$first" "the digest's first line must name the pending pointer document and the restart list"
   pass "the session-start digest's first line names the pending pointer document"
 }

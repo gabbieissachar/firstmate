@@ -143,13 +143,22 @@ answer_inbox() {
         case "$mode" in
           decline) printf 'working [%s] [at=%s]: not ready for the context rollover: mid-edit\n' "$corr" "$(date +%s)" >> "$status" ;;
           blocked) printf 'blocked [%s] [at=%s]: cannot write down the review thread\n' "$corr" "$(date +%s)" >> "$status" ;;
+          facts)
+            # Reads the request with its facts command, writes the note, and
+            # finishes too late: the test runs the finish command afterwards.
+            write_good_note "$note" "$corr"
+            printf '%s\n' "$body" > "$D/request.txt"
+            facts=$(printf '%s\n' "$body" | sed -n 's/^1\. Run this once: //p')
+            bash -c "$facts" > "$D/facts.out" 2>&1
+            continue
+            ;;
           finish)
             # Only what the request says: write the note, then run its finish
             # command, which acknowledges the request and answers. The turn's
             # Stop hook then records.
             write_good_note "$note" "$corr"
             finish=$(printf '%s\n' "$body" | sed -n 's/^5\. Finish with this command[^:]*: //p')
-            FM_TASK_INBOX=$(cat "$D/answer-inbox") bash -c "$finish" > "$D/finish.out" 2>&1
+            bash -c "$finish" > "$D/finish.out" 2>&1
             cur=$(cat "$D/cur-sid" 2>/dev/null || echo old-w-1)
             printf '{"v":1,"source":"stop","session_id":"%s","cwd":"%s","input_tokens":400000,"background_tasks":0,"ts":%s}\n' \
               "$cur" "$(cat "$D/cwd")" "$(date +%s)" > "$(cat "$D/ctx-dir")/$cur.stop.json"
@@ -901,6 +910,26 @@ test_live_roll_through_the_finish_command() {
   assert_present "$dir/home/state/$id.inbox/handled/001.msg" "the request must be acknowledged"
   assert_contains "$(cat "$dir/home/data/$id/brief.md")" "rerun the focused fixture." "the note must reach the successor"
   pass "a worker that runs the request's finish command is restarted on its note"
+}
+
+test_a_finish_after_the_roll_gave_up_is_refused() {
+  local dir id finish out rc audit
+  dir=$(new_case finish-late)
+  id=$(cat "$dir/id")
+  printf 'facts' > "$dir/fake/answer-mode"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  FM_TEST_ANSWER_WAIT=1 rollover "$dir" roll "$id" >/dev/null
+  audit=$(cat "$dir/home/state/rollover/audit.log")
+  assert_contains "$audit" "outcome=unanswered" \
+    "reading the facts must count as reading the request: $(cat "$dir/fake/facts.out" 2>/dev/null)"
+  assert_present "$dir/fake/withdrawn" "a worker that read the request must be told it is withdrawn"
+  finish=$(sed -n 's/^5\. Finish with this command[^:]*: //p' "$dir/fake/request.txt")
+  out=$(env -u FM_HOME bash -c "$finish" 2>&1); rc=$?
+  expect_code 1 "$rc" "a finish after the roll gave up must be refused"$'\n'"$out"
+  assert_contains "$out" "no roll waits for this note any more" "the refusal must say why"
+  # A worker that never answered may have no status log at all.
+  ! grep -qs "ready for the context rollover" "$dir/home/state/$id.status" || fail "no ready line may be appended"
+  pass "a worker that finishes after the roll gave up is told so, and does not stop for a restart"
 }
 
 test_a_busy_worker_is_asked_but_an_unknown_or_dead_one_is_not() {
@@ -1863,6 +1892,7 @@ test_gate_lets_running_tasks_ride_on_the_list_and_needs_a_fresh_record
 test_a_worker_with_no_stop_record_is_asked_and_the_gate_reads_the_count_after_its_answer
 test_live_roll_relaunches_with_the_note
 test_live_roll_through_the_finish_command
+test_a_finish_after_the_roll_gave_up_is_refused
 test_a_busy_worker_is_asked_but_an_unknown_or_dead_one_is_not
 test_the_restart_still_waits_for_a_trusted_idle_after_the_answer
 test_a_busy_worker_gets_its_answer_wait_from_the_moment_it_reads

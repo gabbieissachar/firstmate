@@ -8,12 +8,13 @@
 # <left-out> is a second mate's only: what it deliberately left out, and why,
 # which goes on its done line.
 #
-# It checks first and changes nothing when the document would be refused. The
-# checks are the gate's own, run where the gate lives: bin/fm-rollover.sh
+# It checks first and changes nothing when no roll waits for the request any
+# more (bin/fm-roll-request-lib.sh) or when the document would be refused. The
+# document checks are the gate's own, run where the gate lives: bin/fm-rollover.sh
 # note-check for a worker or a second mate, and bin/fm-primary-control.sh
 # note-check for this home's own session. Then:
-#   - a worker: acknowledges the request in $FM_TASK_INBOX
-#     (bin/fm-task-inbox-ack.sh) and appends
+#   - a worker: acknowledges the request in $FM_TASK_INBOX when
+#     bin/fm-roll-facts.sh has not already, and appends
 #     `paused [corr=<id>] [at=<epoch>]: ready for the context rollover; note at <note>`
 #     to its status log, with the fleet ledger record and watcher doorbell its
 #     own status appends make;
@@ -54,6 +55,8 @@ refuse() {
 fm_roll_find "$NOTE" || refuse "$FM_ROLL_ERROR"
 [ -z "$LEFT" ] || [ "$FM_ROLL_KIND" = secondmate ] \
   || refuse "only a second mate passes what it left out; put it in the note instead"
+fm_roll_waiting "$FM_ROLL_STATE" "${FM_ROLL_ID:-.primary}" "$NOTE" \
+  || refuse "$(fm_roll_gone_text "$FM_ROLL_KIND") Nothing was changed; do not run this again."
 
 if [ "$FM_ROLL_KIND" = primary ]; then
   out=$("$SCRIPT_DIR/fm-primary-control.sh" note-check --corr "$FM_ROLL_CORR" --handoff "$NOTE" 2>&1) || refuse "$out"
@@ -65,12 +68,7 @@ out=$(FM_HOME="${FM_ROLL_STATE%/*}" FM_STATE_OVERRIDE="$FM_ROLL_STATE" \
   "$SCRIPT_DIR/fm-rollover.sh" note-check "$FM_ROLL_ID" "$NOTE" 2>&1) || refuse "$out"
 
 # Acknowledge first, so the answer never stands beside an unread request.
-for rec in "${FM_TASK_INBOX%/}"/*.msg; do
-  [ -f "$rec" ] || continue
-  grep -qF -- 'Context rollover: your session has passed' "$rec" || continue
-  grep -qF -- "$NOTE" "$rec" || continue
-  "$SCRIPT_DIR/fm-task-inbox-ack.sh" "${rec##*/}" || refuse "the request ${rec##*/} could not be acknowledged"
-done
+fm_roll_ack "$NOTE" || refuse "the request could not be acknowledged"
 
 ready="ready for the context rollover; note at $NOTE"
 if [ "$FM_ROLL_KIND" = secondmate ]; then

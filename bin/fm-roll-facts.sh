@@ -6,7 +6,10 @@
 # Usage: fm-roll-facts.sh <note>
 # <note> is the path the rollover request names for the note or pointer
 # document; bin/fm-roll-request-lib.sh owns how the request is found from it.
-# Read-only.
+# It makes one change: it acknowledges that request in the steering inbox, which
+# is how the roll knows the session has read it and starts its wait for the
+# answer. It prints no facts when no roll waits for the request any more, so
+# the session does not write a note nobody will use.
 #
 # Prints the git state of the session's working copy (a worker's worktree, a
 # second mate's home, or the registered worktree of this home's own session),
@@ -25,7 +28,8 @@
 # parked on purpose, does not count. An unread message does not change the
 # case: it stays in its inbox for the successor.
 #
-# Exit codes: 0 printed; 1 no rollover request names <note>; 2 usage.
+# Exit codes: 0 printed; 1 no rollover request names <note>, or no roll waits
+# for it any more; 2 usage.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,7 +48,8 @@ NOTE=$1
 if [ -n "${FM_HOME:-}" ]; then
   STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 else
-  STATE="${FM_STATE_OVERRIDE:-${FM_TASK_INBOX%/*}}"
+  STATE=${FM_TASK_INBOX:-}
+  STATE=${FM_STATE_OVERRIDE:-${STATE%/*}}
 fi
 [ -d "$STATE" ] || { echo "error: no state directory to read (set FM_HOME)" >&2; exit 1; }
 
@@ -59,6 +64,9 @@ fi
 
 fm_roll_find "$NOTE" || { echo "error: $FM_ROLL_ERROR" >&2; exit 1; }
 KIND=$FM_ROLL_KIND CORR=$FM_ROLL_CORR
+fm_roll_ack "$NOTE" || echo 'note: the request could not be acknowledged' >&2
+fm_roll_waiting "$FM_ROLL_STATE" "${FM_ROLL_ID:-.primary}" "$NOTE" \
+  || { echo "stop: $(fm_roll_gone_text "$KIND")" >&2; exit 1; }
 
 # The inbox this session is steered through, and the task it is in the home that
 # supervises it (none for a primary).
@@ -240,7 +248,7 @@ if [ -n "$SID" ] && [ -f "$REC" ]; then
     ''|*[!0-9]*) AGE=unknown ;;
     *) AGE="$(( $(date +%s) - STOP_TS ))s ago" ;;
   esac
-  printf 'background tasks (as your last turn ended, %s): %s\n' "$AGE" "${BG:-unknown}"
+  printf 'background tasks (as your last turn ended, %s; newer ones and newer cron jobs are not shown): %s\n' "$AGE" "${BG:-unknown}"
   jq -r '
     def text: if type == "string" then gsub("\\s+"; " ") else "" end;
     (.background_task_list // [])[]

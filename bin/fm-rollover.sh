@@ -1656,8 +1656,19 @@ EOF
 # saying why. A second mate's ready answer is done and <document> its pointer
 # document; a worker's is paused and <document> its note. <asked> is when the
 # request went out, which a scout's report must postdate.
+# 0, with the reason, when the scout's report was not written since <asked-epoch>.
+report_fault() {  # <id> <asked-epoch>
+  local report="$DATA/$1/report.md" mtime
+  mtime=$(fm_path_mtime "$report" 2>/dev/null) || mtime=0
+  if [ ! -f "$report" ] || [ -L "$report" ] || [ ! -s "$report" ] || [ "${mtime:-0}" -lt "$2" ]; then
+    printf 'its report at %s was not written since the request, so its findings would stay only in the conversation' "$report"
+    return 0
+  fi
+  return 1
+}
+
 gate_once() {  # <id> <corr> <document> <asked-epoch>
-  local id=$1 corr=$2 doc=$3 asked=$4 answer verb ready='done' paper='pointer document' where=home path report mtime req_bg listed fault
+  local id=$1 corr=$2 doc=$3 asked=$4 answer verb ready='done' paper='pointer document' where=home path req_bg listed fault
   RV_FAULT=''
   if [ "$RV_KIND" != secondmate ]; then
     ready=paused paper=note where=worktree
@@ -1705,12 +1716,8 @@ gate_once() {  # <id> <corr> <document> <asked-epoch>
       RV_DETAIL="it wrote another status line after its answer, so it did not stop for the restart"; return 1
     fi
   fi
-  if [ "$RV_KIND" = scout ]; then
-    report="$DATA/$id/report.md"
-    mtime=$(fm_path_mtime "$report" 2>/dev/null) || mtime=0
-    if [ ! -f "$report" ] || [ -L "$report" ] || [ ! -s "$report" ] || [ "${mtime:-0}" -lt "$asked" ]; then
-      RV_DETAIL="its report at $report was not written since the request, so its findings would stay only in the conversation"; return 1
-    fi
+  if [ "$RV_KIND" = scout ] && fault=$(report_fault "$id" "$asked"); then
+    RV_DETAIL=$fault; return 1
   fi
   # A session that had background tasks when asked owes a restart list: as many
   # entries as the gauge counted. Structural only; no entry is matched to a task.
@@ -1765,7 +1772,7 @@ cmd_gate() {  # <id> --corr <corr> --handoff <path>
 # uncommitted paths for a second mate, and the restart-list count for both.
 # Prints why the document would be refused and exits 1; prints nothing when not.
 cmd_note_check() {  # <id> <document>
-  local id=${1:-} doc=${2:-} kind home dirty path fault req_bg listed
+  local id=${1:-} doc=${2:-} kind home dirty path fault req_bg listed asked
   [ "$#" -eq 2 ] || { echo "error: note-check needs a task id and the document" >&2; exit 2; }
   case "$id" in ''|*[!A-Za-z0-9._-]*) echo "error: note-check needs a task id" >&2; exit 2 ;; esac
   [ -f "$STATE/$id.meta" ] || { echo "there is no task record for $id in $STATE"; exit 1; }
@@ -1775,14 +1782,19 @@ cmd_note_check() {  # <id> <document>
   fi
   if [ "$kind" = secondmate ]; then
     home=$(fm_meta_get "$STATE/$id.meta" home)
-    if ! dirty=$(git -C "$home" status --porcelain 2>/dev/null | cut -c4-); then
+    if ! dirty=$(git -C "$home" status --porcelain 2>/dev/null); then
       echo "the home's uncommitted changes cannot be read"; exit 1
     fi
-    if path=$(unnamed_path "$doc" "$dirty"); then
+    if path=$(unnamed_path "$doc" "$(printf '%s\n' "$dirty" | cut -c4-)"); then
       echo "the document does not name the uncommitted path $path"; exit 1
     fi
   elif fault=$(note_shape_fault "$doc"); then
     echo "the note $fault"; exit 1
+  fi
+  if [ "$kind" = scout ]; then
+    asked=$(sed -n '2p' "$RDIR/$id.waiting" 2>/dev/null)
+    case "$asked" in ''|*[!0-9]*) asked=0 ;; esac
+    if fault=$(report_fault "$id" "$asked"); then echo "$fault"; exit 1; fi
   fi
   req_bg=$(request_bg "$id") || { echo "the request-time background-task record is unreadable"; exit 1; }
   case "$req_bg" in -) req_bg=0 ;; esac
@@ -1828,18 +1840,18 @@ verify_request() {  # <verify-path>
 # but written from scratch), or first (there is no previous rollover note).
 # <brief> is the worker's instructions file, where the previous note is the last
 # block between the markers.
-worker_request() {  # <kind> <corr> <note> <report> [<dirty-paths>] [<bg>] [<mode>] [<brief>]
-  local kind=$1 corr=$2 note=$3 report=$4 dirty=${5:-} bg=${6:-} mode=${7:-first} brief=${8:-} named h heads=''
+worker_request() {  # <kind> <corr> <note> <report> [<dirty-paths>] [<bg>] [<mode>] [<brief>] [<inbox>]
+  local kind=$1 corr=$2 note=$3 report=$4 dirty=${5:-} bg=${6:-} mode=${7:-first} brief=${8:-} inbox=${9:-} named h heads=''
   for h in "${NOTE_HEADINGS[@]}"; do heads="${heads:+$heads, }\"## $h\""; done
   printf '%s\n' "$FM_TASK_INBOX_ROLLOVER_HEAD, so firstmate will restart you to save tokens. The restart keeps your local copy, every commit, and every uncommitted change, and drops this conversation: your successor starts from your instructions, a facts block that firstmate reads at restart time and adds above your note, and the note you write now. Finish the step you are on without starting another, then do these in order. Every model call now re-reads your whole conversation, so use as few as you can: put independent commands and checks in the same turn."
-  printf '%s\n' "1. Run this once: $(fm_roll_command fm-roll-facts.sh "$note")"
-  printf '%s\n' "   It prints in one result what your note needs - your local copy's git state, your status log, open decisions, unread messages, pending replies, background tasks and cron jobs - and which note case applies, lean or full. Do not check any of those one by one."
+  printf '%s\n' "1. Run this once: $(fm_roll_command fm-roll-facts.sh "$note" ${inbox:+"FM_TASK_INBOX=$inbox"})"
+  printf '%s\n' "   It acknowledges this message, so do not do that yourself, and prints in one result what your note needs - your local copy's git state, your status log, open decisions, unread messages, pending replies, background tasks and cron jobs - and which note case applies, lean or full. Do not check any of those one by one."
   printf '%s\n' "2. Write down everything that exists only in this conversation. Commit finished work on your branch where your instructions allow it (do not push for this), and put the rest - decisions and why, what you tried that failed, and every instruction firstmate or the captain gave you directly in this conversation - into the note below."
   if [ "$kind" = scout ]; then
     printf '%s\n' "   Also write everything you have found so far into your report at $report, marking what is still unfinished; you will not be restarted until that report is written."
   fi
   printf '%s\n' "3. Write the note for your successor at $note, at most $NOTE_MAX bytes (aim for $NOTE_TARGET). One title line, \"# Hand-off: <task id>, <short title>\", then exactly these headings in this order, each with at least one line (write none under a heading that has nothing): $heads. After them come \"## Restart list\" and \"## Uncommitted changes\", only where the lines below ask for them."
-  printf '%s\n' "   Lean case: what code can read is already on disk, so the note carries only your reasoning, the next step, anything surprising, and every ask or instruction you hold only in this conversation. Keep every heading, write none under each that has nothing of that kind, and aim for under $NOTE_LEAN_TARGET bytes. Full case: fill every heading as described next."
+  printf '%s\n' "   Lean case: nothing is uncommitted, running or open, so leave out only what git, your status log or your report already shows. Everything that exists only in this conversation stays: asks and instructions, your reasoning, what you tried that failed, exact ids, what you did not check, the next step, and anything surprising. Keep every heading, write none under each that then has nothing, and aim for under $NOTE_LEAN_TARGET bytes. Full case: fill every heading as described next."
   printf '%s\n' "   \"## Pending asks\": every ask, decision, or instruction still open, one line each - what it is, who gave it, and the captain's exact words when they are his - including everything firstmate or the captain told you only in this conversation. \"## Done\": each finished item as one line, done: <what> | evidence: <path or commit>. \"## In progress\": the step you are on, each half-done item and what it needs, and what you tried that failed and why. \"## Next\": numbered, at most 6, item 1 runnable now, commands copied exactly. \"## Constraints\": the rules and decisions that still bind you, one line each, citing the entry in data/learnings.md or data/captain.md when there is one and stating the rule in full when there is not. \"## Exact ids\": the ids, paths, hashes, commands, and URLs your successor needs verbatim that the facts block does not hold. \"## Unverified\": what you believe but did not check, each with the one command that checks it, or none."
   printf '%s\n' "   Do not write the branch head, the ahead and behind counts, task status, or steering inbox state: firstmate reads those from the repository and your status log at restart time and puts them above your note. Never write a line that is only $NOTE_BEGIN or $NOTE_END, and never copy the \"Facts at roll time\" block or the paragraph above it: firstmate writes those at every restart. Nothing sensitive - no secrets, credentials, tokens, or personal data."
   case "$mode" in
@@ -1858,11 +1870,12 @@ worker_request() {  # <kind> <corr> <note> <report> [<dirty-paths>] [<bg>] [<mod
     named=$(printf '%s\n' "$dirty" | sed '/^$/d' | paste -sd ',' - | sed 's/,/, /g')
     printf '%s\n' "   Your local copy has uncommitted changes ($named). Firstmate lists their paths for your successor in the facts block, so do not copy the paths. Under a heading \"## Uncommitted changes\" in that note, say why they stay uncommitted and what each group of them is for."
   fi
-  printf '%s\n' "   $(fm_rollover_restart_list_text "that note" "$bg") A cron job or scheduled wake-up ends with the restart too, so list each one the facts name. Put the line \"Start each entry below again first, then continue.\" directly above that heading, since your successor reads this note as part of its instructions."
+  printf '%s\n' "   $(fm_rollover_restart_list_text "that note" "$bg") A cron job or scheduled wake-up ends with the restart too, so list each one the facts name and each one you made since your last turn ended, which they cannot show. Put the line \"Start each entry below again first, then continue.\" directly above that heading, since your successor reads this note as part of its instructions."
   printf '%s\n' "4. A run you started and are waiting on (tests, a build, a validation) is part of the step you are on: let it finish and read its result first. Then stop the background tasks and monitors you can stop without losing work (any still running when you answer ends with the restart, so it must be on your restart list)."
-  printf '%s\n' "5. Finish with this command, in the same turn as writing the note and after it: $(fm_roll_command fm-roll-finish.sh "$note")"
-  printf '%s\n' "   It checks the note, acknowledges this message, and appends your ready answer to your status log (paused [corr=$corr] [at=<epoch>]: ready for the context rollover; note at $note), so do neither yourself. If it refuses, it says what is wrong and changes nothing: fix that and run it again. Then end your turn without starting new work."
-  printf '%s\n' "Never answer with done: on your status log that means your task is finished. If you cannot stop safely now - mid-change, a validation run under way, or something you cannot write down - do not run the finish command: acknowledge this message the usual way, append working [corr=$corr] [at=<epoch>]: not ready for the context rollover: <why>, and carry on; firstmate asks again later."
+  printf '%s\n' "5. Finish with this command, in the same turn as writing the note and after it: $(fm_roll_command fm-roll-finish.sh "$note" ${inbox:+"FM_TASK_INBOX=$inbox"})"
+  printf '%s\n' "   It checks the note and appends your ready answer to your status log (paused [corr=$corr] [at=<epoch>]: ready for the context rollover; note at $note), so do not write that line yourself. If it refuses, it says why and changes nothing: do what it says. Then end your turn without starting new work."
+  printf '%s\n' "   If a command cannot run at all (your permission mode refuses it), do its part by hand: check your git state and status log yourself, acknowledge this message the usual way, and append that ready line yourself."
+  printf '%s\n' "Never answer with done: on your status log that means your task is finished. If you cannot stop safely now - mid-change, a validation run under way, or something you cannot write down - do not run the finish command: acknowledge this message the usual way if step 1 has not, append working [corr=$corr] [at=<epoch>]: not ready for the context rollover: <why>, and carry on; firstmate asks again later."
 }
 
 # A worker that answered paused stopped for a restart that is not coming; tell
@@ -1891,12 +1904,26 @@ request_unread() {  # <id> <corr>
   return 1
 }
 
+# The record bin/fm-roll-finish.sh reads to see that this roll still waits
+# (bin/fm-roll-request-lib.sh owns it). <id> is .primary for this home's own
+# session.
+ROLL_WAITING=''
+roll_wait_begin() {  # <id> <note> <asked-epoch>
+  ROLL_WAITING=$1
+  fm_roll_wait_begin "$STATE" "$1" "$2" "$3"
+}
+roll_wait_end() {
+  [ -z "$ROLL_WAITING" ] || fm_roll_wait_end "$STATE" "$ROLL_WAITING"
+  ROLL_WAITING=''
+}
+
 # Take back a request the roll will not follow through on. A request the worker
 # has not read is moved to handled/, so its doorbell finds nothing to act on; one
 # it has read (or read just now) gets one message that calls it off and says how
 # to undo what the request had it stop.
 withdraw_request() {  # <id> <corr> <reason>
   local rec handled
+  roll_wait_end
   if rec=$(request_unread "$1" "$2"); then
     handled=$(fm_task_inbox_handled_dir "$STATE" "$1")
     if mkdir -p "$handled" && mv -f "$rec" "$handled/${rec##*/}" 2>/dev/null; then
@@ -2207,6 +2234,7 @@ roll_mate() {  # <id>
     exit 1
   fi
   ROLL_START=$(now)
+  roll_wait_begin "$id" "$ROLL_DOC" "$ROLL_START" || { rlog "$id" "roll not started: its waiting record is unwritable"; exit 1; }
   rlog "$id" "roll started at ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID, $RV_CACHE_TEXT): asking for its pointer document at $ROLL_DOC and the whole stow"
   out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_ROLLOVER_BG="$RV_BG" \
     "$SCRIPT_DIR/fm-secondmate-restart.sh" --rollover "$ROLL_DOC" "$id" 2>&1)
@@ -2241,8 +2269,10 @@ roll_worker() {  # <id>
   ROLL_NOTE_MODE=$(note_mode "$id")
   record_attempt "$id" "$RV_BG" || { rlog "$id" "roll not started: its attempt ledger is unwritable"; exit 1; }
   ROLL_START=$(now)
+  roll_wait_begin "$id" "$ROLL_DOC" "$ROLL_START" || { rlog "$id" "roll not started: its waiting record is unwritable"; exit 1; }
   rlog "$id" "roll started at ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens, session $RV_SID, $(bg_text "$RV_BG") background tasks, $RV_CACHE_TEXT): asking for everything written down and its $ROLL_NOTE_MODE note at $ROLL_DOC"
-  request=$(worker_request "$RV_KIND" "$corr" "$ROLL_DOC" "$DATA/$id/report.md" "$RV_DIRTY" "$RV_BG" "$ROLL_NOTE_MODE" "$DATA/$id/brief.md")
+  request=$(worker_request "$RV_KIND" "$corr" "$ROLL_DOC" "$DATA/$id/report.md" "$RV_DIRTY" "$RV_BG" "$ROLL_NOTE_MODE" "$DATA/$id/brief.md" \
+    "$(fm_task_inbox_dir "$STATE" "$id")")
   if ! out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-send.sh" "$id" "$request" 2>&1); then
     ROLL_OUTCOME=held ROLL_DETAIL="the request could not be delivered: $(first_line "$out")"
     return
@@ -2341,7 +2371,7 @@ cmd_roll() {  # <id>|--primary
   [ "$id" != --primary ] || cmd_roll_primary
   case "$id" in ''|*[!A-Za-z0-9._-]*) echo "error: roll needs a task id" >&2; exit 2 ;; esac
   roll_lock_take || { rlog "$id" "roll not started: another roll in this home is under way"; exit 0; }
-  trap roll_lock_release EXIT
+  trap 'roll_wait_end; roll_lock_release' EXIT
   if off_switch; then rlog "$id" "roll not started: config/rollover-off is present"; exit 0; fi
   conf_load || { rlog "$id" "roll not started: $CONF_ERR"; exit 1; }
   judge_scope "$id" || { rlog "$id" "roll not started: $RV_DETAIL"; exit 0; }
@@ -2355,6 +2385,7 @@ cmd_roll() {  # <id>|--primary
   else
     roll_worker "$id"
   fi
+  roll_wait_end
   case "$ROLL_OUTCOME" in
     restarted)
       if [ "$VERIFY" = pass ]; then
@@ -2449,7 +2480,7 @@ cmd_roll_primary() {
   local id=primary hdir stamp handoff marker tmp start corr wake out rc verb outcome detail reason
   local old_sid pct tokens window regpid deadline new_tokens cache cache_age
   roll_lock_take || { rlog "$id" "roll not started: another roll in this home is under way"; exit 0; }
-  trap roll_lock_release EXIT
+  trap 'roll_wait_end; roll_lock_release' EXIT
   if off_switch; then rlog "$id" "roll not started: config/rollover-off is present"; exit 0; fi
   if primary_off; then rlog "$id" "roll not started: config/rollover-primary-off is present"; exit 0; fi
   conf_load || { rlog "$id" "roll not started: $CONF_ERR"; exit 1; }
@@ -2485,6 +2516,11 @@ cmd_roll_primary() {
     exit 1
   fi
   start=$(now)
+  if ! roll_wait_begin .primary "$handoff" "$start"; then
+    rm -f "$marker"
+    rlog "$id" "roll not started: its waiting record is unwritable"
+    exit 1
+  fi
   if ! wake=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
     "$PCTL" request --corr "$corr" --handoff "$handoff" --percent "$pct" 2>&1); then
     rm -f "$marker"
@@ -2514,7 +2550,9 @@ cmd_roll_primary() {
     fi
     sleep "$POLL"
   done
-  if [ -z "$outcome" ]; then
+  if [ -n "$outcome" ]; then
+    roll_wait_end
+  else
     rlog "$id" "answered done; waiting for the five compaction checks and a quiet pane before the clear"
     deadline=$(( $(now) + IDLE_WAIT ))
     while :; do

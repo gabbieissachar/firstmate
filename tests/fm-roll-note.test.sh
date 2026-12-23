@@ -9,11 +9,14 @@
 #   1. facts: a clean session with nothing running and nothing open is the lean
 #      case; uncommitted work, a background task, a cron job, an open decision,
 #      an open pending reply, or no Stop record makes it full, and each is
-#      listed. A parked captain hold and an unread message do not.
+#      listed. A parked captain hold and an unread message do not. Reading the
+#      facts acknowledges the request.
 #   2. finish: a note the gate would refuse changes nothing; a note it accepts
 #      acknowledges the request and appends the ready answer in one call, on
-#      the worker's status log or the second mate's parent channel.
-#   3. The second mate's request names both commands and both note cases, and
+#      the worker's status log or the second mate's parent channel. A scout
+#      with no report written since the request is refused.
+#   3. Once no roll waits for the request, neither command acts on it.
+#   4. The second mate's request names both commands and both note cases, and
 #      the in-place restart list asks to stop nothing.
 set -u
 
@@ -33,7 +36,8 @@ CORR=0123456789abcdef
 SID=roll-note-session
 
 # new_case <name> <kind>: a supervising home holding one task, t1, of <kind>,
-# whose steering inbox holds one rollover request naming NOTE. A worker's
+# whose steering inbox holds one rollover request naming NOTE, with a roll
+# waiting for it. A worker's
 # working copy is a clean git worktree one commit ahead of main; a second
 # mate's is its seeded home. Sets DIR, HOME_DIR, STATE, WORK, and NOTE.
 new_case() {
@@ -59,6 +63,12 @@ new_case() {
   fi
   printf 'working [at=1]: started\n' > "$STATE/t1.status"
   send_message "Context rollover: your session has passed its context threshold, so write the note for your successor at $NOTE, then stop. corr=$CORR"
+  roll_waits 1
+}
+
+roll_waits() {  # <asked-epoch>
+  bash -c '. "$1/bin/fm-roll-request-lib.sh"; fm_roll_wait_begin "$2" t1 "$3" "$4"' \
+    _ "$ROOT" "$STATE" "$NOTE" "$1" || fail "fixture: could not record the waiting roll"
 }
 
 send_message() {  # <text>
@@ -131,7 +141,8 @@ test_facts_lean_for_a_quiet_clean_worker() {
   assert_contains "$out" "002.msg: Please also check the other branch." "an unread message is listed"
   assert_not_contains "$out" "001.msg" "the rollover request itself is not an unread message"
   assert_contains "$out" "background tasks (as your last turn ended" "facts must say how old the counts are"
-  assert_equals 2 "$(unread_count)" "facts must change nothing"
+  assert_present "$STATE/t1.inbox/handled/001.msg" "reading the facts must acknowledge the request"
+  assert_equals 1 "$(unread_count)" "facts must leave every other message unread"
   pass "facts: a clean, quiet worker is the lean case"
 }
 
@@ -226,6 +237,48 @@ test_finish_without_a_request_does_nothing() {
   pass "finish: a note no request names is refused"
 }
 
+test_a_scout_without_its_report_is_refused() {
+  local out rc
+  new_case scout scout
+  good_note
+  roll_waits "$(date +%s)"
+  printf 'old findings\n' > "$HOME_DIR/data/t1/report.md"
+  touch -t 202001010000 "$HOME_DIR/data/t1/report.md"
+  out=$(as_session "$FINISH" "$NOTE"); rc=$?
+  expect_code 1 "$rc" "a report older than the request must be refused"$'\n'"$out"
+  assert_contains "$out" "report.md was not written since the request" "the refusal must name the report"
+  printf 'findings\n' > "$HOME_DIR/data/t1/report.md"
+  out=$(as_session "$FINISH" "$NOTE") || fail "finish failed with a fresh report"$'\n'"$out"
+  pass "finish: a scout is refused until its report is written"
+}
+
+test_a_request_no_roll_waits_for_is_not_acted_on() {
+  local out rc before
+  new_case gone ship
+  good_note
+  before=$(cat "$STATE/t1.status")
+  bash -c '. "$1/bin/fm-roll-request-lib.sh"; fm_roll_wait_end "$2" t1' _ "$ROOT" "$STATE"
+  out=$(as_session "$FACTS" "$NOTE"); rc=$?
+  expect_code 1 "$rc" "facts must stop a session whose roll is gone"$'\n'"$out"
+  assert_contains "$out" "no roll waits for this note any more" "facts must say the roll is gone"
+  assert_not_contains "$out" "note case:" "facts must not invite a note nobody will use"
+  assert_equals 0 "$(unread_count)" "a late request is still acknowledged, so it stops ringing"
+  out=$(as_session "$FINISH" "$NOTE"); rc=$?
+  expect_code 1 "$rc" "finish must refuse a roll that is gone"$'\n'"$out"
+  assert_contains "$out" "Nothing was changed; do not run this again." "the refusal must end the attempt"
+  assert_not_contains "$out" "parent channel" "a worker has no parent channel to tell"
+  assert_equals "$before" "$(cat "$STATE/t1.status")" "no ready line may be appended"
+
+  new_case gone-mate secondmate
+  printf '# Handoff\n\nNext step: keep watching.\n' > "$NOTE"
+  bash -c '. "$1/bin/fm-roll-request-lib.sh"; fm_roll_wait_end "$2" t1' _ "$ROOT" "$STATE"
+  out=$(as_session "$FINISH" "$NOTE"); rc=$?
+  expect_code 1 "$rc" "finish must refuse a mate whose roll is gone"$'\n'"$out"
+  assert_contains "$out" "Tell your parent channel" "a mate still owes its parent a line"
+  assert_no_grep "done [corr=$CORR]" "$STATE/t1.status" "no done line may be sent"
+  pass "a request no roll waits for gets no note and no ready answer"
+}
+
 test_mate_and_in_place_request_text() {
   local text running
   text=$(bash -c '. "$1/bin/fm-secondmate-restart-lib.sh"; fm_secondmate_rollover_request /m/data/handoffs/n.md "" 2' _ "$ROOT")
@@ -235,6 +288,11 @@ test_mate_and_in_place_request_text() {
   assert_contains "$text" "Full case: " "the full shape must be described"
   assert_contains "$text" "put independent commands and checks in the same turn" "the mate must be asked to batch"
   assert_contains "$text" "Stop the background tasks and monitors you can stop" "a restarted mate still stops its tasks"
+  text=$(bash -c '. "$1/bin/fm-secondmate-restart-lib.sh"; fm_secondmate_rollover_request /m/data/handoffs/n.md "" 0 /s/t1.inbox' _ "$ROOT")
+  assert_contains "$text" "Run this once: FM_TASK_INBOX='/s/t1.inbox' '$ROOT/bin/fm-roll-facts.sh'" \
+    "the facts command must carry the inbox that finds the request"
+  assert_contains "$text" "FM_TASK_INBOX='/s/t1.inbox' '$ROOT/bin/fm-roll-finish.sh'" \
+    "the finish command must carry it too"
   running=$(bash -c '. "$1/bin/fm-secondmate-restart-lib.sh"; fm_rollover_running_list_text "that document" 2' _ "$ROOT")
   assert_contains "$running" "Stop no background task, monitor or cron job" "an in-place roll must stop nothing"
   assert_contains "$running" "not needed: survives the clear - <what it is for>" "each running job must say what it is for"
@@ -248,4 +306,6 @@ test_finish_refuses_a_note_the_gate_would_refuse
 test_finish_acknowledges_and_answers_for_a_worker
 test_finish_answers_on_the_parent_channel_for_a_mate
 test_finish_without_a_request_does_nothing
+test_a_scout_without_its_report_is_refused
+test_a_request_no_roll_waits_for_is_not_acted_on
 test_mate_and_in_place_request_text

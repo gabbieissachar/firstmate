@@ -582,8 +582,8 @@ gate_checks() {  # <corr> <handoff>
     no wait "no gauge Stop record since its answer, so its background-task count is not current"
     return 1
   fi
-  # A task still running ends with the clear, so each one needs a restart-list
-  # entry (the count is the Stop record's, read at the turn that answered).
+  # Each task still running needs a restart-list entry (the count is the Stop
+  # record's, read at the turn that answered).
   bg=$(gauge_field background_tasks)
   if [ "$bg" -gt 0 ]; then
     have=$(fm_rollover_restart_list_entries "$2")
@@ -743,7 +743,8 @@ cmd_request() {
     printf '%s\n' "   $(fm_rollover_running_list_text "that document" "$bg")"
     printf '%s\n' "4. Answer or explicitly park every open decision."
     printf '%s\n' "5. Finish with this command, in the same turn as writing the document and after it: $(fm_roll_command fm-roll-finish.sh "$HANDOFF" "FM_HOME=$FM_HOME")"
-    printf '%s\n' "   It checks the document and records your done answer. If it refuses, it says what is wrong and records nothing: fix that and run it again."
+    printf '%s\n' "   It checks the document and records your done answer. If it refuses, it says why and records nothing: do what it says."
+    printf '%s\n' "   If a command cannot run at all (your permission mode refuses it), do its part by hand: check what it would print or check yourself, and in place of step 5 run FM_HOME=$(shell_quote "$FM_HOME") $(shell_quote "$FM_ROOT/bin/fm-primary-control.sh") answer $CORR done."
     printf '%s\n' "   If something you hold cannot be persisted, run FM_HOME=$(shell_quote "$FM_HOME") $(shell_quote "$FM_ROOT/bin/fm-primary-control.sh") answer $CORR blocked \"<what and why>\" instead, and the clear will not happen. Acknowledge this wake as usual, start no new work after answering, and end your turn."
   } > "$RDIR/primary-request.md" || die "cannot write the request text"
   printf 'rollover primary request %s: your context passed its rollover threshold - before anything else, read %s and follow it; firstmate types /clear into this pane only after your answer\n' \

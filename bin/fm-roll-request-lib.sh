@@ -12,6 +12,11 @@
 #     that supervises the session, when one of its records, read or not, is a
 #     rollover request naming the path.
 #
+# A roll that waits for a note records the note's path, and when it asked, in
+# state/rollover/<id>.waiting (<id> is .primary for this home's own session),
+# and removes the record when it stops waiting. A request with no such record
+# was withdrawn or is finished, and neither script acts on it.
+#
 # Functions only, with no side effect when sourced. fm_roll_find and
 # fm_roll_base_ref need fm_meta_get (bin/fm-backend.sh) from the caller.
 
@@ -87,6 +92,39 @@ fm_roll_find() {  # <note>
     '') FM_ROLL_KIND=ship ;;
     *) FM_ROLL_ERROR="a task of kind '$FM_ROLL_KIND' is not rolled"; return 1 ;;
   esac
+}
+
+fm_roll_wait_begin() {  # <state-dir> <id> <note> <asked-epoch>
+  mkdir -p "$1/rollover" && printf '%s\n%s\n' "$3" "$4" > "$1/rollover/$2.waiting"
+}
+
+fm_roll_wait_end() {  # <state-dir> <id>
+  rm -f "$1/rollover/$2.waiting"
+}
+
+# 0 when a roll waits for <note>.
+fm_roll_waiting() {  # <state-dir> <id> <note>
+  [ "$(sed -n '1p' "$1/rollover/$2.waiting" 2>/dev/null)" = "$3" ]
+}
+
+# What a session is told when fm_roll_find found its request and no roll waits.
+fm_roll_gone_text() {  # <kind>
+  printf 'no roll waits for this note any more (it was withdrawn, or it ended), so do not write the note, the ready line or a done answer for it. Carry on with your work, and start again anything you stopped for the restart.'
+  [ "$1" != secondmate ] || printf ' Tell your parent channel in one line that the request arrived too late.'
+}
+
+# Acknowledges the unread rollover request that names <note> in the steering
+# inbox, which is how the roll knows the session has read it. This home's own
+# session has no inbox record for its request.
+fm_roll_ack() {  # <note>
+  local rec inbox=${FM_TASK_INBOX:-}
+  [ -n "$inbox" ] || return 0
+  for rec in "${inbox%/}"/*.msg; do
+    [ -f "$rec" ] || continue
+    grep -qF -- 'Context rollover: your session has passed' "$rec" || continue
+    grep -qF -- "$1" "$rec" || continue
+    "$FM_ROLL_LIB_DIR/fm-task-inbox-ack.sh" "${rec##*/}" || return 1
+  done
 }
 
 # The first of <worktree>'s candidate base refs that resolves: its recorded base

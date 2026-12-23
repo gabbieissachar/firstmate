@@ -15,8 +15,8 @@
 #      background task runs after its answer, without the live switch (dry-run),
 #      and under either off switch. Before a request, status allows a known
 #      background-task count and refuses an unknown one; the request asks the
-#      primary to stop its tasks and list each under "## Restart list", and the
-#      gate needs a list with as many entries as the count at the request.
+#      primary to stop nothing and list each task under "## Restart list", and
+#      the gate needs a list with as many entries as the count at the request.
 #   3. The governor charter's compaction checks hold the clear: a blocked
 #      answer, a missing pointer document, a pointer that does not resolve, an
 #      unnamed uncommitted path, a crewmate under way, and an open decision
@@ -365,7 +365,7 @@ test_restart_list_holds_the_clear() {
   HANDOFF="$DIR/handoffs/firstmate-rollover-restart.md"
   out=$(pc "$DIR" request --corr "$CORR" --handoff "$HANDOFF" --percent 40) || fail "fixture: request failed"$'\n'"$out"
   assert_grep "bg=2" "$DIR/home/state/rollover/.primary.request" "the request must record the background-task count"
-  assert_grep 'Under a heading "## Restart list" in that document, list every one still running, one entry per line, as "not needed: survives the clear - <what it is for>".' \
+  assert_grep 'Under a heading "## Restart list" in that document, list every one still running, those started since your last turn ended included, one entry per line, as "not needed: survives the clear - <what it is for>".' \
     "$DIR/home/state/rollover/primary-request.md" "the request must ask for the restart list"
   assert_grep "Your context gauge shows 2 running, so list at least 2 entries." "$DIR/home/state/rollover/primary-request.md" \
     "the request must name the count"
@@ -385,9 +385,9 @@ test_restart_list_holds_the_clear() {
   pass "a primary that had background tasks owes a restart list with at least that many entries"
 }
 
-# A task still running when the primary answers ends with the clear, so the gate
-# lets it through when the restart list has an entry for it, whatever the count
-# was when the request went out.
+# A task still running when the primary answers needs its restart-list entry: the
+# gate lets it through when the list has one, whatever the count was when the
+# request went out.
 test_a_running_task_rides_on_the_restart_list() {
   local out
   new_case ride
@@ -669,7 +669,7 @@ test_digest_names_the_primary_pointer_document() {
   printf '%s\nsession=%s\n' "$doc" "$SID" > "$home/state/.pending-handoff"
   first=$(env -u CLAUDECODE -u PI_CODING_AGENT -u FM_PI_HARNESS -u GROK_AGENT \
     FM_HOME="$home" PATH="$dir/fakebin:$PATH" "$ROOT/bin/fm-session-start.sh" 2>/dev/null | sed -n '1p')
-  assert_equals "PENDING HANDOFF: read $doc first - the pointer document your previous session wrote before this context rollover. If it has a \"## Restart list\" heading, start every entry under it again now." \
+  assert_equals "PENDING HANDOFF: read $doc first - the pointer document your previous session wrote before this context rollover. If it has a \"## Restart list\" heading, start again now each entry under it that gives a command; an entry marked \"not needed\" stays as it is." \
     "$first" "the successor's first digest line must name the primary's pointer document"
   pass "the session-start digest's first line names the primary's pointer document"
 }
@@ -691,7 +691,7 @@ test_a_leaders_digest_names_the_pointer_document() {
   printf '%s\nsession=%s\n' "$doc" "$SID" > "$home/state/.pending-handoff"
   first=$(env -u CLAUDECODE -u PI_CODING_AGENT -u FM_PI_HARNESS -u GROK_AGENT \
     FM_HOME="$home" PATH="$dir/fakebin:$PATH" "$ROOT/bin/fm-session-start.sh" 2>/dev/null | sed -n '1p')
-  assert_equals "PENDING HANDOFF: read $doc first - the pointer document your previous session wrote before this context rollover. If it has a \"## Restart list\" heading, start every entry under it again now." \
+  assert_equals "PENDING HANDOFF: read $doc first - the pointer document your previous session wrote before this context rollover. If it has a \"## Restart list\" heading, start again now each entry under it that gives a command; an entry marked \"not needed\" stays as it is." \
     "$first" "a leader's successor must get its pointer document as the first digest line"
   jq -e '(.hooks.SessionStart | all(has("matcher") | not))
     and ([.hooks.SessionStart[].hooks[].command | select(test("fm-sessionstart-run.sh"))] | length == 1)' "$ROOT/.claude/settings.json" >/dev/null \
