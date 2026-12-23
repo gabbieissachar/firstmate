@@ -47,11 +47,16 @@ fm_roll_route_of() {  # <harness> <backend>
   esac
 }
 
+# Every library loaded here is a lint root of its own, so each source below is an
+# analysis boundary.
 _fm_roll_load() {
-  command -v fm_ring_idle_wake >/dev/null 2>&1 \
-    || . "$_FM_ROLL_ROUTE_DIR/fm-ring-idle-lib.sh" || return 1
-  command -v fm_secondmate_parent_record_parse >/dev/null 2>&1 \
-    || . "$_FM_ROLL_ROUTE_DIR/fm-secondmate-parent-lib.sh"
+  if ! command -v fm_ring_idle_wake >/dev/null 2>&1; then
+    # shellcheck source=/dev/null
+    . "$_FM_ROLL_ROUTE_DIR/fm-ring-idle-lib.sh" || return 1
+  fi
+  command -v fm_secondmate_parent_record_parse >/dev/null 2>&1 && return 0
+  # shellcheck source=/dev/null
+  . "$_FM_ROLL_ROUTE_DIR/fm-secondmate-parent-lib.sh"
 }
 
 # The record that says where <home>'s session runs: its primary registration,
@@ -71,12 +76,16 @@ _fm_roll_record() {  # <ring|find> <home> <state>
 # ordinary message does not end.
 _fm_roll_home_away() {  # <state>
   (
+    # shellcheck source=/dev/null
     . "$_FM_ROLL_ROUTE_DIR/fm-afk-contract.sh"
     fm_afk_contract_away_present "$1"
   ) >/dev/null 2>&1 && return 0
   [ -e "$1/.afk" ] || return 1
   [ "$(
-    command -v fm_afk_mode >/dev/null 2>&1 || . "$_FM_ROLL_ROUTE_DIR/fm-wake-lib.sh"
+    if ! command -v fm_afk_mode >/dev/null 2>&1; then
+      # shellcheck source=/dev/null
+      . "$_FM_ROLL_ROUTE_DIR/fm-wake-lib.sh"
+    fi
     fm_afk_mode "$1"
   )" = away ]
 }

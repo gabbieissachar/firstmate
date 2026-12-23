@@ -780,6 +780,7 @@ test_a_skipped_line_leaves_the_queued_request() {
   local status
   live_roll_case ring-skipped
   # The proof's other answers, from a stub in its place.
+  # shellcheck disable=SC2034,SC2329 # Exported: the roll's own process calls it and reads these.
   fm_ring_idle_wake() {
     FM_RING_IDLE_STATUS=$STUB_RING FM_RING_IDLE_REASON="stubbed $STUB_RING" FM_RING_IDLE_LOCATED=1
     return 1
