@@ -456,7 +456,7 @@ check_quiet() {  # [any-count]
   case "$bg" in
     ''|*[!0-9]*)
       if [ "${1:-}" = any-count ]; then
-        no wait "its background-task count is unknown (its gauge has no Stop record)"
+        no wait "its background-task count is unknown (its gauge has no current Stop record)"
       else
         no wait "its background-task count is unknown (its gauge Stop record carries none)"
       fi

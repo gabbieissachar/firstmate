@@ -20,15 +20,16 @@
 #             background_tasks and session_crons counts from the input, with
 #             what each of those is (below), and replaces
 #             <state-dir>/ctx/<session>.stop.json. Prints nothing.
-# session     prints one JSON object for one session from its two records
-#             alone, resolved by the report rule below: session_id, source,
-#             percent, window, window_inferred, input_tokens, ts,
-#             background_tasks, stop_ts (the Stop record's own time), and
-#             usage_epoch (the Stop record's usage_ts as epoch seconds: the
-#             session's last model call as that turn ended, null without one).
-#             It reads no transcript and no busy-state, so a periodic check
-#             can afford it; with no record every field but session_id is
-#             null.
+# session     prints one JSON object for one session, resolved by the source
+#             rule below: session_id, source, percent, window, window_inferred,
+#             input_tokens, ts, background_tasks, stop_ts (the Stop record's
+#             own time), usage_epoch (the session's last model call, from the
+#             Stop record's usage_ts or the transcript; null when not known),
+#             and cache_kind and cache_age_s (a transcript reading only: the
+#             kind of its last prompt-cache write, 5m or 1h, and its age). It
+#             reads no busy-state, and a transcript tail only when no record is
+#             current, so a periodic check can afford it; with no record and no
+#             transcript count every field but session_id is null.
 # task        prints the same object for a crewmate's or scout's current
 #             session, which has no state/.lock-session to name it: the
 #             session of the newest statusline record written since the task's
@@ -77,14 +78,25 @@
 # [A-Za-z0-9_-] token writes nothing, and files older than seven days are
 # pruned at most once a day.
 #
-# Report resolution, per session: the newer of its two records wins. A
-# statusline record gives the percent directly; a newer stop record gives
-# tokens, sized by the session's own statusline window. A session or task with
-# no record at all falls back to counts from its own transcript tail: the
-# primary and a secondmate by the session id in their home's
-# state/.lock-session, a crewmate by its worktree's Claude project directory
-# (newest transcript written since its spawn). Only usage counts are read. With
-# no recorded window, a count above 200000 can only be the 1000000 window
+# Sources, in order: the statusline record, the Stop record, and the session's
+# own transcript, <config root>/projects/<folder>/<session>.jsonl (the path a
+# record names, else found by the session id; the config roots are the worker
+# account pin, CLAUDE_CONFIG_DIR, ~/.claude, and each ~/.claude-*). Both
+# records come from hooks a launch wires, so a session reopened by hand without
+# them stops writing. The transcript is therefore the source when there is no
+# record, or when its last model call or compaction is more than
+# CTX_HOOK_SLACK (60) seconds newer than the newer record. Such a reading is
+# source "transcript"; it has no background-task count, which only a Stop record
+# holds, so that reads null, and it claims a window only by the inference below.
+#
+# Report resolution, per session: the newer of its two records wins, under the
+# source rule above. A statusline record gives the percent directly; a newer
+# stop record gives tokens, sized by the session's own statusline window. A
+# session or task with no record at all falls back to counts from its own
+# transcript tail: the primary and a secondmate by the session id in their
+# home's state/.lock-session, a crewmate by its worktree's Claude project
+# directory (newest transcript written since its spawn). Only usage counts are
+# read. With no recorded window, a count above 200000 can only be the 1000000 window
 # (Claude Code documents those two sizes), so that window is inferred and the
 # percent is marked with "~"; anything else stays unknown. Busy-state comes
 # from bin/fm-busy-lib.sh for a mapped task and is unknown for the primary and
@@ -101,6 +113,7 @@ CTX_PRUNE_DAYS=7
 CTX_UNMAPPED_WINDOW=86400
 CTX_SMALL_WINDOW=200000
 CTX_LARGE_WINDOW=1000000
+CTX_HOOK_SLACK=60
 
 ctx_mtime() {
   if [ "$(uname)" = Darwin ]; then
@@ -146,12 +159,16 @@ ctx_tail() {  # <file> <size> <bytes>
 }
 
 # Usage counts from the newest main-thread usage line of a Claude transcript,
-# as one JSON object {model, input_tokens, usage_ts, usage_epoch, cwd}. Every
-# field is null when the transcript is missing, holds no usage line in its
-# last 32 MiB, or records a compaction after its newest usage line.
+# as one JSON object {model, input_tokens, usage_ts, usage_epoch, cwd,
+# cache_kind, cache_epoch, seen_epoch}. cache_kind and cache_epoch describe the
+# newest usage line that wrote to the prompt cache (5m when any of that write
+# was the 5-minute kind, else 1h); seen_epoch is the time of the newest usage
+# line or compaction. Every field is null when the transcript is missing or
+# unreadable or holds neither in its last 32 MiB; a compaction after the newest
+# usage line leaves only seen_epoch.
 ctx_transcript_usage() {  # <transcript>
   local path=$1 size bytes last=
-  if [ -n "$path" ] && [ -f "$path" ]; then
+  if [ -n "$path" ] && [ -f "$path" ] && [ -r "$path" ]; then
     size=$(wc -c <"$path" 2>/dev/null | tr -d ' ')
     case "$size" in '' | *[!0-9]*) size=0 ;; esac
     for bytes in 262144 4194304 33554432; do
@@ -161,21 +178,26 @@ ctx_transcript_usage() {  # <transcript>
              and (.message.model // "") != "<synthetic>" and (.message.usage | type) == "object" then
             .message.usage as $u
             | (($u.input_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.cache_read_input_tokens // 0)) as $t
-            | if $t > 0 then {event: "usage", model: .message.model, input_tokens: $t, usage_ts: .timestamp, cwd: .cwd}
+            | if $t > 0 then {event: "usage", model: .message.model, input_tokens: $t, usage_ts: .timestamp, cwd: .cwd,
+                write: (if ($u.cache_creation_input_tokens // 0) > 0 then
+                    {ts: .timestamp, kind: (if ($u.cache_creation.ephemeral_5m_input_tokens // 0) > 0 then "5m"
+                      elif ($u.cache_creation.ephemeral_1h_input_tokens // 0) > 0 then "1h" else null end)}
+                  else null end)}
               else empty end
-          elif .type == "system" and .subtype == "compact_boundary" then {event: "compact"}
-          else empty end' 2>/dev/null | tail -n 1)
-      [ -z "$last" ] || break
+          elif .type == "system" and .subtype == "compact_boundary" then {event: "compact", usage_ts: .timestamp}
+          else empty end' 2>/dev/null \
+        | jq -s -c 'reduce .[] as $e (null; if $e.event == "compact" then $e else $e + {write: ($e.write // .write)} end)' 2>/dev/null)
+      [ "${last:-null}" = null ] || break
       [ "$size" -gt "$bytes" ] || break
     done
   fi
   jq -n -c --argjson e "${last:-null}" '
-    if $e != null and $e.event == "usage" then
-      {model: ($e.model // null), input_tokens: $e.input_tokens, usage_ts: ($e.usage_ts // null),
-       usage_epoch: (try ($e.usage_ts | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null),
-       cwd: ($e.cwd // null)}
-    else {model: null, input_tokens: null, usage_ts: null, usage_epoch: null, cwd: null} end' 2>/dev/null \
-    || printf '%s\n' '{"model":null,"input_tokens":null,"usage_ts":null,"usage_epoch":null,"cwd":null}'
+    def epoch: if . == null then null else (try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null) end;
+    (if $e != null and $e.event == "usage" then $e else {} end) as $u
+    | {model: ($u.model // null), input_tokens: ($u.input_tokens // null), usage_ts: ($u.usage_ts // null),
+       usage_epoch: ($u.usage_ts | epoch), cwd: ($u.cwd // null), cache_kind: ($u.write.kind // null),
+       cache_epoch: ($u.write.ts | epoch), seen_epoch: ($e.usage_ts | epoch)}' 2>/dev/null \
+    || printf '%s\n' '{"model":null,"input_tokens":null,"usage_ts":null,"usage_epoch":null,"cwd":null,"cache_kind":null,"cache_epoch":null,"seen_epoch":null}'
 }
 
 cmd_statusline() {  # <state-dir>
@@ -238,19 +260,29 @@ cmd_stop() {  # <state-dir>
 }
 
 cmd_session() {  # <state-dir> <session-id>
-  local state=${1:-} sid=${2:-} sl=null st=null f
+  local state=${1:-} sid=${2:-} sl=null st=null f at path heard
   if [ -z "$state" ] || ! ctx_session_ok "$sid"; then usage; fi
   f="$state/ctx/$sid.json"
   [ -f "$f" ] && sl=$(jq -c 'select(type == "object")' "$f" 2>/dev/null) && [ -n "$sl" ] || sl=null
   f="$state/ctx/$sid.stop.json"
   [ -f "$f" ] && st=$(jq -c 'select(type == "object")' "$f" 2>/dev/null) && [ -n "$st" ] || st=null
-  jq -n -c --arg sid "$sid" --argjson sl "$sl" --argjson st "$st" \
+  IFS=$'\t' read -r at path < <(jq -n -r --argjson sl "$sl" --argjson st "$st" '
+    [([$sl.ts, $st.ts] | map(numbers | floor) | max // "-"), ($sl.transcript_path // $st.transcript_path // "-")]
+    | map(tostring) | @tsv' 2>/dev/null)
+  CONFIG=${FM_CONFIG_OVERRIDE:-${FM_HOME:-${state%/state}}/config}
+  heard=$(ctx_newer_usage "$sid" "${at:--}" "${path:--}")
+  jq -n -c --arg sid "$sid" --argjson sl "$sl" --argjson st "$st" --argjson u "${heard:-null}" \
+    --argjson now "$(date +%s)" --argjson slack "$CTX_HOOK_SLACK" \
     --argjson small "$CTX_SMALL_WINDOW" --argjson large "$CTX_LARGE_WINDOW" "$CTX_GAUGE_JQ"'
-    (if $sl == null and $st == null then
-       {source: null, percent: null, input_tokens: null, window: null, ts: null, window_inferred: false}
-     else gauge($sl; $st) end)
-    + {session_id: $sid, background_tasks: ($st.background_tasks // null), stop_ts: ($st.ts // null),
-       usage_epoch: (try ($st.usage_ts | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null)}'
+    (if $sl == null and $st == null then null else gauge($sl; $st) end) as $hook
+    | (if $hook == null then ($u.input_tokens // null) != null else outdates($u; $hook.ts; $slack) end) as $own
+    | (if $own then from_transcript($u; $now)
+       else ($hook // {source: null, percent: null, input_tokens: null, window: null, ts: null, window_inferred: false})
+         + {cache_kind: null, cache_age_s: null} end)
+    + {session_id: $sid, background_tasks: (if $own then null else ($st.background_tasks // null) end),
+       stop_ts: ($st.ts // null),
+       usage_epoch: (if $own then $u.usage_epoch
+         else (try ($st.usage_ts | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null) end)}'
 }
 
 cmd_task() {  # <state-dir> <task-id>
@@ -282,7 +314,7 @@ cmd_task() {  # <state-dir> <task-id>
   if ctx_session_ok "$sid"; then
     cmd_session "$state" "$sid"
   else
-    printf '%s\n' '{"source":null,"percent":null,"input_tokens":null,"window":null,"ts":null,"window_inferred":false,"session_id":null,"background_tasks":null,"stop_ts":null,"usage_epoch":null}'
+    printf '%s\n' '{"source":null,"percent":null,"input_tokens":null,"window":null,"ts":null,"window_inferred":false,"cache_kind":null,"cache_age_s":null,"session_id":null,"background_tasks":null,"stop_ts":null,"usage_epoch":null}'
   fi
 }
 
@@ -290,13 +322,14 @@ cmd_task() {  # <state-dir> <task-id>
 # report
 
 # The Claude config directories whose projects/ may hold this home's
-# transcripts: the worker account pin, CLAUDE_CONFIG_DIR, then ~/.claude.
+# transcripts: the worker account pin, CLAUDE_CONFIG_DIR, ~/.claude, then each
+# other ~/.claude-* account, since a reopened session may run under any of them.
 ctx_claude_roots() {
   local acct='' r
   CTX_ROOTS=''
   [ -f "$CONFIG/claude-account" ] && IFS= read -r acct <"$CONFIG/claude-account"
   case "$acct" in /*) [ -d "$acct" ] || acct='' ;; *) acct='' ;; esac
-  for r in "$acct" "${CLAUDE_CONFIG_DIR:-}" "$HOME/.claude"; do
+  for r in "$acct" "${CLAUDE_CONFIG_DIR:-}" "$HOME/.claude" "$HOME"/.claude-*; do
     [ -n "$r" ] || continue
     case $'\n'"$CTX_ROOTS" in *$'\n'"$r"$'\n'*) continue ;; esac
     CTX_ROOTS="$CTX_ROOTS$r"$'\n'
@@ -313,6 +346,28 @@ ctx_transcript_by_session() {  # <session-id>
     done
   done <<<"$CTX_ROOTS"
   return 1
+}
+
+# The usage counts of a session's own transcript (ctx_transcript_usage), or
+# null when it cannot be found or the records need no second reading: a
+# transcript not written since the newer record, plus CTX_HOOK_SLACK, holds no
+# later call. <record-ts> and <record-path> are "-" without a record.
+ctx_newer_usage() {  # <session-id> <record-ts> <record-path>
+  local path=$3 m
+  case "$path" in /*.jsonl) [ -f "$path" ] || path='' ;; *) path='' ;; esac
+  if [ -z "$path" ]; then
+    ctx_claude_roots
+    path=$(ctx_transcript_by_session "$1") || { printf 'null\n'; return 0; }
+  fi
+  case "$2" in
+    '' | *[!0-9]*) ;;
+    *)
+      m=$(ctx_mtime "$path")
+      case "$m" in '' | *[!0-9]*) m=0 ;; esac
+      [ "$m" -gt $(($2 + CTX_HOOK_SLACK)) ] || { printf 'null\n'; return 0; }
+      ;;
+  esac
+  ctx_transcript_usage "$path"
 }
 
 # The newest transcript in <dir>'s Claude project directory written at or
@@ -388,7 +443,15 @@ CTX_GAUGE_JQ='
       | if .window == null and .input_tokens != null and .input_tokens > $small
         then .window = $large | .window_inferred = true else .window_inferred = false end
       | if .percent == null and .input_tokens != null and .window != null and .window > 0
-        then .percent = (.input_tokens * 100 / .window) else . end;'
+        then .percent = (.input_tokens * 100 / .window) else . end;
+    def from_transcript($u; $now):
+      {source: "transcript", percent: null, input_tokens: $u.input_tokens, window: null, ts: $u.seen_epoch,
+       window_inferred: false, cache_kind: $u.cache_kind,
+       cache_age_s: (if $u.cache_epoch == null then null else ([$now - $u.cache_epoch, 0] | max) end)}
+      | if .input_tokens != null and .input_tokens > $small
+        then .window = $large | .window_inferred = true | .percent = (.input_tokens * 100 / .window) else . end;
+    def outdates($u; $record_ts; $slack):
+      $u != null and $u.seen_epoch != null and $u.seen_epoch > (($record_ts // 0) + $slack);'
 
 # One JSON row per session the report shows, plus one "fallback" row for the
 # primary and for every local Claude task that no record maps to.
@@ -445,6 +508,7 @@ ctx_rows() {  # <metas-json> <primary-session> <now> <all>
 # Resolve a fallback row from its own transcript, and add busy-state.
 ctx_finish_row() {  # <row-json> <now>
   local row=$1 now=$2 by session home wt real since id kind current sid='' transcript='' usage=null dir busy
+  local rsid at path heard=null
   IFS=$'\t' read -r by session home wt real since id kind current < <(printf '%s' "$row" | jq -r '
     [(.fallback.by // "-"), (.fallback.session // "-"), (.fallback.home // "-"), (.fallback.worktree // "-"),
      (.fallback.worktree_real // "-"), (.fallback.spawn // 0), .map, .kind, .current] | map(tostring) | @tsv')
@@ -468,6 +532,11 @@ ctx_finish_row() {  # <row-json> <now>
         [ -z "$transcript" ] || { sid=${transcript##*/}; sid=${sid%.jsonl}; }
       fi
       ;;
+    -)
+      IFS=$'\t' read -r rsid at path < <(printf '%s' "$row" | jq -r '
+        [.session_id, (.ts // 0 | floor), (.transcript_path // "-")] | map(tostring) | @tsv')
+      heard=$(ctx_newer_usage "$rsid" "$at" "$path")
+      ;;
   esac
   [ -z "$transcript" ] || usage=$(ctx_transcript_usage "$transcript")
   case "$kind" in
@@ -483,17 +552,22 @@ ctx_finish_row() {  # <row-json> <now>
       ;;
   esac
   printf '%s' "$row" | jq -c --argjson u "$usage" --arg tp "$transcript" --arg sid "$sid" \
-    --arg busy "$busy" --argjson now "$now" --argjson small "$CTX_SMALL_WINDOW" --argjson large "$CTX_LARGE_WINDOW" '
+    --arg busy "$busy" --argjson now "$now" --argjson small "$CTX_SMALL_WINDOW" --argjson large "$CTX_LARGE_WINDOW" \
+    --argjson heard "${heard:-null}" --argjson slack "$CTX_HOOK_SLACK" "$CTX_GAUGE_JQ"'
     (if .fallback != null then
        . + {source: (if $tp == "" then "none" else "transcript" end),
             session_id: (if $sid == "" then .session_id else $sid end),
             transcript_path: (if $tp == "" then null else $tp end),
             input_tokens: ($u.input_tokens // null), model: ($u.model // null),
             cwd: ($u.cwd // null), ts: ($u.usage_epoch // null), percent: null, window: null,
-            window_inferred: false, background_tasks: null, session_crons: null}
+            window_inferred: false, background_tasks: null, session_crons: null, cache_kind: ($u.cache_kind // null),
+            cache_age_s: (if $u.cache_epoch == null then null else ([$now - $u.cache_epoch, 0] | max) end)}
        | if .input_tokens != null and .input_tokens > $small
          then .window = $large | .window_inferred = true | .percent = (.input_tokens * 100 / .window) else . end
+     elif outdates($heard; .ts; $slack) then
+       . + from_transcript($heard; $now) + {background_tasks: null, session_crons: null}
      else . end)
+    | .cache_kind //= null | .cache_age_s //= null
     | del(.fallback)
     | .busy = $busy
     | .age_s = (if .ts == null then null else ($now - .ts) end)'

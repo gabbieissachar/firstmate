@@ -122,6 +122,7 @@ tests/fm-control.test.sh	88371
 tests/fm-cortex-harness.test.sh	7890
 tests/fm-cortex-signals-live-e2e.test.sh	145
 tests/fm-crew-state.test.sh	113038
+tests/fm-ctx-gauge-transcript.test.sh	40000
 tests/fm-ctx-gauge.test.sh	23219
 tests/fm-cursor-harness.test.sh	30098
 tests/fm-cursor-primary-live-e2e.test.sh	97

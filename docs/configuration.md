@@ -1904,12 +1904,22 @@ Its verdict then says so, instead of rolling a session on a context reading that
 ### The cache clock
 
 The verdict that `bin/fm-rollover.sh check <id>` prints, the lines a pass logs, the line a roll writes when it sends its request, and the roll's audit record (`cache=`, `cache_age=`) say how long ago the session's last turn was and whether its prompt cache is warm.
-The age comes from the context gauge: the last model call its Stop record saw, else the gauge's newest write, and for a session that is busy now its newest write, since a running turn keeps the cache warm.
+The age comes from the context gauge: the last model call its Stop record saw (or, for a size read from the log, the log's last call), else the gauge's newest write, and for a session that is busy now its newest write, since a running turn keeps the cache warm.
 Warm means an age under `FM_ROLLOVER_CACHE_SECS` (default 3300), an estimate of the cache's life: about an hour on a subscription, five minutes on an API key.
 A cold session's verdict adds how many tokens the next message re-sends.
 An unknown age stays unknown.
 The clock is status only and never gates, skips, or delays a session.
 When several live sessions are eligible in one pass, the one whose cache is warm but oldest rolls first, since waiting would let it go cold, and any other tie keeps the pass's order.
+
+### A session reopened without its gauge
+
+The context gauge's two records, one from the statusLine and one from the Stop hook, are written by the settings file firstmate passes when it launches a session.
+A session reopened by hand with a plain `claude --resume` has no such file, so it writes neither.
+The gauge then reads the token count of the session's last model call from its own Claude log.
+The log is read this way only when there is no record, or when its last model call or compaction is more than 60 seconds newer than the newest record, so a record that is still being written always wins.
+A size read from the log is labelled: the verdict, the pass's log lines and `bin/fm-rollover.sh report` add "its size is read from its transcript, not the gauge", and `bin/fm-ctx-gauge.sh report` shows `transcript` as its source.
+The log holds no background-task count, which only a Stop record has, so every rule about that count applies as to a session with no current Stop record: a second mate, a leader, and the primary are sized from the log but are not rolled until a Stop record is written.
+A crewmate or scout is found only by its statusLine record, so one that never wrote a record is not judged.
 
 ### The primary session
 
@@ -1938,7 +1948,7 @@ With it the home's own session is the primary of that home: it registers with `b
 Every check, the request, the answer, the gate, and the `/clear` typed into the registered pane are the primary's, unchanged: the session identity proofs, the quiet-state rule, the governor charter's five compaction checks, and the pointer-document gate.
 Its tunables are the `primary` lines of that home's `config/rollover`, and the pointer documents go to that home's `data/handoffs/`.
 Three things differ from the main primary.
-The gauge is read from the parent's state directory, because the settings file the parent launched the leader with writes its statusLine and Stop records there (and its statusLine outranks any in the home), so a leader whose parent's state directory is gone is never judged.
+The gauge is read from the parent's state directory, because the settings file the parent launched the leader with writes its statusLine and Stop records there (and its statusLine outranks any in the home), so a leader whose parent's state directory is gone, or that was reopened without that file, has no current record there ("A session reopened without its gauge" above).
 `fm-primary-control.sh wiring` prints only the four busy-state hooks for a leader, because the home's tracked `.claude/settings.json` already runs the session-start digest on every session start, `/clear` included, so the successor's first digest line names the pointer document.
 The open chat is cleared and not carried over, which the captain accepted for leaders on 2026-12-19.
 

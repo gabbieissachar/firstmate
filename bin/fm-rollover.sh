@@ -133,6 +133,11 @@
 #     paths the pointer document names (the request lists them and the gate
 #     checks them). A worker's paths are listed by code in the facts block.
 #
+# A size the gauge could only read from the session's own transcript
+# (bin/fm-ctx-gauge.sh owns that source rule) is judged like any other, and every
+# verdict on it says so. Such a reading has no background-task count, so the
+# count rule above applies as to a session with no current Stop record.
+#
 # Workers (crewmates and scouts). A worker is not a supervisor, so it is not
 # asked to run /stow, which curates a firstmate home's memory; the request
 # (worker_request below) is the worker-scoped whole write-down instead: at a
@@ -902,13 +907,20 @@ RV_USAGE_AT='' RV_GAUGE_AT='' RV_CACHE=unknown RV_CACHE_AGE=- RV_CACHE_TEXT=''
 # a pacing refusal lifts at, when there is one; RV_THRESHOLD is the threshold
 # judged against.
 RV_OVER='' RV_NEXT='' RV_THRESHOLD=''
-rv() { RV_CODE=$1; RV_DETAIL=$2; }
+# RV_SRC is the gauge's source for the session's size; a size read from the
+# session's own transcript is labelled on every verdict and report line.
+RV_SRC=''
+SIZE_FROM_TRANSCRIPT='its size is read from its transcript, not the gauge'
+rv() {
+  RV_CODE=$1 RV_DETAIL=$2
+  [ "$RV_SRC" != transcript ] || RV_DETAIL="$RV_DETAIL; $SIZE_FROM_TRANSCRIPT"
+}
 
 judge_scope() {  # <id>
   local id=$1 meta="$STATE/$1.meta" kind harness wt
   RV_KIND='' RV_HOME='' RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY='' RV_BUSY=''
   RV_USAGE_AT='' RV_GAUGE_AT='' RV_CACHE=unknown RV_CACHE_AGE=- RV_CACHE_TEXT=''
-  RV_OVER='' RV_NEXT='' RV_THRESHOLD=''
+  RV_OVER='' RV_NEXT='' RV_THRESHOLD='' RV_SRC=''
   if [ "$id" = primary ]; then
     rv skip "the id primary is reserved for this home's own session"; return 1
   fi
@@ -998,6 +1010,7 @@ judge_context() {  # <id>
   IFS=$'\t' read -r src pct RV_TOKENS RV_WINDOW RV_BG RV_USAGE_AT RV_GAUGE_AT <<EOF
 $(printf '%s' "$ctx" | jq -r '[(.source // "-"), (.percent // "-"), (.input_tokens // "-"), (.window // "-"), (.background_tasks // "-"), (.usage_epoch // "-"), (.ts // "-")] | map(tostring) | @tsv' 2>/dev/null)
 EOF
+  RV_SRC=$src
   [ "$src" != - ] && [ -n "$src" ] || { rv ineligible "no gauge record for session $RV_SID, so its context is unknown"; return 1; }
   # Only the token count decides. The percent and window are printed where known
   # and never read for this: a model's percent can count against a smaller size
@@ -1150,7 +1163,7 @@ EOF
     case "$RV_BG" in
       ''|*[!0-9]*)
         if [ "$RV_KIND" = secondmate ]; then
-          rv ineligible "its background-task count is unknown (no gauge Stop record)"; return 1
+          rv ineligible "its background-task count is unknown (no current gauge Stop record)"; return 1
         fi
         RV_BG=-
         ;;
@@ -1334,7 +1347,7 @@ judge_primary() {
   local out rc
   RV_KIND=primary RV_HOME=$FM_HOME RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY='' RV_BUSY=idle
   RV_USAGE_AT='' RV_GAUGE_AT='' RV_CACHE=unknown RV_CACHE_AGE=- RV_CACHE_TEXT=''
-  RV_OVER='' RV_NEXT='' RV_THRESHOLD=''
+  RV_OVER='' RV_NEXT='' RV_THRESHOLD='' RV_SRC=''
   if [ ! -e "$STATE/.primary-control" ] && [ ! -L "$STATE/.primary-control" ]; then
     rv skip "the primary is not registered for rollover; run bin/fm-primary-control.sh register from its own session"
     return 1
@@ -1484,6 +1497,7 @@ report_line() {  # <id>
       blocker="it is eligible, but dry-run (config/$switch does not cover it), so nothing is sent"
       next_text="never while it is dry-run"
     fi
+    [ "$RV_SRC" != transcript ] || blocker="$blocker; $SIZE_FROM_TRANSCRIPT"
   else
     blocker=$RV_DETAIL
     if [ -n "$RV_NEXT" ] && [ "$RV_NEXT" -gt "$(now)" ]; then
@@ -1545,6 +1559,7 @@ cmd_report() {
       over="$over$(report_line "$id")
 "
     elif last=$(last_attempt_text "$id"); then
+      [ "$RV_SRC" != transcript ] || last="$last; $SIZE_FROM_TRANSCRIPT"
       # A rolled session under its threshold now: show how its last attempt ended
       # when that was in the last day.
       ts=$(grep -F -- " id=$id " "$RDIR/audit.log" 2>/dev/null | tail -n 1 | sed -n 's/^ts=\([0-9]*\) .*/\1/p')
