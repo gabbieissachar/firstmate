@@ -9,6 +9,7 @@
 #        fm-rollover.sh check <id>|--primary
 #        fm-rollover.sh roll <id>|--primary
 #        fm-rollover.sh gate <id> --corr <corr-id> --handoff <path>
+#        fm-rollover.sh note-check <id> <document>
 #        fm-rollover.sh reset <id>
 #        fm-rollover.sh report
 #
@@ -50,6 +51,14 @@
 #        restart then follows a trusted idle read immediately:
 #        bin/fm-control.sh relaunch interrupts a busy agent, so never-mid-turn
 #        is this caller's job.
+# note-check
+#        The gate's checks on the document alone, which bin/fm-roll-finish.sh
+#        runs before it acknowledges a second mate's or worker's request: a
+#        non-empty document; for a mate, every uncommitted path in its home
+#        named; for a worker, the note's shape ("The note" below); and the
+#        restart list the count at request time owes. Read-only; exits 1 with
+#        the reason. It reads no answer and no quiet state, which stay the
+#        gate's.
 # reset  Clears <id>'s breaker (below) with its size history, and its retry
 #        clock, after someone has looked, so rolling may resume. Run by hand;
 #        nothing else clears the breaker.
@@ -127,12 +136,15 @@
 # (worker_request below) is the worker-scoped whole write-down instead: at a
 # safe stopping point, commit what its instructions allow, write everything
 # conversation-only down (a scout into its report as well), write a pointer
-# document - its note - to data/<id>/handoffs/<UTC>.md in this home,
-# acknowledge the message, list each background task and monitor under a
-# "## Restart list" heading in the note with the exact command its successor
-# runs to start it again, stop the ones it can stop, and answer with one
-# correlated status line. The ready answer is `paused`, because done on a
-# worker's status log means its task is finished; `working` declines for now.
+# document - its note - to data/<id>/handoffs/<UTC>.md in this home, list each
+# background task and monitor under a "## Restart list" heading in the note
+# with the exact command its successor runs to start it again, and stop the
+# ones it can stop. The note step is built to take few model calls, since each
+# one re-reads the whole conversation: bin/fm-roll-facts.sh gives the facts and
+# the note case (lean or full) in one call, and bin/fm-roll-finish.sh checks
+# the note, acknowledges the message, and appends the one correlated status
+# line in another. The ready answer is `paused`, because done on a worker's
+# status log means its task is finished; `working` declines for now.
 # The gate then needs that paused answer as the worker's latest status, a
 # non-empty note, for a scout a non-empty report at data/<id>/report.md written
 # since the request, and the quiet state above, re-read, which for a worker
@@ -159,7 +171,8 @@
 # finished item, with its evidence), "## In progress", "## Next" (at most six),
 # "## Constraints", "## Exact ids" and "## Unverified", plus "## Restart list"
 # and "## Uncommitted changes" where they apply, in at most FM_ROLLOVER_NOTE_MAX
-# bytes (6000; the request asks for 4000). The request has the writer start from
+# bytes (6000; the request asks for 4000, and under 1500 in the lean case,
+# where nothing is running, uncommitted or open). The request has the writer start from
 # the previous rollover note, the block between the fm-rollover-note markers at
 # the end of its instructions: finished items move to Done, and the oldest Done
 # lines go first once the note passes 4000 bytes. With no previous rollover note
@@ -315,6 +328,8 @@
 # secondmate home, rolls by /clear in place through its own control plane,
 # bin/fm-primary-control.sh, whose header owns its record, identity checks,
 # quiet state, the governor charter's five compaction checks, and the clear.
+# The clear leaves its background tasks and cron jobs running, so its request
+# has it list them instead of stopping them.
 # It is judged only once registered there, and only under its own switch pair:
 # any config/rollover-primary-off stops it, and only a regular
 # config/rollover-primary-live makes it live (config/rollover-live never
@@ -388,7 +403,7 @@ usage() {
 
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
-  tick|check|roll|gate|reset|report) ;;
+  tick|check|roll|gate|note-check|reset|report) ;;
   *) usage >&2; exit 2 ;;
 esac
 
@@ -408,6 +423,8 @@ esac
 . "$SCRIPT_DIR/fm-secondmate-parent-lib.sh"
 # shellcheck source=bin/fm-rollover-owner-lib.sh
 . "$SCRIPT_DIR/fm-rollover-owner-lib.sh"
+# shellcheck source=bin/fm-roll-request-lib.sh
+. "$SCRIPT_DIR/fm-roll-request-lib.sh"
 
 IDLE_WAIT=${FM_ROLLOVER_IDLE_WAIT:-600}
 VERIFY_WAIT=${FM_ROLLOVER_VERIFY_WAIT:-1200}
@@ -434,6 +451,9 @@ PCTL="$SCRIPT_DIR/fm-primary-control.sh"
 # gate's limit is NOTE_MAX.
 NOTE_TARGET=4000
 [ "$NOTE_TARGET" -le "$NOTE_MAX" ] || NOTE_TARGET=$NOTE_MAX
+# The smaller size the request aims a lean-case note at.
+NOTE_LEAN_TARGET=1500
+[ "$NOTE_LEAN_TARGET" -le "$NOTE_TARGET" ] || NOTE_LEAN_TARGET=$NOTE_TARGET
 # The headings of the writer's part of a worker's note, in order. The gate needs
 # each one, and the request names and explains each.
 NOTE_HEADINGS=("Pending asks" "Done" "In progress" "Next" "Constraints" "Exact ids" "Unverified")
@@ -1311,7 +1331,7 @@ judge_primary() {
   out="context ${RV_PCT}% ($RV_TOKENS of $RV_WINDOW tokens), idle, $RV_CACHE_TEXT, nothing in flight"
   case "$RV_BG" in
     ''|0|*[!0-9]*) ;;
-    *) out="$out; it has $RV_BG background tasks it would be asked to stop or list under \"## Restart list\"" ;;
+    *) out="$out; it has $RV_BG background tasks it would be asked to list under \"## Restart list\" (the clear leaves them running)" ;;
   esac
   rv eligible "$out"
 }
@@ -1618,6 +1638,19 @@ cmd_check() {  # <id>|--primary
 
 # --- gate ----------------------------------------------------------------------
 
+# Prints the first of the newline-separated <paths> that <document> does not
+# name and returns 0; returns 1 when it names each.
+unnamed_path() {  # <document> <paths>
+  local path
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    grep -qF -- "$path" "$1" || { printf '%s' "$path"; return 0; }
+  done <<EOF
+$2
+EOF
+  return 1
+}
+
 # One read of the pre-restart gate for <id>, whose scope judge_scope set.
 # Returns 0 to restart now, 1 to refuse, and 2 to keep waiting, with RV_DETAIL
 # saying why. A second mate's ready answer is done and <document> its pointer
@@ -1663,13 +1696,8 @@ gate_once() {  # <id> <corr> <document> <asked-epoch>
   # every uncommitted path. A worker's successor also reads the facts block the
   # code writes at restart time (handoff_facts), which lists them, so a worker's
   # note is never held for omitting one.
-  if [ "$RV_KIND" = secondmate ]; then
-    while IFS= read -r path; do
-      [ -n "$path" ] || continue
-      grep -qF -- "$path" "$doc" || { RV_DETAIL="its $paper does not name the uncommitted path $path"; return 1; }
-    done <<EOF
-$RV_DIRTY
-EOF
+  if [ "$RV_KIND" = secondmate ] && path=$(unnamed_path "$doc" "$RV_DIRTY"); then
+    RV_DETAIL="its $paper does not name the uncommitted path $path"; return 1
   fi
   if [ "$RV_KIND" != secondmate ]; then
     # A worker that answered and then went on writing status lines did not stop.
@@ -1732,6 +1760,39 @@ cmd_gate() {  # <id> --corr <corr> --handoff <path>
   done
 }
 
+# The gate's checks of the document alone, for the session to run before it
+# answers (bin/fm-roll-finish.sh): the note's shape for a worker, the
+# uncommitted paths for a second mate, and the restart-list count for both.
+# Prints why the document would be refused and exits 1; prints nothing when not.
+cmd_note_check() {  # <id> <document>
+  local id=${1:-} doc=${2:-} kind home dirty path fault req_bg listed
+  [ "$#" -eq 2 ] || { echo "error: note-check needs a task id and the document" >&2; exit 2; }
+  case "$id" in ''|*[!A-Za-z0-9._-]*) echo "error: note-check needs a task id" >&2; exit 2 ;; esac
+  [ -f "$STATE/$id.meta" ] || { echo "there is no task record for $id in $STATE"; exit 1; }
+  kind=$(fm_meta_get "$STATE/$id.meta" kind)
+  if [ ! -f "$doc" ] || [ -L "$doc" ] || [ ! -s "$doc" ]; then
+    echo "there is no document at $doc (a regular, non-empty file)"; exit 1
+  fi
+  if [ "$kind" = secondmate ]; then
+    home=$(fm_meta_get "$STATE/$id.meta" home)
+    if ! dirty=$(git -C "$home" status --porcelain 2>/dev/null | cut -c4-); then
+      echo "the home's uncommitted changes cannot be read"; exit 1
+    fi
+    if path=$(unnamed_path "$doc" "$dirty"); then
+      echo "the document does not name the uncommitted path $path"; exit 1
+    fi
+  elif fault=$(note_shape_fault "$doc"); then
+    echo "the note $fault"; exit 1
+  fi
+  req_bg=$(request_bg "$id") || { echo "the request-time background-task record is unreadable"; exit 1; }
+  case "$req_bg" in -) req_bg=0 ;; esac
+  listed=$(fm_rollover_restart_list_entries "$doc")
+  if [ "$req_bg" -gt 0 ] && [ "$listed" -lt "$req_bg" ]; then
+    echo "the document has $listed entries under \"## Restart list\", but $req_bg background tasks ran when it was asked"; exit 1
+  fi
+  exit 0
+}
+
 # The latest line on <status-file> that answers <corr>.
 last_answer() {  # <status-file> <corr>
   local line last=''
@@ -1756,28 +1817,34 @@ verify_request() {  # <verify-path>
 
 # The worker variant of the rollover request; the header's Workers paragraph
 # says why it differs from the second mate's (bin/fm-secondmate-restart-lib.sh)
-# and "The note" paragraph owns the note's shape. <dirty-paths> is the
-# worktree's uncommitted paths, one per line, which the note must name before
-# the restart may run. <bg> is the session's background-task count as the
-# request goes out; the note's restart list must have that many entries.
-# <mode> is how the note is asked for: update (start from the previous rollover
-# note), fresh (the same, but written from scratch), or first (there is no
-# previous rollover note). <brief> is the worker's instructions file, where the
-# previous note is the last block between the markers.
+# and "The note" paragraph owns the note's shape. It has the worker read the
+# facts in one call (bin/fm-roll-facts.sh, which names the lean or full case)
+# and finish in one call (bin/fm-roll-finish.sh), because every model call of a
+# session being rolled re-reads its whole conversation. <dirty-paths> is the
+# worktree's uncommitted paths, one per line, which the note must say the reason
+# for. <bg> is the session's background-task count as the request goes out; the
+# note's restart list must have that many entries. <mode> is how the note is
+# asked for: update (start from the previous rollover note), fresh (the same,
+# but written from scratch), or first (there is no previous rollover note).
+# <brief> is the worker's instructions file, where the previous note is the last
+# block between the markers.
 worker_request() {  # <kind> <corr> <note> <report> [<dirty-paths>] [<bg>] [<mode>] [<brief>]
   local kind=$1 corr=$2 note=$3 report=$4 dirty=${5:-} bg=${6:-} mode=${7:-first} brief=${8:-} named h heads=''
   for h in "${NOTE_HEADINGS[@]}"; do heads="${heads:+$heads, }\"## $h\""; done
-  printf '%s\n' "$FM_TASK_INBOX_ROLLOVER_HEAD, so firstmate will restart you to save tokens. The restart keeps your local copy, every commit, and every uncommitted change, and drops this conversation: your successor starts from your instructions, a facts block that firstmate reads at restart time and adds above your note, and the note you write now. Finish the step you are on without starting another, then do these in order."
-  printf '%s\n' "1. Write down everything that exists only in this conversation. Commit finished work on your branch where your instructions allow it (do not push for this), and put the rest - decisions and why, what you tried that failed, and every instruction firstmate or the captain gave you directly in this conversation - into the note below."
+  printf '%s\n' "$FM_TASK_INBOX_ROLLOVER_HEAD, so firstmate will restart you to save tokens. The restart keeps your local copy, every commit, and every uncommitted change, and drops this conversation: your successor starts from your instructions, a facts block that firstmate reads at restart time and adds above your note, and the note you write now. Finish the step you are on without starting another, then do these in order. Every model call now re-reads your whole conversation, so use as few as you can: put independent commands and checks in the same turn."
+  printf '%s\n' "1. Run this once: $(fm_roll_command fm-roll-facts.sh "$note")"
+  printf '%s\n' "   It prints in one result what your note needs - your local copy's git state, your status log, open decisions, unread messages, pending replies, background tasks and cron jobs - and which note case applies, lean or full. Do not check any of those one by one."
+  printf '%s\n' "2. Write down everything that exists only in this conversation. Commit finished work on your branch where your instructions allow it (do not push for this), and put the rest - decisions and why, what you tried that failed, and every instruction firstmate or the captain gave you directly in this conversation - into the note below."
   if [ "$kind" = scout ]; then
     printf '%s\n' "   Also write everything you have found so far into your report at $report, marking what is still unfinished; you will not be restarted until that report is written."
   fi
-  printf '%s\n' "2. Write the note for your successor at $note, at most $NOTE_MAX bytes (aim for $NOTE_TARGET). One title line, \"# Hand-off: <task id>, <short title>\", then exactly these headings in this order, each with at least one line (write none under a heading that has nothing): $heads. After them come \"## Restart list\" and \"## Uncommitted changes\", only where the lines below ask for them."
+  printf '%s\n' "3. Write the note for your successor at $note, at most $NOTE_MAX bytes (aim for $NOTE_TARGET). One title line, \"# Hand-off: <task id>, <short title>\", then exactly these headings in this order, each with at least one line (write none under a heading that has nothing): $heads. After them come \"## Restart list\" and \"## Uncommitted changes\", only where the lines below ask for them."
+  printf '%s\n' "   Lean case: what code can read is already on disk, so the note carries only your reasoning, the next step, anything surprising, and every ask or instruction you hold only in this conversation. Keep every heading, write none under each that has nothing of that kind, and aim for under $NOTE_LEAN_TARGET bytes. Full case: fill every heading as described next."
   printf '%s\n' "   \"## Pending asks\": every ask, decision, or instruction still open, one line each - what it is, who gave it, and the captain's exact words when they are his - including everything firstmate or the captain told you only in this conversation. \"## Done\": each finished item as one line, done: <what> | evidence: <path or commit>. \"## In progress\": the step you are on, each half-done item and what it needs, and what you tried that failed and why. \"## Next\": numbered, at most 6, item 1 runnable now, commands copied exactly. \"## Constraints\": the rules and decisions that still bind you, one line each, citing the entry in data/learnings.md or data/captain.md when there is one and stating the rule in full when there is not. \"## Exact ids\": the ids, paths, hashes, commands, and URLs your successor needs verbatim that the facts block does not hold. \"## Unverified\": what you believe but did not check, each with the one command that checks it, or none."
   printf '%s\n' "   Do not write the branch head, the ahead and behind counts, task status, or steering inbox state: firstmate reads those from the repository and your status log at restart time and puts them above your note. Never write a line that is only $NOTE_BEGIN or $NOTE_END, and never copy the \"Facts at roll time\" block or the paragraph above it: firstmate writes those at every restart. Nothing sensitive - no secrets, credentials, tokens, or personal data."
   case "$mode" in
     update)
-      printf '%s\n' "   This task has rolled over before, so keep one note current instead of starting over. Your instructions end with your previous rollover note, between the lines $NOTE_BEGIN and $NOTE_END${brief:+ (also the last such block in $brief)}. Copy its own text, from its \"# Hand-off\" title line to the end of that block, to $note and edit it in place: keep every open ask and every constraint that still holds; move each item that has finished since into \"## Done\" as one line with its evidence; bring \"## In progress\", \"## Next\", and \"## Exact ids\" to where you are now; delete what no longer holds. Once the note passes $NOTE_TARGET bytes, drop the oldest \"## Done\" lines first. Build \"## Restart list\" and \"## Uncommitted changes\" from the present, never from the previous note."
+      printf '%s\n' "   This task has rolled over before, so keep one note current instead of starting over. Your instructions end with your previous rollover note, between the lines $NOTE_BEGIN and $NOTE_END${brief:+ (also the last such block in $brief; if it is no longer in this conversation, read it in the same turn as the facts)}. Copy its own text, from its \"# Hand-off\" title line to the end of that block, to $note and edit it in place: keep every open ask and every constraint that still holds; move each item that has finished since into \"## Done\" as one line with its evidence; bring \"## In progress\", \"## Next\", and \"## Exact ids\" to where you are now; delete what no longer holds. Once the note passes $NOTE_TARGET bytes, drop the oldest \"## Done\" lines first. Build \"## Restart list\" and \"## Uncommitted changes\" from the present, never from the previous note."
       ;;
     fresh)
       printf '%s\n' "   Write this note from scratch: do not copy or edit the previous rollover note in your instructions (between the lines $NOTE_BEGIN and $NOTE_END). Write it from what you know and from the files in your local copy, with the same headings and limits, so that nothing the old note carried that is no longer true comes along."
@@ -1791,9 +1858,11 @@ worker_request() {  # <kind> <corr> <note> <report> [<dirty-paths>] [<bg>] [<mod
     named=$(printf '%s\n' "$dirty" | sed '/^$/d' | paste -sd ',' - | sed 's/,/, /g')
     printf '%s\n' "   Your local copy has uncommitted changes ($named). Firstmate lists their paths for your successor in the facts block, so do not copy the paths. Under a heading \"## Uncommitted changes\" in that note, say why they stay uncommitted and what each group of them is for."
   fi
-  printf '%s\n' "   $(fm_rollover_restart_list_text "that note" "$bg") Put the line \"Start each entry below again first, then continue.\" directly above that heading, since your successor reads this note as part of its instructions."
-  printf '%s\n' "3. Acknowledge this message the usual way. A run you started and are waiting on (tests, a build, a validation) is part of the step you are on: let it finish and read its result first. Then stop the background tasks and monitors you can stop without losing work (any still running when you answer ends with the restart, so it must be on your restart list), and append this one status line and end your turn without starting new work: paused [corr=$corr] [at=<epoch>]: ready for the context rollover; note at $note"
-  printf '%s\n' "Never answer with done: on your status log that means your task is finished. If you cannot stop safely now - mid-change, a validation run under way, or something you cannot write down - append working [corr=$corr] [at=<epoch>]: not ready for the context rollover: <why> instead and carry on; firstmate asks again later."
+  printf '%s\n' "   $(fm_rollover_restart_list_text "that note" "$bg") A cron job or scheduled wake-up ends with the restart too, so list each one the facts name. Put the line \"Start each entry below again first, then continue.\" directly above that heading, since your successor reads this note as part of its instructions."
+  printf '%s\n' "4. A run you started and are waiting on (tests, a build, a validation) is part of the step you are on: let it finish and read its result first. Then stop the background tasks and monitors you can stop without losing work (any still running when you answer ends with the restart, so it must be on your restart list)."
+  printf '%s\n' "5. Finish with this command, in the same turn as writing the note and after it: $(fm_roll_command fm-roll-finish.sh "$note")"
+  printf '%s\n' "   It checks the note, acknowledges this message, and appends your ready answer to your status log (paused [corr=$corr] [at=<epoch>]: ready for the context rollover; note at $note), so do neither yourself. If it refuses, it says what is wrong and changes nothing: fix that and run it again. Then end your turn without starting new work."
+  printf '%s\n' "Never answer with done: on your status log that means your task is finished. If you cannot stop safely now - mid-change, a validation run under way, or something you cannot write down - do not run the finish command: acknowledge this message the usual way, append working [corr=$corr] [at=<epoch>]: not ready for the context rollover: <why>, and carry on; firstmate asks again later."
 }
 
 # A worker that answered paused stopped for a restart that is not coming; tell
@@ -1917,29 +1986,12 @@ session_log_path() {  # <session-id>
   return 1
 }
 
-# The first of <worktree>'s candidate base refs that resolves: its recorded base
-# branch, the remote's default branch, then main or master.
-facts_base() {  # <worktree> <meta>
-  local wt=$1 b cand
-  local -a cands=()
-  b=$(fm_meta_get "$2" base_branch)
-  [ -z "$b" ] || cands+=("origin/$b" "$b")
-  cands+=("$(git -C "$wt" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)" origin/main main origin/master master)
-  for cand in "${cands[@]}"; do
-    [ -n "$cand" ] || continue
-    git -C "$wt" rev-parse --verify --quiet "$cand^{commit}" >/dev/null 2>&1 || continue
-    printf '%s' "$cand"
-    return 0
-  done
-  return 1
-}
-
 # What only code can know at the moment of the restart, read after the gate so
 # it is current: the writer's own typed copies of these go stale or wrong. Needs
 # the judge_* variables of the session just rolled.
 handoff_facts() {  # <id>
   local id=$1 wt=$RV_DIR base cnt behind='?' ahead='?' dirty ndirty msgs log status
-  base=$(facts_base "$wt" "$STATE/$id.meta") || base=
+  base=$(fm_roll_base_ref "$wt" "$STATE/$id.meta") || base=
   if [ -n "$base" ] && cnt=$(git -C "$wt" rev-list --left-right --count "$base...HEAD" 2>/dev/null); then
     behind=${cnt%%[[:space:]]*} ahead=${cnt##*[[:space:]]}
   fi
@@ -2534,6 +2586,7 @@ case "$cmd" in
   tick) cmd_tick ;;
   check) cmd_check "$@" ;;
   gate) cmd_gate "$@" ;;
+  note-check) cmd_note_check "$@" ;;
   roll) cmd_roll "$@" ;;
   reset) cmd_reset "$@" ;;
   report) cmd_report "$@" ;;

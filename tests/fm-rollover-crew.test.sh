@@ -143,6 +143,18 @@ answer_inbox() {
         case "$mode" in
           decline) printf 'working [%s] [at=%s]: not ready for the context rollover: mid-edit\n' "$corr" "$(date +%s)" >> "$status" ;;
           blocked) printf 'blocked [%s] [at=%s]: cannot write down the review thread\n' "$corr" "$(date +%s)" >> "$status" ;;
+          finish)
+            # Only what the request says: write the note, then run its finish
+            # command, which acknowledges the request and answers. The turn's
+            # Stop hook then records.
+            write_good_note "$note" "$corr"
+            finish=$(printf '%s\n' "$body" | sed -n 's/^5\. Finish with this command[^:]*: //p')
+            FM_TASK_INBOX=$(cat "$D/answer-inbox") bash -c "$finish" > "$D/finish.out" 2>&1
+            cur=$(cat "$D/cur-sid" 2>/dev/null || echo old-w-1)
+            printf '{"v":1,"source":"stop","session_id":"%s","cwd":"%s","input_tokens":400000,"background_tasks":0,"ts":%s}\n' \
+              "$cur" "$(cat "$D/cwd")" "$(date +%s)" > "$(cat "$D/ctx-dir")/$cur.stop.json"
+            continue
+            ;;
           ready|no-report)
             case "$(cat "$D/note-style" 2>/dev/null)" in
               no-headings) printf '# Note\n\nNext step: rerun the focused fixture.\n' > "$note" ;;
@@ -669,7 +681,7 @@ test_background_tasks_need_a_restart_list_at_the_gate() {
     "the request must ask for the restart list"
   assert_contains "$request" 'or "not needed: <why>"' "the request must allow a not-needed entry"
   assert_contains "$request" "Your context gauge shows 2 running, so list at least 2 entries." "the request must name the count"
-  assert_contains "$request" "Then stop the background tasks and monitors you can stop without losing work (any still running when you answer ends with the restart, so it must be on your restart list), and append this one status line" \
+  assert_contains "$request" "Then stop the background tasks and monitors you can stop without losing work (any still running when you answer ends with the restart, so it must be on your restart list)." \
     "the request must tell the worker to stop what it can and list the rest before it answers"
   assert_contains "$request" "any still running when you answer ends with the restart, so each of those needs an entry" \
     "the restart-list paragraph must say a running task needs an entry"
@@ -872,6 +884,24 @@ end_turn_after() {  # <case-dir> <seconds> [idle|stay-busy]
 # The inbox records still unread, and the ones moved to handled/.
 unread_count() { find "$1/home/state/$(cat "$1/id").inbox" -maxdepth 1 -name '*.msg' 2>/dev/null | grep -c . || true; }
 handled_count() { find "$1/home/state/$(cat "$1/id").inbox/handled" -maxdepth 1 -name '*.msg' 2>/dev/null | grep -c . || true; }
+
+# A worker that follows the request's finish command is acknowledged, answered,
+# and restarted on it, with no status line or acknowledgement of its own.
+test_live_roll_through_the_finish_command() {
+  local dir id
+  dir=$(new_case finish-cmd)
+  id=$(cat "$dir/id")
+  printf 'finish' > "$dir/fake/answer-mode"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "finished: request acknowledged, and appended: paused [corr=" "$dir/fake/finish.out" \
+    "the request's finish command must succeed: $(cat "$dir/fake/finish.out" 2>/dev/null)"
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" \
+    "the gate must accept what the finish command wrote"$'\n'"$(cat "$dir/home/state/rollover/audit.log")"
+  assert_present "$dir/home/state/$id.inbox/handled/001.msg" "the request must be acknowledged"
+  assert_contains "$(cat "$dir/home/data/$id/brief.md")" "rerun the focused fixture." "the note must reach the successor"
+  pass "a worker that runs the request's finish command is restarted on its note"
+}
 
 test_a_busy_worker_is_asked_but_an_unknown_or_dead_one_is_not() {
   local dir id out rc
@@ -1832,6 +1862,7 @@ test_background_tasks_need_a_restart_list_at_the_gate
 test_gate_lets_running_tasks_ride_on_the_list_and_needs_a_fresh_record
 test_a_worker_with_no_stop_record_is_asked_and_the_gate_reads_the_count_after_its_answer
 test_live_roll_relaunches_with_the_note
+test_live_roll_through_the_finish_command
 test_a_busy_worker_is_asked_but_an_unknown_or_dead_one_is_not
 test_the_restart_still_waits_for_a_trusted_idle_after_the_answer
 test_a_busy_worker_gets_its_answer_wait_from_the_moment_it_reads

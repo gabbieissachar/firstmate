@@ -12,6 +12,7 @@
 #        fm-primary-control.sh status
 #        fm-primary-control.sh request --corr <corr> --handoff <path> [--percent <n>]
 #        fm-primary-control.sh answer <corr> done|blocked [<note>]
+#        fm-primary-control.sh note-check --corr <corr> --handoff <path>
 #        fm-primary-control.sh gate --corr <corr> --handoff <path>
 #        fm-primary-control.sh clear --corr <corr> --handoff <path> [--dry-run]
 #        fm-primary-control.sh rebind
@@ -53,6 +54,10 @@
 #           and its full text in state/rollover/primary-request.md, and prints
 #           the one line bin/fm-rollover.sh queues as the request's check:
 #           wake, which the Stop-hook rewake delivers at a turn boundary.
+# note-check Read-only: the gate's checks of the pointer document alone (charter
+#           checks 3 and 5 and the restart list counted at the request), for
+#           bin/fm-roll-finish.sh to run before it answers. Exit 1 with the
+#           reason when the gate would refuse the document.
 # answer    The primary's receipt for the open request: done once the whole
 #           /stow ran and its pointer document is written, or blocked with
 #           what it could not persist. Only the session holding the home lock
@@ -101,10 +106,10 @@
 #     native agent status is idle or done, and the pane's rendered footer is
 #     not Claude's busy signature;
 #   - a known background-task count in the session's gauge Stop record (unknown
-#     fails; any count above 0 is allowed, because the request asks the primary
-#     to stop those it can and to list the rest; gate and clear then need the
-#     count read from a Stop record written since the answer, and a restart list
-#     with at least that many entries);
+#     fails; any count above 0 is allowed, because /clear leaves those tasks
+#     running and the request asks the primary to list them; gate and clear then
+#     need the count read from a Stop record written since the answer, and a
+#     restart list with at least that many entries);
 #   - the composer is proven empty with no dialog open;
 #   - no wake waits in the durable wake queue, so no rewake is about to start
 #     a turn;
@@ -126,8 +131,8 @@
 #     refusal gives a count, not a line;
 #   - a gauge Stop record written at or after the answer, so the background
 #     task count describes the turn that answered, and a "## Restart list" with
-#     at least that many non-empty entries, since a task still running when the
-#     primary answers ends with the clear;
+#     at least that many non-empty entries, so the successor knows each task
+#     still running after the clear;
 #   - when the gauge counted background tasks as the request went out (recorded
 #     in the request as bg=), a "## Restart list" heading in the pointer document
 #     with at least that many non-empty entries; only that count is checked,
@@ -155,7 +160,7 @@ usage() {
 CMD=${1:-}
 case "$CMD" in
   -h|--help) usage; exit 0 ;;
-  register|wiring|hook|status|request|answer|gate|clear|rebind) shift ;;
+  register|wiring|hook|status|request|answer|note-check|gate|clear|rebind) shift ;;
   *) usage >&2; exit 2 ;;
 esac
 
@@ -429,9 +434,9 @@ check_crew() {
   return 0
 }
 
-# A known background-task count of any size passes: before a request (status)
-# the request asks the primary to stop those tasks, and after its answer (gate
-# and clear) gate_checks needs the restart list to cover what still runs.
+# A known background-task count of any size passes: /clear leaves those tasks
+# running, the request asks the primary to list them, and after its answer
+# (gate and clear) gate_checks needs the restart list to cover what runs.
 # <any-count> only changes the wording of the refusal for an unknown count.
 check_quiet() {  # [any-count]
   local verdict raw rendered bg composer
@@ -725,17 +730,21 @@ cmd_request() {
   rm -f "$ANSWER"
   {
     printf '# Context rollover request %s\n\n' "$CORR"
-    printf '%s\n\n' "Your context is at ${PERCENT:-its threshold}${PERCENT:+%} of its window, so firstmate will type /clear into this pane once you answer. That drops this conversation and keeps every durable record. Before anything else, do these in order."
-    printf '%s\n' "1. Run the whole /stow skill: every pass, not only its open-record persistence. Count everything the captain told you directly in this conversation - instructions, preferences, decisions, and corrections - as conversation-only knowledge that must be persisted to its durable home."
-    printf '%s\n' "2. Write a short pointer document for your successor at $HANDOFF: the next step; every item that existed only in this conversation, including each direct captain instruction, with where you persisted it; pointers to the records and files that hold your state; the skills your successor should load first; any recurring loop or scheduled job you run; and this session's id, $REC_SID. Put nothing sensitive in it - no secrets, credentials, tokens, or personal data. Every absolute path it names must exist; write a planned path without its leading slash."
+    printf '%s\n\n' "Your context is at ${PERCENT:-its threshold}${PERCENT:+%} of its window, so firstmate will type /clear into this pane once you answer. That drops this conversation and keeps every durable record, and whatever you run in the background keeps running. Before anything else, do these in order. Every model call now re-reads your whole conversation, so use as few as you can: put independent commands and checks in the same turn."
+    printf '%s\n' "1. Run this once: $(fm_roll_command fm-roll-facts.sh "$HANDOFF" "FM_HOME=$FM_HOME")"
+    printf '%s\n' "   $(fm_roll_facts_text)"
+    printf '%s\n' "2. Run the whole /stow skill: every pass, not only its open-record persistence. Count everything the captain told you directly in this conversation - instructions, preferences, decisions, and corrections - as conversation-only knowledge that must be persisted to its durable home."
+    printf '%s\n' "3. Write a short pointer document for your successor at $HANDOFF: the next step; every item that existed only in this conversation, including each direct captain instruction, with where you persisted it; pointers to the records and files that hold your state; the skills your successor should load first; any recurring loop or scheduled job you run; and this session's id, $REC_SID. Put nothing sensitive in it - no secrets, credentials, tokens, or personal data. Every absolute path it names must exist; write a planned path without its leading slash."
+    printf '%s\n' "   $(fm_roll_document_cases_text)"
     if [ -n "$dirty" ]; then
       named=$(printf '%s\n' "$dirty" | sed '/^$/d' | paste -sd ',' - | sed 's/,/, /g')
       printf '%s\n' "   Your working tree $(fm_meta_get "$REC" worktree) has uncommitted changes. Under a heading \"## Uncommitted changes\" in that document, name each of these paths and why it stays uncommitted: $named."
     fi
-    printf '%s\n' "   $(fm_rollover_restart_list_text "that document" "$bg")"
-    printf '%s\n' "3. Stop the background tasks and monitors you can stop without losing work (any still running when you answer ends with the clear, so it must be on the restart list), and answer or explicitly park every open decision."
-    printf '%s\n' "4. Then run: FM_HOME=$(shell_quote "$FM_HOME") $(shell_quote "$FM_ROOT/bin/fm-primary-control.sh") answer $CORR done"
-    printf '%s\n' "   If something you hold cannot be persisted, run the same command with \`blocked \"<what and why>\"\` in place of \`done\`, and the clear will not happen. Acknowledge this wake as usual, start no new work after answering, and end your turn."
+    printf '%s\n' "   $(fm_rollover_running_list_text "that document" "$bg")"
+    printf '%s\n' "4. Answer or explicitly park every open decision."
+    printf '%s\n' "5. Finish with this command, in the same turn as writing the document and after it: $(fm_roll_command fm-roll-finish.sh "$HANDOFF" "FM_HOME=$FM_HOME")"
+    printf '%s\n' "   It checks the document and records your done answer. If it refuses, it says what is wrong and records nothing: fix that and run it again."
+    printf '%s\n' "   If something you hold cannot be persisted, run FM_HOME=$(shell_quote "$FM_HOME") $(shell_quote "$FM_ROOT/bin/fm-primary-control.sh") answer $CORR blocked \"<what and why>\" instead, and the clear will not happen. Acknowledge this wake as usual, start no new work after answering, and end your turn."
   } > "$RDIR/primary-request.md" || die "cannot write the request text"
   printf 'rollover primary request %s: your context passed its rollover threshold - before anything else, read %s and follow it; firstmate types /clear into this pane only after your answer\n' \
     "$CORR" "$RDIR/primary-request.md"
@@ -753,6 +762,21 @@ cmd_answer() {  # <corr> <done|blocked> [<note>]
   publish "$ANSWER" "$(printf '%s\n' "corr=$corr" "verb=$verb" "session=$sid" "ts=$(date +%s)" "note=$(one_line "$note")")" \
     || die "cannot write $ANSWER"
   printf 'answered %s to rollover request %s\n' "$verb" "$corr"
+}
+
+cmd_note_check() {
+  parse_request_args "$@"
+  if [ "$(fm_meta_get "$REQUEST" corr)" != "$CORR" ] || [ "$(fm_meta_get "$REQUEST" handoff)" != "$HANDOFF" ]; then
+    no refused "no open rollover request $CORR names that pointer document"
+    report_no
+  fi
+  if [ ! -f "$HANDOFF" ] || [ -L "$HANDOFF" ] || [ ! -s "$HANDOFF" ]; then
+    no refused "there is no pointer document at $HANDOFF (a regular, non-empty file)"
+    report_no
+  fi
+  check_handoff "$HANDOFF" || report_no
+  check_restart_list "$HANDOFF" || report_no
+  printf 'ready: the pointer document for request %s checks out\n' "$CORR"
 }
 
 cmd_gate() {
@@ -826,6 +850,7 @@ case "$CMD" in
   status) cmd_status ;;
   request) cmd_request "$@" ;;
   answer) cmd_answer "$@" ;;
+  note-check) cmd_note_check "$@" ;;
   gate) cmd_gate "$@" ;;
   clear) cmd_clear "$@" ;;
   rebind) cmd_rebind ;;

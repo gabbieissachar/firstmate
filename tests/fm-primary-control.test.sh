@@ -345,7 +345,7 @@ test_status_allows_background_tasks() {
   out=$(pc "$DIR" status); expect_code 0 $? "a known background-task count must not stop status"$'\n'"$out"
   assert_contains "$out" "ready: " "status must read ready with background tasks running"
   out=$(run "$DIR" "$ROLLOVER" check --primary); expect_code 0 $? "check --primary must be eligible with background tasks"$'\n'"$out"
-  assert_contains "$out" 'it has 2 background tasks it would be asked to stop or list under "## Restart list"' \
+  assert_contains "$out" 'it has 2 background tasks it would be asked to list under "## Restart list" (the clear leaves them running)' \
     "the verdict must say how many tasks it would be asked to stop"
   rm -f "$DIR/home/state/ctx/$SID.stop.json"
   out=$(pc "$DIR" status); expect_code 3 $? "an unknown count must not read ready"$'\n'"$out"
@@ -365,12 +365,14 @@ test_restart_list_holds_the_clear() {
   HANDOFF="$DIR/handoffs/firstmate-rollover-restart.md"
   out=$(pc "$DIR" request --corr "$CORR" --handoff "$HANDOFF" --percent 40) || fail "fixture: request failed"$'\n'"$out"
   assert_grep "bg=2" "$DIR/home/state/rollover/.primary.request" "the request must record the background-task count"
-  assert_grep 'Under a heading "## Restart list" in that document, list every background task and monitor you started' \
+  assert_grep 'Under a heading "## Restart list" in that document, list every one still running, one entry per line, as "not needed: survives the clear - <what it is for>".' \
     "$DIR/home/state/rollover/primary-request.md" "the request must ask for the restart list"
   assert_grep "Your context gauge shows 2 running, so list at least 2 entries." "$DIR/home/state/rollover/primary-request.md" \
     "the request must name the count"
-  assert_grep "3. Stop the background tasks and monitors you can stop without losing work (any still running when you answer ends with the clear, so it must be on the restart list)" \
-    "$DIR/home/state/rollover/primary-request.md" "the request must tell the primary to stop what it can and list the rest"
+  assert_grep "Stop no background task, monitor or cron job: they keep running through the clear." \
+    "$DIR/home/state/rollover/primary-request.md" "the request must not ask the primary to stop anything"
+  assert_no_grep "Stop the background tasks and monitors you can stop" "$DIR/home/state/rollover/primary-request.md" \
+    "a session cleared in place keeps its background jobs"
   printf '# Handoff\n\nNext step: keep going.\n' > "$HANDOFF"
   in_primary "$DIR" "$(primary_cmd "$DIR" "$PCTL" answer "$CORR" 'done')" >/dev/null || fail "fixture: answer failed"
   set_gauge "$DIR" 40 400000 0 5
@@ -568,6 +570,53 @@ answer_request() {  # <case-dir>
   in_primary "$dir" "$(primary_cmd "$dir" "$PCTL" answer "$corr" 'done')" > "$dir/fake/answer.out" 2>&1
   : > "$dir/home/state/.wake-queue"
   set_gauge "$dir" 40 400000 0 1
+}
+
+# The same live roll with a stand-in that does only what the queued request
+# says: it runs the request's facts command, writes the document, and runs its
+# finish command, with one background task left running through the clear.
+follow_request() {  # <case-dir>
+  local dir=$1 req i=0 handoff facts finish
+  req="$dir/home/state/rollover/.primary.request"
+  while ! grep -q '^handoff=' "$req" 2>/dev/null; do
+    /bin/sleep 0.1
+    i=$((i + 1))
+    [ "$i" -lt 600 ] || return 1
+  done
+  /bin/sleep 0.3
+  handoff=$(sed -n 's/^handoff=//p' "$req")
+  facts=$(sed -n 's/^1\. Run this once: //p' "$dir/home/state/rollover/primary-request.md")
+  finish=$(sed -n 's/^5\. Finish with this command[^:]*: //p' "$dir/home/state/rollover/primary-request.md")
+  in_primary "$dir" "$(primary_cmd "$dir" bash -c "$facts")" > "$dir/fake/facts.out" 2>&1
+  printf '# Handoff\n\nNext step: carry on.\n\n## Restart list\n\n- not needed: survives the clear - the CI watch\n' > "$handoff"
+  in_primary "$dir" "$(primary_cmd "$dir" bash -c "$finish")" > "$dir/fake/finish.out" 2>&1
+  : > "$dir/home/state/.wake-queue"
+  set_gauge "$dir" 40 400000 1 1
+}
+
+test_live_roll_through_the_request_commands() {
+  local i=0 audit answerer
+  new_case commands
+  : > "$DIR/home/config/rollover-primary-live"
+  set_gauge "$DIR" 40 400000 1
+  printf 'successor-session-2\n' > "$DIR/fake/successor-sid"
+  follow_request "$DIR" &
+  answerer=$!
+  run "$DIR" "$ROLLOVER" tick >/dev/null
+  audit="$DIR/home/state/rollover/audit.log"
+  while [ ! -s "$audit" ] || [ -d "$DIR/home/state/rollover/.rolling" ]; do
+    /bin/sleep 0.2
+    i=$((i + 1))
+    [ "$i" -lt 900 ] || fail "the live roll never finished"$'\n'"$(cat "$DIR/home/state/rollover/log" 2>/dev/null)"
+  done
+  wait "$answerer"
+  assert_grep "(primary, read " "$DIR/fake/facts.out" "the facts command must read the primary's own request: $(cat "$DIR/fake/facts.out")"
+  assert_grep "note case: full (1 background tasks, " "$DIR/fake/facts.out" "a running task must make the case full"
+  assert_grep "answered done to rollover request" "$DIR/fake/finish.out" \
+    "the finish command must record the answer: $(cat "$DIR/fake/finish.out")"
+  assert_grep "outcome=cleared verify=pass" "$audit" "the roll must clear on that answer"$'\n'"$(cat "$audit")"
+  assert_equals "/clear" "$(typed "$DIR")" "a live roll must type exactly one /clear"
+  pass "a primary that follows the request's two commands is checked, answered, and cleared"
 }
 
 test_live_roll_asks_clears_and_rebinds() {
@@ -837,6 +886,7 @@ test_compaction_checks_hold_the_clear
 test_live_clear_types_exactly_one_clear
 test_rollover_dry_run_and_unregistered
 test_live_roll_asks_clears_and_rebinds
+test_live_roll_through_the_request_commands
 test_digest_names_the_primary_pointer_document
 test_a_leader_home_needs_the_opt_in_and_then_works_like_the_primary
 test_a_leader_clears_once_through_its_own_pass

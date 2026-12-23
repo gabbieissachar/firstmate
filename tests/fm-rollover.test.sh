@@ -86,7 +86,20 @@ answer_inbox() {
         [ "$mode" != silent ] || continue
         # An early acknowledgement releases the wait; the latest line is the answer.
         printf 'working [%s]: starting the stow\n' "$corr" >> "$status"
-        if [ "$mode" = blocked ]; then
+        if [ "$mode" = finish ]; then
+          # Only what the request says: run its facts command, write the pointer
+          # document, and run its finish command, which acknowledges the request
+          # and sends the done line. The turn's Stop hook then records.
+          handoff=$(printf '%s\n' "$body" | sed -n 's/.*pointer document for your successor at \(\/[^:]*\.md\):.*/\1/p' | head -1)
+          facts=$(printf '%s\n' "$body" | sed -n 's/^1\. Run this once: //p')
+          finish=$(printf '%s\n' "$body" | sed -n 's/^5\. Finish with this command[^:]*: //p')
+          FM_HOME=$home FM_TASK_INBOX=$(cat "$D/answer-inbox") CLAUDE_CODE_SESSION_ID=old-session-1 bash -c "$facts" > "$D/facts.out" 2>&1
+          printf '# Handoff\n\nNext step: keep watching.\n' > "$handoff"
+          FM_HOME=$home FM_TASK_INBOX=$(cat "$D/answer-inbox") bash -c "$finish" > "$D/finish.out" 2>&1
+          printf '{"v":1,"source":"stop","session_id":"old-session-1","input_tokens":400000,"background_tasks":0,"ts":%s}\n' \
+            "$(date +%s)" > "$(dirname "$status")/ctx/old-session-1.stop.json"
+          continue
+        elif [ "$mode" = blocked ]; then
           printf 'blocked [%s]: cannot persist the captain call about X\n' "$corr" >> "$status"
         elif [ "$mode" = ack ]; then
           :
@@ -594,6 +607,25 @@ test_live_roll_asks_waits_restarts_and_verifies() {
   pass "live: asks for the pointer document and the whole stow, waits for the answer, restarts, and verifies the successor"
 }
 
+# A mate that follows the request's commands reads the facts, is acknowledged,
+# answers on its parent channel, and is restarted on its document.
+test_live_roll_through_the_request_commands() {
+  local dir
+  dir=$(new_case finish-cmd)
+  : > "$dir/home/config/rollover-live"
+  printf 'schema=fm-secondmate-parent.v1\nroute=local\nparent_home=%s\n' "$dir/home" > "$dir/sm1-home/.fm-secondmate-parent"
+  printf '/.fm-secondmate-parent\n' >> "$(git -C "$dir/sm1-home" rev-parse --git-path info/exclude)"
+  printf 'finish' > "$dir/fake/persist-mode"
+  rollover "$dir" roll sm1 >/dev/null
+  assert_grep "(secondmate, read " "$dir/fake/facts.out" "the facts command must find the mate's request: $(cat "$dir/fake/facts.out" 2>/dev/null)"
+  assert_grep "finished: request acknowledged and done line sent" "$dir/fake/finish.out" \
+    "the request's finish command must succeed: $(cat "$dir/fake/finish.out" 2>/dev/null)"
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" \
+    "the gate must accept what the finish command wrote"$'\n'"$(cat "$dir/home/state/rollover/audit.log")"
+  assert_present "$dir/home/state/sm1.inbox/handled/001.msg" "the request must be acknowledged"
+  pass "a mate that runs the request's commands is restarted on its pointer document"
+}
+
 # A session with background tasks is asked to stop what it can and list them; the
 # gate then needs a list with at least as many entries as the count when it was
 # asked.
@@ -609,7 +641,7 @@ test_background_tasks_need_a_restart_list_at_the_gate() {
     "the request must ask for the restart list"
   assert_contains "$request" 'or "not needed: <why>"' "the request must allow a not-needed entry"
   assert_contains "$request" "Your context gauge shows 2 running, so list at least 2 entries." "the request must name the count"
-  assert_contains "$request" "3. Stop the background tasks and monitors you can stop without losing work (any still running when you reply ends with the restart, so it must be on the restart list), then reply" \
+  assert_contains "$request" "4. Stop the background tasks and monitors you can stop without losing work (any still running when you reply ends with the restart, so it must be on the restart list)." \
     "the second-mate request must tell the mate to stop what it can and list the rest"
   assert_contains "$request" "any still running when you answer ends with the restart, so each of those needs an entry" \
     "the restart-list paragraph must say a running task needs an entry"
@@ -815,6 +847,7 @@ test_no_answer_means_no_restart
 test_blocked_answer_is_held
 test_dirty_home_must_be_named
 test_live_roll_asks_waits_restarts_and_verifies
+test_live_roll_through_the_request_commands
 test_background_tasks_need_a_restart_list_at_the_gate
 test_gate_lets_running_tasks_ride_on_the_list_and_needs_a_fresh_record
 test_a_second_mate_that_opted_in_has_one_owner_with_its_parent

@@ -1755,7 +1755,7 @@ A crewmate or scout rolls only on a known busy-state read, with no open decision
 Idle is not required to be asked: a worker that is busy is asked too, and its request is read at its next tool call or, failing that, when its turn ends.
 An unknown or dead busy-state never passes, and a second mate must still read idle to be asked.
 Its request arrives through its steering inbox and asks it, at a safe stopping point, to commit what its instructions allow, write everything conversation-only down (a scout into its report too), and write a note for its successor to `data/<id>/handoffs/<UTC>.md` in the shape "The hand-off note" below describes.
-A worker answers on its status log with a correlated `paused` line when it is ready or a correlated `working` line to decline; it never answers with done, which would mean its task is finished.
+A worker answers on its status log with a correlated `paused` line when it is ready, which the request's finish command appends, or a correlated `working` line to decline; it never answers with done, which would mean its task is finished.
 It is relaunched through `bin/fm-control.sh <id> relaunch --note-file` with that note, behind a wrapper and a facts block, which lands in its brief as a progress note, only after its own answer, a scout's report written since the request, a restart list that covers what it still runs (below), and a fresh quiet-state read, which for a worker that was busy when asked means a trusted idle.
 The worker's note is not held for leaving out an uncommitted path: the facts block lists them from git, and the note only says why they are uncommitted.
 A second mate's pointer document still has to name each of its home's uncommitted paths.
@@ -1769,12 +1769,25 @@ A worker launched before that wiring keeps its old settings until its next relau
 A request read but never answered is left running under the same stuck-recovery notice as a mate.
 A worker that answered ready but is not restarted gets one message calling the roll off, so it does not wait for a restart that is not coming.
 
+### Writing the note in few calls
+
+Each model call a session makes to write its note re-reads the whole conversation.
+Every request therefore asks for three things in as few turns as possible: one command for the facts, the note, and one command to finish, with independent commands and checks in the same turn.
+`bin/fm-roll-facts.sh <note>` prints what the note needs in one result: the git state, the status log tail, open decisions, unread messages and captain notes, open pending replies, the background tasks and cron jobs of the session's last gauge Stop record, and which of two cases the note is.
+The lean case is a clean working copy with nothing running and no open decision or reply, so the facts are already on disk and the note carries only the reasoning, the next step, and anything surprising.
+Otherwise the note is the full case, and it also says what each uncommitted change, running job, open decision and pending reply is for.
+The script's header owns that rule.
+The case changes what the session writes, not what the gate requires, and the headings are the same in both.
+`bin/fm-roll-finish.sh <note>` runs the gate's checks on the note and, only when they pass, acknowledges the request and gives the session's ready answer.
+The successor's checks and score (below) do not depend on either command.
+A second mate and a session cleared in place are also asked to run the whole `/stow`, so they use more calls than a crewmate or scout.
+
 ### The hand-off note for crewmates and scouts
 
 The note is one note kept current, under fixed headings, with the facts that code can read written by code, so the worker writes only what code cannot know.
 The worker writes a title line, then `## Pending asks`, `## Done`, `## In progress`, `## Next`, `## Constraints`, `## Exact ids`, and `## Unverified`, plus `## Restart list` and `## Uncommitted changes` where they apply.
 Each finished item is one line, `done: <what> | evidence: <path or commit>`, and `## Next` holds at most six numbered steps with item 1 runnable now.
-The request asks for at most 4000 bytes.
+The request asks for at most 4000 bytes, and under 1500 in the lean case.
 The gate refuses a note over `FM_ROLLOVER_NOTE_MAX` (6000 bytes by default), a note missing one of the seven headings, and a note carrying a line only firstmate writes (a marker line below, or the `Facts at roll time` block).
 A refused note gets one correction message and one more answer, and the gate then reads the corrected note again; a second fault holds the roll, and the worker is told the roll is off.
 
@@ -1801,9 +1814,12 @@ The record also carries `note_bytes=`, the size of the worker's note, and `note=
 A session with background tasks or monitors still rolls: a known count above 0 in its gauge Stop record does not make it ineligible.
 A worker with no Stop record at all also still rolls, with its count unknown: a worker held in one long turn has never ended a turn, so it has none.
 A second mate always has one, because it must read idle, so an unknown count still refuses a second mate.
-Every request, for a second mate, a crewmate or scout, and the primary, asks the session to stop the background tasks and monitors it can stop without losing work, and to list every one it started under a `## Restart list` heading in its pointer document or note.
+The roll of a second mate, a crewmate, or a scout restarts the agent's process, so its request asks the session to stop the background tasks and monitors it can stop without losing work, and to list every one it started under a `## Restart list` heading in its pointer document or note.
 Each entry gives the exact command the successor runs to start it again, or `not needed: <why>` (finished, or one that survives the restart).
-A task still running when the session answers ends with the restart, because the agent exits, so each of those needs an entry.
+A task still running when that session answers ends with the restart, because the agent exits, so each of those needs an entry.
+A worker's request also asks for each cron job or scheduled wake-up, which ends with the restart too.
+The primary, and a leader rolling its own session, are cleared in place, and `/clear` leaves their background tasks and cron jobs running.
+Their request asks them to stop nothing and to list each one still running as `not needed: survives the clear - <what it is for>`.
 The successor is told to start those entries again: a second mate's or the primary's session-start digest says so on its first line, and a worker's note opens that list with a line telling it to.
 The count is recorded with the attempt as the request goes out, or as unknown when there was none.
 After the answer the gate needs a count from a gauge Stop record written since the answer, so a stale record cannot pass, and it does not need 0.
@@ -1891,6 +1907,7 @@ When several live sessions are eligible in one pass, the one whose cache is warm
 ### The primary session
 
 The primary, the captain's own Claude session in a home that is not a secondmate home, rolls in place: it is asked for its pointer document and the whole `/stow` through the wake queue, so the request lands at a turn boundary, and after its own answer firstmate types `/clear` into its pane.
+Its background tasks and cron jobs stay running through that clear, so the request has it list them instead of stopping them ("Background tasks and the restart list" above).
 `bin/fm-primary-control.sh` is its control plane, and its header owns the record, the pane-identity checks, the quiet-state checks, the governor charter's five compaction checks, and the clear itself.
 The primary is judged only after it runs `bin/fm-primary-control.sh register` from its own Claude session in a Herdr pane, and its Claude settings need the entries `bin/fm-primary-control.sh wiring` prints: its busy-state hooks, the context gauge, and a session-start entry so the successor's digest names the pointer document on its first line.
 It has its own switch pair, because typing into the captain's own pane has the highest blast radius.

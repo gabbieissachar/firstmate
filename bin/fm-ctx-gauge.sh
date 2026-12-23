@@ -17,8 +17,9 @@
 # stop        a Claude Code Stop-hook step. Reads the Stop input on stdin,
 #             takes the input-side token count from the newest main-thread
 #             usage line of the session's own transcript tail and the
-#             background_tasks and session_crons counts from the input, and
-#             replaces <state-dir>/ctx/<session>.stop.json. Prints nothing.
+#             background_tasks and session_crons counts from the input, with
+#             what each of those is (below), and replaces
+#             <state-dir>/ctx/<session>.stop.json. Prints nothing.
 # session     prints one JSON object for one session from its two records
 #             alone, resolved by the report rule below: session_id, source,
 #             percent, window, window_inferred, input_tokens, ts,
@@ -59,7 +60,12 @@
 #   <session>.stop.json  written by stop: source "stop", session_id, cwd,
 #                        project_dir ($CLAUDE_PROJECT_DIR), transcript_path,
 #                        model, input_tokens, usage_ts (the usage line's own
-#                        timestamp), background_tasks, session_crons, ts.
+#                        timestamp), background_tasks, session_crons, ts, and
+#                        background_task_list and session_cron_list, which say
+#                        what the counted items are (bin/fm-roll-facts.sh):
+#                        a task's type, status, description and command, a
+#                        cron's schedule, recurring, loop and prompt, at most
+#                        50 of each and each text cut to 200 characters.
 # A field the source did not provide is null, and null always reads as unknown:
 # used_percentage is null early in a session and after /compact, a compaction
 # boundary after the newest usage line makes the transcript count unknown, and
@@ -212,8 +218,14 @@ cmd_stop() {  # <state-dir>
   part=$(printf '%s' "$input" | jq -c '
     def str: if type == "string" and . != "" then . else null end;
     def count: if type == "array" then length else null end;
+    def short: if type == "string" and . != "" then .[0:200] else null end;
+    def listed(f): if type == "array" then [.[0:50][] | if type == "object" then f else {} end] else null end;
     {session_id: (.session_id | str), cwd: (.cwd | str), transcript_path: (.transcript_path | str),
-     background_tasks: (.background_tasks | count), session_crons: (.session_crons | count)}' 2>/dev/null) || return 0
+     background_tasks: (.background_tasks | count), session_crons: (.session_crons | count),
+     background_task_list: (.background_tasks | listed({type: (.type | short), status: (.status | short),
+       description: (.description | short), command: (.command | short)})),
+     session_cron_list: (.session_crons | listed({schedule: (.schedule | short),
+       recurring: (.recurring == true), loop: (.loop == true), prompt: (.prompt | short)}))}' 2>/dev/null) || return 0
   sid=$(printf '%s' "$part" | jq -r '.session_id // empty' 2>/dev/null)
   ctx_session_ok "$sid" || return 0
   transcript=$(printf '%s' "$part" | jq -r '.transcript_path // empty' 2>/dev/null)
