@@ -66,9 +66,9 @@ fm_secondmate_rollover_request() {  # <handoff-path> [<dirty-paths>] [<backgroun
   printf '%s\n' "Context rollover: your session has passed its context threshold, so I am about to restart your agent to save tokens. The restart drops this conversation and keeps every durable record. Before that, do these in order. Every model call now re-reads your whole conversation, so use as few as you can: put independent commands and checks in the same turn."
   printf '%s\n' "1. Run this once: $(fm_roll_command fm-roll-facts.sh "$handoff" ${inbox:+"FM_TASK_INBOX=$inbox"})"
   printf '%s\n' "   It acknowledges this message, so do not do that yourself. $(fm_roll_facts_text)"
-  printf '%s\n' "2. Run the whole /stow skill: every pass, not only its open-record persistence. Count everything the captain told you directly in this conversation - instructions, preferences, decisions, and corrections - as conversation-only knowledge that must be persisted to its durable home."
+  printf '%s\n' "2. $(fm_roll_stow_text)"
   printf '%s\n' "3. Write a short pointer document for your successor at $handoff: the next step; every item that existed only in this conversation, including each direct captain instruction, with where you persisted it; pointers to the records and files that hold your state; the skills your successor should load first; any recurring loop or scheduled job you run, so your successor can start it again; and nothing sensitive - no secrets, credentials, tokens, or personal data."
-  printf '%s\n' "   $(fm_roll_document_cases_text)"
+  printf '%s\n' "   $(fm_roll_document_text)"
   if [ -n "$dirty" ]; then
     named=$(printf '%s\n' "$dirty" | sed '/^$/d' | paste -sd ',' - | sed 's/,/, /g')
     printf '%s\n' "   Your home has uncommitted changes. Under a heading \"## Uncommitted changes\" in that document, name each of these paths and why it stays uncommitted: $named."
@@ -80,15 +80,22 @@ fm_secondmate_rollover_request() {  # <handoff-path> [<dirty-paths>] [<backgroun
   printf '%s\n' "   If a command cannot run at all (your permission mode refuses it), do its part by hand: check what it would print or check yourself, and reply done on your parent channel yourself, naming the document."
 }
 
-# What a request says the facts command prints (bin/fm-roll-facts.sh owns the
-# output and the note case).
+# The three sentences a second mate's request and the primary's
+# (bin/fm-primary-control.sh cmd_request) share: what the facts command prints
+# (bin/fm-roll-facts.sh owns the output), the /stow pass, and what the document
+# carries. Both keep the whole /stow and the full document every time, so the
+# knowledge and what was done reach the successor even when nothing is open.
+# A crewmate's or scout's request is bin/fm-rollover.sh worker_request.
 fm_roll_facts_text() {
-  printf '%s' "It prints in one result what your note needs - the git state, status lines, open decisions, unread messages, pending replies, background tasks and cron jobs - and which note case applies, lean or full. Do not check any of those one by one."
+  printf '%s' "It prints in one result what your note needs - the git state, status lines, open decisions, unread messages, pending replies, background tasks and cron jobs, a \"done since the last roll\" block, and what your /stow pass would otherwise look up. Load the /stow skill in that same turn. Do not check or search for any of those one by one."
 }
 
-# The two shapes of a second mate's or the primary's pointer document.
-fm_roll_document_cases_text() {
-  printf '%s' "Lean case: what code can read is already on disk, so keep the document short: the next step, the reasoning behind it, anything surprising, and whatever you held only in this conversation, with where you persisted it. Full case: also say what each uncommitted change, running job, open decision and pending reply the facts name is for, and what happens to it next."
+fm_roll_stow_text() {
+  printf '%s' "Run the whole /stow skill: every pass, not only its open-record persistence. Count everything the captain told you directly in this conversation - instructions, preferences, decisions, and corrections - as conversation-only knowledge that must be persisted to its durable home. The facts already give what was done, your open records, where knowledge goes and the budget report to read before writing: do not look those up again, read the memory files it needs in one turn, and stow the knowledge that is not yet in a file."
+}
+
+fm_roll_document_text() {
+  printf '%s' "Write it in full every time, even when nothing is open. Under a heading \"## Done since the last roll\" in it, put what that block lists, cut to what your successor needs (keep ids, commits and the captain's answers), and add what you did that no record shows. Give the reasoning behind the next step and anything surprising, and say what each uncommitted change, running job, open decision and pending reply the facts name is for, and what happens to it next."
 }
 
 # The restart-list contract every rollover variant shares (bin/fm-rollover.sh

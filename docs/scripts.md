@@ -32,6 +32,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-roll-payback.sh`     | Report whether each restarted context rollover paid back, one JSON line per roll in `state/rollover/payback.jsonl` plus a table and totals |
 | `fm-primary-control.sh`  | Control plane for the primary's context rollover: its pane and session record, busy-state hook, request and answer, compaction checks, and the one verified `/clear`; a secondmate home that opted in with `config/rollover-primary-leader` uses it for its own session |
 | `fm-rollover-owner-lib.sh` | Lease, attempt stamp, and bound that give a leader's session one owner at a time between its parent's pass and its own home's pass |
+| `fm-roll-done-lib.sh`    | What a second mate or a home's own session did since its last rollover, and what its `/stow` pass would look up |
 | `fm-roll-facts.sh`       | One result with everything a rollover note needs, and whether the note is the lean or the full case |
 | `fm-roll-finish.sh`      | Check a rollover note, acknowledge its request, and give the session's ready answer in one call |
 | `fm-roll-request-lib.sh` | Find the open rollover request that names a note, and build the commands a request names |

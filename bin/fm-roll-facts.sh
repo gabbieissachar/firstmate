@@ -21,12 +21,17 @@
 # Background tasks and cron jobs are those of the session's last gauge Stop
 # record (bin/fm-ctx-gauge.sh), so they are as of the end of its last turn.
 #
-# Note case (this header owns the rule): lean when the working copy has no
-# uncommitted change, that Stop record counts no background task and no cron
-# job, and no decision or pending reply is open; full otherwise, and full
-# whenever one of these cannot be read. A captain hold, which is a decision
-# parked on purpose, does not count. An unread message does not change the
-# case: it stays in its inbox for the successor.
+# For a second mate, and for this home's own session, it also prints what that
+# session did since its last roll and what its /stow pass would look up;
+# bin/fm-roll-done-lib.sh owns both blocks. A crewmate or scout gets neither.
+#
+# Note case (this header owns the rule): a second mate and this home's own
+# session always write the full note. A crewmate or scout writes the lean one
+# when the working copy has no uncommitted change, that Stop record counts no
+# background task and no cron job, and no decision or pending reply is open;
+# full otherwise, and full whenever one of these cannot be read. A captain hold,
+# which is a decision parked on purpose, does not count. An unread message does
+# not change the case: it stays in its inbox for the successor.
 #
 # Exit codes: 0 printed; 1 no rollover request names <note>, or no roll waits
 # for it any more; 2 usage.
@@ -61,6 +66,8 @@ fi
 . "$SCRIPT_DIR/fm-secondmate-parent-lib.sh"
 # shellcheck source=bin/fm-roll-request-lib.sh
 . "$SCRIPT_DIR/fm-roll-request-lib.sh"
+# shellcheck source=bin/fm-roll-done-lib.sh
+. "$SCRIPT_DIR/fm-roll-done-lib.sh"
 
 fm_roll_find "$NOTE" || { echo "error: $FM_ROLL_ERROR" >&2; exit 1; }
 KIND=$FM_ROLL_KIND CORR=$FM_ROLL_CORR
@@ -274,8 +281,43 @@ case "$CRONS" in
   *) full_because "$CRONS cron jobs" ;;
 esac
 
-if [ -z "$WHY" ]; then
-  echo 'note case: lean (clean working copy, nothing running, no open decision or reply)'
-else
-  printf 'note case: full (%s)\n' "$WHY"
+# --- what a home's own session did, and what its /stow needs --------------------
+
+# The session's own home, and where it is supervised: a main session is
+# supervised nowhere.
+OWN_HOME='' OWN_DATA='' OWN_CONFIG='' UP_STATE='' UP_ID=''
+case "$KIND" in
+  secondmate)
+    OWN_HOME=$WORK OWN_DATA=$WORK/data OWN_CONFIG=$WORK/config
+    UP_STATE=$FM_ROLL_STATE UP_ID=$FM_ROLL_ID
+    ;;
+  primary)
+    OWN_HOME=${FM_HOME:-}
+    OWN_DATA=${FM_DATA_OVERRIDE:-$OWN_HOME/data}
+    OWN_CONFIG=${FM_CONFIG_OVERRIDE:-$OWN_HOME/config}
+    # A leader rolling itself is also supervised in its parent home.
+    LEADER_ID=$(sed -n '1p' "$OWN_HOME/.fm-secondmate-home" 2>/dev/null)
+    case "$LEADER_ID" in ''|*[!A-Za-z0-9._-]*) LEADER_ID='' ;; esac
+    if [ -n "$LEADER_ID" ] && fm_secondmate_parent_record_parse "$OWN_HOME/.fm-secondmate-parent" \
+      && [ "$FM_SECONDMATE_PARENT_ROUTE" = local ]; then
+      UP_STATE=$FM_SECONDMATE_PARENT_HOME/state UP_ID=$LEADER_ID
+    fi
+    ;;
+esac
+if [ -n "$OWN_HOME" ] && [ -d "$OWN_HOME" ]; then
+  fm_roll_done_block "$OWN_HOME" "$HOME_STATE" "$OWN_DATA" "$WORK" "$UP_STATE" "$UP_ID"
+  fm_roll_stow_block "$OWN_HOME" "$OWN_DATA" "$OWN_CONFIG"
 fi
+
+case "$KIND" in
+  primary|secondmate)
+    printf 'note case: full (%s)\n' "${WHY:-a home session always writes the full note}"
+    ;;
+  *)
+    if [ -z "$WHY" ]; then
+      echo 'note case: lean (clean working copy, nothing running, no open decision or reply)'
+    else
+      printf 'note case: full (%s)\n' "$WHY"
+    fi
+    ;;
+esac

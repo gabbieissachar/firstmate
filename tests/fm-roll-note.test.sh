@@ -16,8 +16,9 @@
 #      the worker's status log or the second mate's parent channel. A scout
 #      with no report written since the request is refused.
 #   3. Once no roll waits for the request, neither command acts on it.
-#   4. The second mate's request names both commands and both note cases, and
-#      the in-place restart list asks to stop nothing.
+#   4. The second mate's request names both commands, and the in-place restart
+#      list asks to stop nothing. Its done-since and /stow blocks and the whole
+#      request text are in tests/fm-roll-done.test.sh.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -284,8 +285,7 @@ test_mate_and_in_place_request_text() {
   text=$(bash -c '. "$1/bin/fm-secondmate-restart-lib.sh"; fm_secondmate_rollover_request /m/data/handoffs/n.md "" 2' _ "$ROOT")
   assert_contains "$text" "1. Run this once: '$ROOT/bin/fm-roll-facts.sh' '/m/data/handoffs/n.md'" "the mate must read the facts in one call"
   assert_contains "$text" "'$ROOT/bin/fm-roll-finish.sh' '/m/data/handoffs/n.md'" "the mate must finish in one call"
-  assert_contains "$text" "Lean case: " "the lean shape must be described"
-  assert_contains "$text" "Full case: " "the full shape must be described"
+  assert_contains "$text" "Write it in full every time" "a mate always writes the full document"
   assert_contains "$text" "put independent commands and checks in the same turn" "the mate must be asked to batch"
   assert_contains "$text" "Stop the background tasks and monitors you can stop" "a restarted mate still stops its tasks"
   text=$(bash -c '. "$1/bin/fm-secondmate-restart-lib.sh"; fm_secondmate_rollover_request /m/data/handoffs/n.md "" 0 /s/t1.inbox' _ "$ROOT")
