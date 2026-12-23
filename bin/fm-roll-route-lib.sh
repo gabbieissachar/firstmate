@@ -134,8 +134,8 @@ fm_roll_ring_claude_herdr() {  # <home> <record>
   esac
 }
 
-# Picks the route from the primary registration and runs <verb> (ring or find)
-# of it. Runs only inside a public function's subshell.
+# Picks the route from that record and runs <verb> (ring or find) of it. Runs
+# only inside a public function's subshell.
 _fm_roll_route() {  # <ring|find> <home> <state>
   local record route harness backend
   if ! _fm_roll_load; then
