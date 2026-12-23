@@ -1853,6 +1853,7 @@ The optional local, gitignored `config/rollover` file holds one tunable per line
 
 The earlier percent key `threshold` is ignored, and `bin/fm-rollover.sh report` says so while a line of it remains.
 The threshold counts tokens because a model's percent can count against a smaller size than the window it reports, which made a percent threshold roll far earlier than intended.
+A session whose window is smaller than the threshold never reaches it: a 200,000-token model under the default needs its own `threshold-tokens` line, under its window and at or above 174000 (twice `floor`).
 An attempt is any roll that sent its request, restarted or not, because writing everything down is the cost.
 The long `min-interval` is counted from the start of an attempt that restarted the session, or is still under way.
 Blank lines and lines starting with `#` are skipped, and any other malformed line stops every roll until it is fixed.
@@ -1881,6 +1882,7 @@ A roll that ends `failed` (the restart's outcome is unknown) keeps the long inte
 `max-load` (8 per CPU) keeps a roll from starting on a host so busy that its relaunch and successor check would time out.
 It is right for a session just over its threshold, which can wait for a quieter pass, and wrong for one near its window: on a host whose load stayed far above the bound for a night, sessions at 77 to 93 percent were skipped every pass.
 A session at or above `high-water` (60 percent by default) is therefore judged against `max-load-urgent` instead, three times `max-load` unless set, and never below it.
+`high-water` still reads the gauge's percent, so where that percent counts against a smaller size than the window, a session can be past it as soon as it reaches the token threshold.
 The cost is that such a roll starts on a loaded host, so its request, its relaunch and its successor check run slower and compete with the work that makes the load, and a roll that runs out of its waits is held and tried again on the retry clock.
 The alternative cost is higher: a session that waits for a quiet host reaches the end of its window and is compacted, which loses the conversation with no hand-off note.
 
