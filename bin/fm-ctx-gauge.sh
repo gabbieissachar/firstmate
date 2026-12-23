@@ -20,16 +20,18 @@
 #             background_tasks and session_crons counts from the input, with
 #             what each of those is (below), and replaces
 #             <state-dir>/ctx/<session>.stop.json. Prints nothing.
-# session     prints one JSON object for one session, resolved by the source
-#             rule below: session_id, source, percent, window, window_inferred,
+# session     prints one JSON object for one session from its two records
+#             and, when neither is current, its transcript (the source rule
+#             below): session_id, source, percent, window, window_inferred,
 #             input_tokens, ts, background_tasks, stop_ts (the Stop record's
 #             own time), usage_epoch (the session's last model call, from the
 #             Stop record's usage_ts or the transcript; null when not known),
 #             and cache_kind and cache_age_s (a transcript reading only: the
 #             kind of its last prompt-cache write, 5m or 1h, and its age). It
-#             reads no busy-state, and a transcript tail only when no record is
-#             current, so a periodic check can afford it; with no record and no
-#             transcript count every field but session_id is null.
+#             reads no busy-state, and a transcript tail only when there is no
+#             record or the file was written since, so a periodic check can
+#             afford it; with no record and no transcript count every field but
+#             session_id is null.
 # task        prints the same object for a crewmate's or scout's current
 #             session, which has no state/.lock-session to name it: the
 #             session of the newest statusline record written since the task's

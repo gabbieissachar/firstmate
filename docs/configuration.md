@@ -1920,6 +1920,7 @@ The log is read this way only when there is no record, or when its last model ca
 A size read from the log is labelled: the verdict, the pass's log lines and `bin/fm-rollover.sh report` add "its size is read from its transcript, not the gauge", and `bin/fm-ctx-gauge.sh report` shows `transcript` as its source.
 The log holds no background-task count, which only a Stop record has, so every rule about that count applies as to a session with no current Stop record: a second mate, a leader, and the primary are sized from the log but are not rolled until a Stop record is written.
 A crewmate or scout is found only by its statusLine record, so one that never wrote a record is not judged.
+One whose records stopped is sized from its log and is not asked either, because no Stop record would follow its answer.
 
 ### The primary session
 

@@ -130,7 +130,7 @@ test_stale_records_give_way_and_lose_their_background_count() {
   # The path a record names is read even when it is under no known config root.
   mkdir -p "$TMP_ROOT/elsewhere"
   call "$t" 260000 >"$TMP_ROOT/elsewhere/s1.jsonl"
-  rm -f "$STATE/ctx/s1.stop.json"
+  mv "$STATE/ctx/s1.stop.json" "$STATE/s1.stop.spare"
   statusline_record "$old" 120000 "$TMP_ROOT/elsewhere/s1.jsonl"
   expect "$(read_s1)" '[.source, .input_tokens]' '["transcript",260010]' "the record's own transcript path must be read"
   pass "stale records give way to the transcript and their background-task count reads unknown"

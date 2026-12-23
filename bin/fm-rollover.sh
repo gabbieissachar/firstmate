@@ -136,7 +136,9 @@
 # A size the gauge could only read from the session's own transcript
 # (bin/fm-ctx-gauge.sh owns that source rule) is judged like any other, and every
 # verdict on it says so. Such a reading has no background-task count, so the
-# count rule above applies as to a session with no current Stop record.
+# count rule above applies as to a session with no current Stop record, and a
+# worker sized this way is not asked at all: its records stopped, so no Stop
+# record would follow its answer.
 #
 # Workers (crewmates and scouts). A worker is not a supervisor, so it is not
 # asked to run /stow, which curates a firstmate home's memory; the request
@@ -1212,6 +1214,11 @@ judge_quiet_worker() {  # <id>
   esac
   if msg=$(fm_task_inbox_oldest_unhandled "$STATE" "$id"); then
     rv ineligible "it has not handled the steering message ${msg##*/} yet"; return 1
+  fi
+  # A size read from the transcript means its gauge records stopped, so no Stop
+  # record would follow its answer and the gate could never pass.
+  if [ "$RV_SRC" = transcript ]; then
+    rv ineligible "its gauge records stopped, so no Stop record would follow its answer"; return 1
   fi
   # A gauge that stopped being written while the session went on working does
   # not describe it: its percent, its background-task count, and its cache clock

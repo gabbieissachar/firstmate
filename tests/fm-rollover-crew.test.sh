@@ -1768,6 +1768,14 @@ test_a_gauge_that_stopped_while_the_session_went_on_is_not_trusted() {
   expect_refusal "$dir" "so the gauge does not describe the session running now" "the verdict must say why"
   set_gauge "$dir" 40 1000000 400000 0 old-w-1 300
   rollover "$dir" check "$id" >/dev/null || fail "a gauge written within an hour of the status log must be trusted"
+  # The session's own log shows it went on working, so its size is known, but
+  # with its records stopped no Stop record could pass the gate.
+  set_gauge "$dir" 40 1000000 400000 0 old-w-1 8000
+  mkdir -p "$dir/user-home/.claude/projects/-w"
+  printf '{"type":"assistant","timestamp":"%s","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10,"cache_read_input_tokens":499990}}}\n' \
+    "$(iso_ago 5)" > "$dir/user-home/.claude/projects/-w/old-w-1.jsonl"
+  expect_refusal "$dir" "its gauge records stopped, so no Stop record would follow its answer; its size is read from its transcript" \
+    "a worker sized from its transcript must not be asked"
   # A task that is over is reported as over, not as a stale gauge.
   set_gauge "$dir" 40 1000000 400000 0 old-w-1 8000
   printf 'done [at=%s]: ready in branch x\n' "$(date +%s)" >> "$dir/home/state/$id.status"

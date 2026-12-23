@@ -662,25 +662,27 @@ test_live_roll_asks_clears_and_rebinds() {
 test_a_reopened_leader_is_sized_from_its_transcript() {
   local out log
   new_case leader-reopened leader
-  rm -f "$DIR/parent/state/ctx/$SID.json" "$DIR/parent/state/ctx/$SID.stop.json"
+  mv "$DIR/parent/state/ctx/$SID.json" "$DIR/parent/state/ctx/$SID.stop.json" "$DIR/"
   log="$DIR/claude/projects/-w/$SID.jsonl"
   mkdir -p "${log%/*}"
   printf '{"type":"assistant","timestamp":"%s","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10,"cache_read_input_tokens":399990}}}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" > "$log"
+  # HOME is a throwaway: the gauge also searches its Claude accounts for a log.
+  local -a reopened=(env HOME="$DIR/user-home" CLAUDE_CONFIG_DIR="$DIR/claude" "$ROLLOVER")
 
-  out=$(run "$DIR" env CLAUDE_CONFIG_DIR="$DIR/claude" "$ROLLOVER" check --primary); expect_code 1 $? "no Stop record must still hold the roll"$'\n'"$out"
+  out=$(run "$DIR" "${reopened[@]}" check --primary); expect_code 1 $? "no Stop record must still hold the roll"$'\n'"$out"
   assert_contains "$out" "its background-task count is unknown (its gauge has no current Stop record); its size is read from its transcript, not the gauge" \
     "the size must be accepted from the transcript and labelled, and the background-count rule kept"
-  out=$(run "$DIR" env CLAUDE_CONFIG_DIR="$DIR/claude" "$ROLLOVER" report)
+  out=$(run "$DIR" "${reopened[@]}" report)
   assert_contains "$out" "its size is read from its transcript, not the gauge" "the report line must label the reading"
 
-  rm -f "$log"
-  out=$(run "$DIR" env CLAUDE_CONFIG_DIR="$DIR/claude" "$ROLLOVER" check --primary)
+  mv "$log" "$log.spare"
+  out=$(run "$DIR" "${reopened[@]}" check --primary)
   assert_contains "$out" "no gauge record for session $SID, so its context is unknown" \
     "with no transcript either the context must stay unknown"
 
   set_gauge "$DIR" 40 400000 0
-  out=$(run "$DIR" env CLAUDE_CONFIG_DIR="$DIR/claude" "$ROLLOVER" check --primary); expect_code 0 $? "a current record must judge as before"$'\n'"$out"
+  out=$(run "$DIR" "${reopened[@]}" check --primary); expect_code 0 $? "a current record must judge as before"$'\n'"$out"
   assert_not_contains "$out" "read from its transcript" "a gauge reading must not be labelled as a transcript one"
   pass "a reopened leader is sized from its transcript, says so, and stays held until a Stop record counts its background tasks"
 }
