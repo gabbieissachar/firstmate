@@ -1778,7 +1778,7 @@ test_a_gauge_that_stopped_while_the_session_went_on_is_not_trusted() {
 
 test_the_report_names_the_blocker_since_when_and_the_next_try() {
   local dir id out line now
-  dir=$(new_case report)
+  dir=$(new_case report-second)
   id=$(cat "$dir/id")
   now=$(date +%s)
   out=$(rollover "$dir" report)
