@@ -528,7 +528,72 @@ test_crew_state_names_the_session_that_moved() {
   control "$dir" lane adopt --session bc-39-design >/dev/null || fail "adopt should succeed"
   out=$(run_merged "$dir" "$CREW_STATE" lane)
   assert_not_contains "$out" "backend target gone" "an adopted task no longer reads as gone"
+
+  # A long-lived host holds far more session records than open panes, and the
+  # lookup reads only the records an open pane reports. It must still answer the
+  # same in that crowd as it does beside one record.
+  new_case
+  dir=$CASE
+  add_crowd "$dir"
+  out=$(run_merged "$dir" "$CREW_STATE" lane)
+  assert_contains "$out" "registered session bc-39-design is live in pane w1:p9" \
+    "the moved session is named among 400 records and 60 other panes"
+
+  # An id that merely contains the live one belongs to a different session.
+  register_session "$dir" bc-39-design "$SID-older"
+  out=$(run_merged "$dir" "$CREW_STATE" lane)
+  assert_contains "$out" "backend target gone: fmlab:w1:p7" "the old pane is still reported gone"
+  assert_not_contains "$out" "registered session" "a record whose id only contains the live id is not named"
+
+  # Two sessions that both qualify leave nothing to suggest.
+  new_case
+  dir=$CASE
+  add_crowd "$dir"
+  add_pane "$dir" w1:p10 w1:t10 w1 claude idle 0b7f2a11-second-session '' "$dir/wt" bc-40
+  register_session "$dir" bc-40-design 0b7f2a11-second-session
+  out=$(run_merged "$dir" "$CREW_STATE" lane)
+  assert_contains "$out" "backend target gone: fmlab:w1:p7" "the old pane is reported gone"
+  assert_not_contains "$out" "registered session" "two qualifying sessions print no hint"
+
+  # With no agent in any pane there is no id to look for.
+  new_case
+  dir=$CASE
+  add_crowd "$dir"
+  awk -F'\t' -v OFS='\t' '{ $4 = "" } { print }' "$dir/fake/panes.tsv" > "$dir/fake/panes.new"
+  mv "$dir/fake/panes.new" "$dir/fake/panes.tsv"
+  out=$(run_merged "$dir" "$CREW_STATE" lane)
+  assert_contains "$out" "backend target gone: fmlab:w1:p7" "the old pane is reported gone without an agent"
+  assert_not_contains "$out" "registered session" "a pane with no agent names no session"
+  assert_equals "1" "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" "no pane with an agent prints no error"
+
+  # An empty registry is a plain miss, with the same single line.
+  new_case
+  dir=$CASE
+  rm "$dir/registry/bc-39-design.meta"
+  out=$(run_merged "$dir" "$CREW_STATE" lane)
+  assert_contains "$out" "backend target gone: fmlab:w1:p7" "the old pane is reported gone with an empty registry"
+  assert_not_contains "$out" "registered session" "an empty registry names no session"
+  assert_equals "1" "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" "an empty registry prints no error"
   pass "fm-crew-state names the registered session live in a new pane and the adopt verb, only when it is provably this task's"
+}
+
+# 400 session records beside the case's own, and 60 more agent panes. The first
+# 60 records are live in those panes, so the lookup has to reject them on their
+# own merits; the other 340 are live nowhere.
+add_crowd() {  # <case-dir>
+  local dir=$1
+  awk -v registry="$dir/registry" -v pid="$$" 'BEGIN {
+    for (i = 1; i <= 400; i++) {
+      file = registry "/other-" i ".meta"
+      printf "schema=fm-session.v1\nname=other-%d\nname_source=explicit\nharness=claude\n", i > file
+      printf "session_id=c0c0c0c0-0000-0000-0000-%012d\npid=%s\ncwd=/nowhere\n", i, pid > file
+      close(file)
+    }
+  }'
+  awk 'BEGIN {
+    for (i = 1; i <= 60; i++)
+      printf "w2:p%d\tw2:t%d\tw2\tclaude\tidle\tc0c0c0c0-0000-0000-0000-%012d\t\t/nowhere\tother-%d\n", i, i, i, i
+  }' >> "$dir/fake/panes.tsv"
 }
 
 # fm-who's JSON is its first stdout line; an ambiguous answer follows it with a

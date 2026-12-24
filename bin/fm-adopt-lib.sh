@@ -407,7 +407,9 @@ EOF
 # the session's registered directory is the task's worktree, the pane carries the
 # task's worker label, or the session is registered under the task id or label.
 # That tie only decides whether to MENTION the session; `adopt` proves the pane
-# again before it rewrites anything. Reads Herdr (one pane list) and the registry.
+# again before it rewrites anything. Reads Herdr (one pane list) and, of the
+# registry, only the records whose session id an open agent pane reports: a host
+# keeps far more records than panes, and no other record can qualify.
 fm_adopt_session_hint() {  # <meta> <task-id> <state-dir>
   local meta=$1 id=$2 root=$3 session worktree wt_real label registry rmeta name sid scwd
   local inventory row pane pane_agent svalue plabel cwd found=0 hit_name='' hit_pane=''
@@ -424,7 +426,10 @@ fm_adopt_session_hint() {  # <meta> <task-id> <state-dir>
   inventory=$(fm_backend_herdr_pane_inventory "$session") || return 1
   label=$(fm_worker_label_of_meta "$meta" "$id")
   wt_real=$(fm_adopt_real_path "$worktree")
-  for rmeta in "$registry"/*.meta; do
+  # Only a session whose id a live pane reports can qualify, so read just those records.
+  # SC2062 reads the glob as grep's pattern; with -f - the patterns come from stdin.
+  # shellcheck disable=SC2062
+  while IFS= read -r rmeta; do
     [ -f "$rmeta" ] || continue
     name=${rmeta##*/}
     name=${name%.meta}
@@ -447,7 +452,8 @@ fm_adopt_session_hint() {  # <meta> <task-id> <state-dir>
     done <<EOF
 $inventory
 EOF
-  done
+  done < <(printf '%s\n' "$inventory" | awk -F '\037' '$4 != "" && $6 != "" { print "session_id=" $6 }' \
+    | grep -lxF -f - "$registry"/*.meta 2>/dev/null)
   [ "$found" -eq 1 ] || return 1
   printf '%s %s' "$hit_name" "$hit_pane"
 }
