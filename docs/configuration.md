@@ -1276,6 +1276,15 @@ Publishing is best-effort and never changes what the watcher does.
 Only with `admit-spawns` does `bin/fm-spawn.sh` ask it, as `--spawn-gate`, before a fresh ship or scout: a refusal defers the spawn with exit 75 and leaves the task queued, and a malformed file that names `admit-spawns`, or a file that exists but cannot be read, refuses spawns rather than guessing; without that key no spawn reads the verdict, and nothing in the environment skips it.
 The script's header owns the report line, the published document's fields, the verdict, the auto budget's rules and thresholds, the beat freshness rules, the host-constraint thresholds, and the probe fallbacks; `bin/fm-lane-vitals-lib.sh` owns how each vital is measured.
 
+## Heavy command queue
+
+`bin/fm-heavy.sh` makes heavy commands on one machine take turns, in one queue for Swift and Xcode work and one for every other heavy command, both shared by every home and repository on that machine.
+A job puts `fm-heavy run <swift|heavy> --` in front of its command, and `fm-heavy status` says who holds each queue and who waits.
+It works only where `lockf` exists (macOS), reads no configuration file, and changes nothing for a job that does not call it.
+To switch it on, link the script as `fm-heavy` on `PATH` and tell each home's workers which commands take a turn in that home's [`config/brief-include.md`](#home-brief-include-configbrief-includemd).
+Where jobs already take turns through `lockf -k` on files of their own, make `swift.lock` and `heavy.lock` hard links to those files before the first use, so old and new callers exclude each other during the change.
+The script's header owns the flags, time limits, exit codes, the lock and record files, and what happens when a job dies.
+
 ## Correlated reply child state (config/reply-child-state)
 
 The optional local, gitignored `config/reply-child-state` presence flag enables child results on correlated secondmate replies.
