@@ -5337,10 +5337,10 @@ fi
 # The poll loop owns the liveness beacon below, and fm-guard.sh reads that
 # beacon's freshness as proof that supervision is alive. Publication is a
 # side-band nicety bounded by FM_HOME_SUMMARY_TIMEOUT, but that bound is far
-# larger than one poll and, in a home whose publication keeps failing, it is
-# paid on every poll - so running it inline puts up to a full publication
-# deadline between two beacon touches and can starve the guard's grace. Nothing
-# in the poll depends on the ledger, so start it and move on: the beacon keeps
+# larger than one poll and a home whose publication keeps failing pays it on
+# every attempt - so running it inline puts up to a full publication deadline
+# between two beacon touches and can starve the guard's grace. Nothing in the
+# poll depends on the ledger, so start it and move on: the beacon keeps
 # advancing no matter how slow the publication is.
 #
 # The trade the detachment makes: a reader can briefly see a ledger that
@@ -5350,6 +5350,12 @@ fi
 # is what the whole supervision chain rests on.
 HOME_SUMMARY_PID=
 home_summary_refresh_detached() {
+  # A failed refresh leaves the old ledger, so the ledger's age alone says "due"
+  # again at once. A best-effort failure appends to the log, so a log newer
+  # than the ledger dates the last failure: wait one interval after it.
+  [ "$STATE/.home-summary-refresh.log" -nt "$STATE/home-summary.json" ] \
+    && [ "$(age_of "$STATE/.home-summary-refresh.log")" -lt "$HOME_SUMMARY_INTERVAL" ] \
+    && return 0
   if [ -n "$HOME_SUMMARY_PID" ]; then
     if kill -0 "$HOME_SUMMARY_PID" 2>/dev/null; then
       return 0

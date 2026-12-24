@@ -25,6 +25,8 @@
 # teardown use that mode so this side-band publication can never change their
 # result. Without it, failures are printed and returned to the direct caller
 # for tests and diagnostics.
+# The watcher reads that log's modification time as the last failure and waits
+# one refresh interval after it, so nothing else may write to that file.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

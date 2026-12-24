@@ -1245,3 +1245,152 @@ case "$report_out" in
     ;;
 esac
 pass "repeated publication failure is reported at session start until it clears"
+
+# --- a failed refresh waits one interval -------------------------------------
+#
+# A failed refresh leaves the previous ledger, or none at all, so the ledger's
+# age alone says "due" again at once. In a home whose publication kept failing,
+# that started another full refresh at every poll, hundreds of times a day. The
+# watcher waits one interval after the last recorded failure instead.
+RETRY_HOME="$TMP_ROOT/retry-home"
+RETRY_LOG="$RETRY_HOME/state/.home-summary-refresh.log"
+RETRY_LEDGER="$RETRY_HOME/state/home-summary.json"
+RETRY_BEAT="$RETRY_HOME/state/.last-watcher-beat"
+mkdir -p "$RETRY_HOME/state" "$RETRY_HOME/data" "$RETRY_HOME/config" \
+  "$RETRY_HOME/projects/task"
+printf '# Seeded Firstmate home\n' > "$RETRY_HOME/AGENTS.md"
+printf 'retry\n' > "$RETRY_HOME/.fm-secondmate-home"
+fm_git_init_commit "$RETRY_HOME/projects/task"
+cat > "$RETRY_HOME/data/backlog.md" <<'EOF'
+## In flight
+- [ ] retry-task - Wait after a failed refresh (repo: firstmate) (kind: ship) (since 2026-08-28)
+
+## Queued
+
+## Done
+EOF
+fm_write_meta "$RETRY_HOME/state/retry-task.meta" \
+  "window=fmtest:fm-retry-task" \
+  "worktree=$RETRY_HOME/projects/task" \
+  "project=firstmate" \
+  "harness=claude" \
+  "kind=ship" \
+  "mode=no-mistakes" \
+  "spawn_gen=fm.retry123456"
+# The watcher reads this worker as still executing, so its routine status lines
+# are absorbed and the same watcher process keeps polling.
+cat > "$TMP_ROOT/retry-crew-state" <<'SH'
+#!/usr/bin/env bash
+echo 'state: working · source: pane · retry fixture'
+SH
+chmod +x "$TMP_ROOT/retry-crew-state"
+
+# start_retry_watcher <path> <refresh-timeout>: a live watcher over the retry
+# home on the default refresh interval. It starts as the arm starts a successor,
+# so a restart does not exit at once to re-announce the gap before it.
+start_retry_watcher() {
+  rm -f "$RETRY_BEAT"
+  PATH="$1" FM_TEST_REAL_JQ="$REAL_JQ" FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$RETRY_HOME" \
+    FM_CREW_STATE_BIN="$TMP_ROOT/retry-crew-state" FM_WATCH_HANDLING_SUCCESSOR=1 \
+    FM_POLL=1 FM_HOME_SUMMARY_INTERVAL='' FM_HOME_SUMMARY_TIMEOUT="$2" \
+    FM_SIGNAL_GRACE=0 FM_CHECK_INTERVAL=9999999 FM_HEARTBEAT=9999999 \
+    "$WATCH" > "$TMP_ROOT/retry-watch.out" 2> "$TMP_ROOT/retry-watch.err" &
+  WATCH_PID=$!
+}
+
+stop_retry_watcher() {
+  kill "$WATCH_PID" >/dev/null 2>&1 || true
+  wait "$WATCH_PID" >/dev/null 2>&1 || true
+  WATCH_PID=
+}
+
+# wait_retry <what> <command...>: poll until the command succeeds.
+wait_retry() {
+  local what=$1 i=0
+  shift
+  until "$@"; do
+    kill -0 "$WATCH_PID" 2>/dev/null \
+      || fail "the retry watcher exited before $what: $(cat "$TMP_ROOT/retry-watch.out" "$TMP_ROOT/retry-watch.err")"
+    [ "$i" -lt 600 ] || fail "timed out waiting for $what"
+    sleep 0.1
+    i=$((i + 1))
+  done
+}
+
+# retry_polls <count>: wait for that many more polls, each rewriting the beacon.
+retry_polls() {
+  local want=$1 seen=0 last
+  wait_retry "its first beacon" test -e "$RETRY_BEAT"
+  last=$(beat_mtime "$RETRY_BEAT")
+  while [ "$seen" -lt "$want" ]; do
+    wait_retry "another poll" retry_beat_moved "$last"
+    last=$(beat_mtime "$RETRY_BEAT")
+    seen=$((seen + 1))
+  done
+}
+retry_beat_moved() { [ "$(beat_mtime "$RETRY_BEAT")" != "$1" ]; }
+retry_failures() { grep -c . "$RETRY_LOG" 2>/dev/null || true; }
+retry_has_failures() { [ "$(retry_failures)" = "$1" ]; }
+ledger_inode() { python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$RETRY_LEDGER"; }
+ledger_replaced() { [ "$(ledger_inode)" != "$1" ]; }
+
+start_retry_watcher "$HANGBIN:$FAKEBIN:$PATH" 1
+wait_retry "the first recorded failure" test -s "$RETRY_LOG"
+retry_polls 5
+retry_has_failures 1 \
+  || fail "a failed refresh was tried again inside the interval: $(cat "$RETRY_LOG")"
+pass "a failed refresh is not tried again at the next poll"
+
+printf 'working: still building\n' >> "$RETRY_HOME/state/retry-task.status"
+wait_retry "the status change was absorbed" grep -qs \
+  'absorbed benign signal:.*retry-task.status' "$RETRY_HOME/state/.watch-triage.log"
+retry_polls 5
+retry_has_failures 1 \
+  || fail "a status change skipped the wait after a failure: $(cat "$RETRY_LOG")"
+pass "a status change does not skip the wait after a failure"
+
+stop_retry_watcher
+start_retry_watcher "$HANGBIN:$FAKEBIN:$PATH" 1
+retry_polls 5
+retry_has_failures 1 \
+  || fail "a restarted watcher did not keep the wait: $(cat "$RETRY_LOG")"
+pass "the wait after a failure survives a watcher restart"
+
+touch -t 202001010000 "$RETRY_LOG"
+wait_retry "a second attempt after the interval" retry_has_failures 2
+retry_polls 5
+retry_has_failures 2 \
+  || fail "the second failure did not start a new wait: $(cat "$RETRY_LOG")"
+pass "a refresh is tried again once the interval has passed since the failure"
+
+stop_retry_watcher
+touch -t 202001010000 "$RETRY_LOG"
+[ ! -e "$RETRY_LEDGER" ] || fail "a refresh that always failed left a ledger behind"
+start_retry_watcher "$FAKEBIN:$PATH" 60
+wait_retry "publication after the failures" test -s "$RETRY_LEDGER"
+# A failure record still inside the interval but older than the ledger: the
+# success came later, so it holds nothing back.
+fm_touch_epoch $(( $(date +%s) - 60 )) "$RETRY_LOG"
+published=$(ledger_inode)
+retry_polls 3
+[ "$(ledger_inode)" = "$published" ] \
+  || fail "the ledger was republished with no status change inside the interval"
+printf 'working: tests pass\n' >> "$RETRY_HOME/state/retry-task.status"
+wait_retry "a status change republished the ledger" ledger_replaced "$published"
+retry_has_failures 2 \
+  || fail "the successful refreshes added a failure record: $(cat "$RETRY_LOG")"
+wait_retry "the publication lock to be released" \
+  test ! -e "$RETRY_HOME/state/.home-summary-refresh.lock"
+stop_retry_watcher
+pass "after a success, a status change refreshes at once"
+
+# A failure record with the ledger's own modification time is not newer than it,
+# so it holds nothing back although it is inside the interval. One touch -t sets
+# both times: bash 3.2 compares whole seconds and bash 5 fractions of a second.
+fm_touch_epoch $(( $(date +%s) - 60 )) "$RETRY_LOG" "$RETRY_LEDGER"
+published=$(ledger_inode)
+start_retry_watcher "$FAKEBIN:$PATH" 60
+printf 'working: opening the pull request\n' >> "$RETRY_HOME/state/retry-task.status"
+wait_retry "a refresh beside a failure record of the same time" ledger_replaced "$published"
+stop_retry_watcher
+pass "a failure record with the ledger's own time holds nothing back"
