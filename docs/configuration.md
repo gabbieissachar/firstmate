@@ -1903,6 +1903,8 @@ The alternative cost is higher: a session that waits for a quiet host reaches th
 It reads the same verdict a pass does and changes nothing.
 The time a blocker has held is the time of the pass that first logged it, kept in `state/rollover/<id>.since`.
 The next try is the time a pacing blocker lifts (the retry clock or the minimum interval); for any other blocker it is the pass after the blocker clears, and a dry-run session is never tried.
+`bin/fm-rollover.sh report --json` prints the same judgement for another program, with one object for every Claude session of this home at any size.
+The script's header ("The JSON report") owns its fields and how it differs from the text form.
 
 A live session that stays at or above its threshold for `stuck-after` seconds with no restart also queues one `check:` notice per blocker, so a stuck session reaches firstmate instead of sitting silent.
 The notice names the tokens, how long the session has been over, and the blocker, in this script's own words, and points at `report`.
@@ -1922,7 +1924,7 @@ It changes nothing else, and nothing runs it on its own.
 
 ### Which homes are covered
 
-`bin/fm-rollover.sh report` lists the sessions that are over their threshold, and says nothing about a home whose size cannot be read or whose session nothing would wake.
+The text form of `bin/fm-rollover.sh report` lists the sessions that are over their threshold, and says nothing about a home whose size cannot be read or whose session nothing would wake.
 `bin/fm-rollover-coverage.sh` prints one row per home, the main home and every leader home, and writes nothing but its own stamp.
 Each row has the running session, the supervision loop, the records waiting in the wake queue, the rollover registration, the size reading and its source, the idle time and cache state, the live switch, the last roll, and whether a line could be typed into its tab.
 The verdict is `covered`, `deaf`, `unread`, `unreachable`, `unreadable`, `own-pass-idle`, or `not-a-session`, with what to do for each home that is not covered; the script's header owns the fields and which verdict wins.

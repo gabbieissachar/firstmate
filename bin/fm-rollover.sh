@@ -11,7 +11,7 @@
 #        fm-rollover.sh gate <id> --corr <corr-id> --handoff <path>
 #        fm-rollover.sh note-check <id> <document>
 #        fm-rollover.sh reset <id>
-#        fm-rollover.sh report
+#        fm-rollover.sh report [--json]
 #
 # tick   One pass over this home's sessions; bin/fm-watch.sh runs it detached
 #        every FM_ROLLOVER_SECS. It judges each session and appends a line to
@@ -68,6 +68,9 @@
 #        that blocker has held (the pass that first logged it), when the next
 #        try is due (the clock a pacing blocker lifts at, else the next pass),
 #        and how its last attempt ended. A finished task is not listed.
+#        With --json it prints the same judgement for another program, covering
+#        every Claude session of this home at any size ("The JSON report",
+#        below).
 #
 # A captain-driven crew (bin/fm-driver.sh) is skipped while the captain has
 # engaged it within the last day, because a roll would interrupt that
@@ -319,6 +322,46 @@
 # dry-run session is not expected to roll and is not reported by the wake, and
 # neither is a finished task or the primary.
 #
+# The JSON report (`report --json`). Read-only like the text report. It prints
+# one object:
+#   schema        "fm-rollover-report.v1".
+#   generated_at  epoch seconds.
+#   off           true when config/rollover-off is present.
+#   config_error  null, or why config/rollover stops every roll; `sessions` is
+#                 then null and the exit status 1.
+#   sessions      one object per Claude session of this home. This home's own
+#                 session comes first, when a Claude session has recorded its id
+#                 in state/.lock-session or it is registered. Then every task
+#                 record of a Claude second mate, crewmate, or scout, finished
+#                 and remote ones included.
+# Each session object has every key below, and a value the records do not hold
+# is null:
+#   id               `primary` for this home's own session, else the task id.
+#   kind             secondmate, crewmate (config/rollover calls it `ship`),
+#                    scout, or primary (a leader's own session too).
+#   finished         true for a crewmate or scout whose latest status is done or
+#                    failed.
+#   tokens           input-side tokens.
+#   threshold        the roll threshold in tokens; null for a secondmate home's
+#                    own session without the opt-in, which its parent judges.
+#   size_source      gauge (a statusLine or Stop record) or transcript.
+#   verdict          eligible, ineligible, or skip, as `check` judges it. An off
+#                    switch makes every session it covers that is not skip
+#                    ineligible.
+#   reason           the blocker, or what happens to an eligible session, in
+#                    plain words.
+#   held_since       epoch of the pass that first logged this blocker; null for
+#                    an eligible session and when no pass has logged it.
+#   next_try_at      epoch a pacing blocker lifts (the retry clock, the minimum
+#                    interval, or a leader's wait for its parent).
+#   last_outcome     the outcome of the newest audit.log record,
+#   last_outcome_at  and that record's epoch.
+#   quiet_minutes    a home's own session only (a second mate's, or this
+#                    home's): minutes since the last model call the gauge saw, 0
+#                    while its busy-state reads busy. An unknown busy-state does
+#                    not read as busy, as in bin/fm-rollover-coverage.sh. null
+#                    when no call time is recorded or the session is not running.
+#
 # Failure rule: a session that does not answer the request is never restarted.
 # Its notice tells firstmate to hand it to stuck-crewmate-recovery and tell the
 # captain. Every other refusal leaves the agent running and says why.
@@ -483,6 +526,12 @@ NOTE_HEADINGS=("Pending asks" "Done" "In progress" "Next" "Constraints" "Exact i
 # The two lines fm-control.sh looks for to replace the previous rollover note.
 NOTE_BEGIN=$(fm_rollover_note_begin)
 NOTE_END=$(fm_rollover_note_end)
+
+# The blockers a pass logs without judging a session; `report --json` words them
+# the same, so it finds when each began.
+OFF_HOME='config/rollover-off is present, so no session is rolled'
+OFF_PRIMARY='config/rollover-primary-off is present, so the primary is not rolled'
+ROLLED_BY_PARENT="this secondmate home's own session is rolled by its parent home (config/rollover-primary-leader is absent)"
 
 now() { date +%s; }
 
@@ -1359,12 +1408,17 @@ primary_handoff_dir() {
   printf '%s' "$d"
 }
 
-# judge_primary fills RV_* for the primary as judge does for a mate.
-judge_primary() {
-  local out rc
+# The RV_* of this home's own session before anything about it is read.
+primary_fields() {
   RV_KIND=primary RV_HOME=$FM_HOME RV_DIR='' RV_SID='' RV_PCT='' RV_TOKENS='' RV_WINDOW='' RV_BG='' RV_DIRTY='' RV_BUSY=idle
   RV_USAGE_AT='' RV_GAUGE_AT='' RV_CACHE=unknown RV_CACHE_AGE=- RV_CACHE_TEXT=''
   RV_OVER='' RV_NEXT='' RV_THRESHOLD='' RV_SRC=''
+}
+
+# judge_primary fills RV_* for the primary as judge does for a mate.
+judge_primary() {
+  local out rc
+  primary_fields
   if [ ! -e "$STATE/.primary-control" ] && [ ! -L "$STATE/.primary-control" ]; then
     rv skip "the primary is not registered for rollover; run bin/fm-primary-control.sh register from its own session"
     return 1
@@ -1409,7 +1463,7 @@ primary_marker_cleanup() {
 tick_primary() {
   primary_marker_cleanup
   if primary_off; then
-    rlog_verdict primary off "config/rollover-primary-off is present, so the primary is not rolled"
+    rlog_verdict primary off "$OFF_PRIMARY"
     return 1
   fi
   judge_primary
@@ -1483,73 +1537,234 @@ clock_of() {  # <epoch>
   date -u -r "$1" +%H:%MZ 2>/dev/null || date -u -d "@$1" +%H:%MZ 2>/dev/null || printf '%s' "$1"
 }
 
-# The last attempt of <id> in the audit log, as "<outcome> <age> ago", or nothing.
-last_attempt_text() {  # <id>
+# The newest audit.log record of <id> as "<epoch> <outcome>", or nothing.
+last_attempt() {  # <id>
   local rec ts out
   rec=$(grep -F -- " id=$1 " "$RDIR/audit.log" 2>/dev/null | tail -n 1)
   [ -n "$rec" ] || return 1
   ts=$(printf '%s' "$rec" | sed -n 's/^ts=\([0-9]*\) .*/\1/p')
   out=$(printf '%s' "$rec" | sed -n 's/.* outcome=\([a-z-]*\) .*/\1/p')
   [ -n "$ts" ] && [ -n "$out" ] || return 1
-  printf '%s %s ago' "$out" "$(short_age $(( $(now) - ts )))"
+  printf '%s %s' "$ts" "$out"
+}
+
+# The last attempt of <id> in the audit log, as "<outcome> <age> ago", or nothing.
+last_attempt_text() {  # <id>
+  local last
+  last=$(last_attempt "$1") || return 1
+  printf '%s %s ago' "${last#* }" "$(short_age $(( $(now) - ${last%% *} )))"
+}
+
+# The epoch of the pass that first logged <code>: <detail> as <id>'s verdict
+# (the verdict file holds its identity, the since file its time), or nothing when
+# that is not the verdict last logged.
+verdict_since() {  # <id> <code> <detail>
+  local at
+  [ "$(cat "$RDIR/$1.verdict" 2>/dev/null)" = "$(verdict_key "$2" "$3")" ] || return 1
+  at=$(sed -n '1p' "$RDIR/$1.since" 2>/dev/null)
+  case "$at" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s' "$at"
+}
+
+# Fills RR_REASON, the judged verdict's reason in the report's words, and RR_LIVE
+# (1 for an eligible session its live switch covers).
+RR_REASON='' RR_LIVE=0
+report_reason() {  # <id>
+  local switch
+  RR_REASON=$RV_DETAIL RR_LIVE=0
+  [ "$RV_CODE" = eligible ] || return 0
+  if [ "$RV_KIND" = primary ]; then
+    ! primary_live || RR_LIVE=1
+    switch=rollover-primary-live
+  else
+    ! live_for "$1" "$RV_KIND" || RR_LIVE=1
+    switch=$(live_name "$RV_KIND")
+  fi
+  if [ "$RR_LIVE" = 1 ]; then
+    RR_REASON="it is eligible, and a roll starts on the next pass"
+  else
+    RR_REASON="it is eligible, but dry-run (config/$switch does not cover it), so nothing is sent"
+  fi
+  [ "$RV_SRC" != transcript ] || RR_REASON="$RR_REASON; $SIZE_FROM_TRANSCRIPT"
 }
 
 # One line for <id> from the judge_* variables: the blocker in plain words, how
 # long it has held, when the next try is due, and the last attempt.
 report_line() {  # <id>
-  local id=$1 blocker since_text next_text key vkey at last
+  local id=$1 blocker since_text next_text at last
+  report_reason "$id"
+  blocker=$RR_REASON
   if [ "$RV_CODE" = eligible ]; then
-    local covered=0 switch
-    if [ "$RV_KIND" = primary ]; then
-      primary_live && covered=1
-      switch=rollover-primary-live
-    else
-      live_for "$id" "$RV_KIND" && covered=1
-      switch=$(live_name "$RV_KIND")
-    fi
-    if [ "$covered" = 1 ]; then
-      blocker="none: it is eligible, and a roll starts on the next pass"
+    if [ "$RR_LIVE" = 1 ]; then
+      blocker="none: $blocker"
       next_text="the next pass"
     else
-      blocker="it is eligible, but dry-run (config/$switch does not cover it), so nothing is sent"
       next_text="never while it is dry-run"
     fi
-    [ "$RV_SRC" != transcript ] || blocker="$blocker; $SIZE_FROM_TRANSCRIPT"
+  elif [ -n "$RV_NEXT" ] && [ "$RV_NEXT" -gt "$(now)" ]; then
+    next_text="in $(short_age $(( RV_NEXT - $(now) ))) (at $(clock_of "$RV_NEXT"))"
   else
-    blocker=$RV_DETAIL
-    if [ -n "$RV_NEXT" ] && [ "$RV_NEXT" -gt "$(now)" ]; then
-      next_text="in $(short_age $(( RV_NEXT - $(now) ))) (at $(clock_of "$RV_NEXT"))"
-    else
-      next_text="when the blocker clears (a pass runs every ${FM_ROLLOVER_SECS:-300}s)"
-    fi
+    next_text="when the blocker clears (a pass runs every ${FM_ROLLOVER_SECS:-300}s)"
   fi
-  # Held since the pass that first logged this blocker (the verdict file holds
-  # its identity, the since file its time); an eligible session has no blocker.
+  # An eligible session has no blocker.
   since_text='for an unknown time (no pass has logged it yet)'
   if [ "$RV_CODE" = eligible ]; then
     since_text=-
-  else
-    key=$(verdict_key "$RV_CODE" "$RV_DETAIL")
-    vkey=$(cat "$RDIR/$id.verdict" 2>/dev/null)
-    at=$(sed -n '1p' "$RDIR/$id.since" 2>/dev/null)
-    case "$at" in
-      ''|*[!0-9]*) ;;
-      *) [ "$key" = "$vkey" ] && since_text="for $(short_age $(( $(now) - at )))" ;;
-    esac
+  elif at=$(verdict_since "$id" "$RV_CODE" "$RV_DETAIL"); then
+    since_text="for $(short_age $(( $(now) - at )))"
   fi
   last=$(last_attempt_text "$id") || last='no attempt yet'
   printf '%s | %s | %s of %s tokens | blocker: %s | held %s | next try: %s | last attempt: %s\n' \
     "$id" "$RV_KIND" "${RV_TOKENS:-?}" "${RV_THRESHOLD:-?}" "$blocker" "$since_text" "$next_text" "$last"
 }
 
+# --- the report as JSON -------------------------------------------------------------
+
+json_number() {  # <value>: a non-negative integer as it is, else null
+  case "$1" in ''|*[!0-9]*) printf 'null' ;; *) printf '%s' "$((10#$1))" ;; esac
+}
+
+# Reads the size of a session the judgement stopped before reading, keeping the
+# judged verdict.
+read_size() {  # <id>
+  local code=$RV_CODE detail=$RV_DETAIL next=$RV_NEXT
+  judge_context "$1" || true
+  RV_CODE=$code RV_DETAIL=$detail RV_NEXT=$next
+}
+
+# Minutes since the last model call of a home's own session, 0 while it reads
+# busy; nothing for any other session, for one that is not running, and when the
+# gauge holds no call time.
+quiet_minutes() {  # <id> <kind>
+  local busy='' rec="$STATE/.primary-control" pid age
+  case "$2" in
+    secondmate)
+      [ -n "$RV_DIR" ] || return 0
+      busy=$(busy_of "$1") || busy=
+      ;;
+    primary)
+      pid=$(cat "$STATE/.lock" 2>/dev/null)
+      case "$pid" in ''|*[!0-9]*) return 0 ;; esac
+      kill -0 "$pid" 2>/dev/null || return 0
+      # A registration of an earlier session says nothing about this one.
+      if [ -f "$rec" ] && [ ! -L "$rec" ] && [ "$(fm_meta_get "$rec" session_id)" = "$RV_SID" ]; then
+        busy=$(fm_busy_classify herdr "$(fm_meta_get "$rec" window)" claude .primary "$STATE" 2>/dev/null) || busy=
+      fi
+      ;;
+    *) return 0 ;;
+  esac
+  case "$busy" in
+    busy\ *) printf 0; return 0 ;;
+    dead\ *) return 0 ;;
+  esac
+  case "$RV_USAGE_AT" in ''|*[!0-9]*) return 0 ;; esac
+  age=$(( $(now) - RV_USAGE_AT ))
+  [ "$age" -ge 0 ] || age=0
+  printf '%s' $(( age / 60 ))
+}
+
+# One session's object from the judge_* variables. <log-id> is the name a pass
+# logs its verdict under; <by-parent> is 1 for a session the parent home judges.
+json_session() {  # <id> <kind> <log-id> [<by-parent>]
+  local id=$1 kind=$2 log_id=$3 verdict reason since='' next='' threshold='' source='' last outcome='' at='' finished=false quiet verb
+  verdict=$RV_CODE
+  if [ -z "$RV_SID" ] && [ -n "$RV_KIND" ] && { [ "$kind" != secondmate ] || [ -n "$RV_DIR" ]; }; then
+    read_size "$id"
+  fi
+  report_reason "$id"
+  reason=$RR_REASON
+  if [ "$verdict" != eligible ]; then
+    since=$(verdict_since "$log_id" "$verdict" "$RV_DETAIL")
+    if [ -n "$RV_NEXT" ] && [ "$RV_NEXT" -gt "$(now)" ]; then next=$RV_NEXT; fi
+  fi
+  # An off switch is the blocker of every session it covers: a pass logs it and
+  # judges none of them.
+  if [ "$verdict" != skip ]; then
+    if off_switch; then
+      verdict=ineligible reason=$OFF_HOME next=
+      since=$(verdict_since home off "$OFF_HOME")
+    elif [ "$kind" = primary ] && primary_off; then
+      verdict=ineligible reason=$OFF_PRIMARY next=
+      since=$(verdict_since primary off "$OFF_PRIMARY")
+    fi
+  fi
+  [ "${4:-0}" = 1 ] || threshold=$(threshold_tokens "$id" "$kind")
+  if [ -n "$RV_TOKENS" ]; then
+    case "$RV_SRC" in
+      statusline|stop) source=gauge ;;
+      transcript) source=transcript ;;
+    esac
+  fi
+  if last=$(last_attempt "$id"); then at=${last%% *} outcome=${last#* }; fi
+  quiet=$(quiet_minutes "$id" "$kind")
+  case "$kind" in
+    ship|scout)
+      status_line_verb "$(last_status_line "$STATE/$id.status")" verb
+      case "$verb" in done|failed) finished=true ;; esac
+      ;;
+  esac
+  [ "$kind" != ship ] || kind=crewmate
+  jq -n -c --arg id "$id" --arg kind "$kind" --argjson finished "$finished" \
+    --argjson tokens "$(json_number "$RV_TOKENS")" --argjson threshold "$(json_number "$threshold")" \
+    --arg source "$source" --arg verdict "$verdict" --arg reason "$reason" \
+    --argjson since "$(json_number "$since")" --argjson next "$(json_number "$next")" \
+    --arg outcome "$outcome" --argjson at "$(json_number "$at")" --argjson quiet "$(json_number "$quiet")" '
+    def opt: if . == "" then null else . end;
+    {id: $id, kind: $kind, finished: $finished, tokens: $tokens, threshold: $threshold,
+     size_source: ($source | opt), verdict: $verdict, reason: $reason, held_since: $since,
+     next_try_at: $next, last_outcome: ($outcome | opt), last_outcome_at: $at, quiet_minutes: $quiet}'
+}
+
+# The whole JSON report ("The JSON report" in the header).
+report_json() {
+  local meta id kind off=false rows='' row
+  command -v jq >/dev/null 2>&1 || { echo "error: report --json needs jq" >&2; exit 1; }
+  ! off_switch || off=true
+  if ! conf_load; then
+    jq -n --argjson now "$(now)" --argjson off "$off" --arg err "$CONF_ERR" \
+      '{schema: "fm-rollover-report.v1", generated_at: $now, off: $off, config_error: $err, sessions: null}'
+    exit 1
+  fi
+  # Only a Claude session records its id beside the lock.
+  if [ -s "$STATE/.lock-session" ] || [ -e "$STATE/.primary-control" ] || [ -L "$STATE/.primary-control" ]; then
+    if [ -f "$FM_HOME/.fm-secondmate-home" ] && ! leader_opt_in "$FM_HOME"; then
+      primary_fields
+      rv skip "$ROLLED_BY_PARENT"
+      row=$(json_session primary primary self 1)
+    else
+      judge_primary
+      row=$(json_session primary primary primary)
+    fi
+    [ -n "$row" ] || { echo "error: could not report this home's own session" >&2; exit 1; }
+    rows="$row
+"
+  fi
+  for meta in "$STATE"/*.meta; do
+    [ -f "$meta" ] && [ ! -L "$meta" ] || continue
+    id=${meta##*/}
+    id=${id%.meta}
+    case "$id" in ''|primary|*[!A-Za-z0-9._-]*) continue ;; esac
+    case "$(fm_meta_get "$meta" harness)" in claude*) ;; *) continue ;; esac
+    kind=$(fm_meta_get "$meta" kind)
+    judge "$id"
+    row=$(json_session "$id" "${kind:-ship}" "$id")
+    [ -n "$row" ] || { echo "error: could not report $id" >&2; exit 1; }
+    rows="$rows$row
+"
+  done
+  printf '%s' "$rows" | jq -s --argjson now "$(now)" --argjson off "$off" \
+    '{schema: "fm-rollover-report.v1", generated_at: $now, off: $off, config_error: null, sessions: .}'
+}
+
 # The report: every Claude session over its threshold, and every one rolled in
 # the last day, one line each. Read-only; it judges each session as a pass does.
 cmd_report() {
   local meta id over='' rolled='' last ts
-  case "${1:-}" in
-    '') ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "error: report takes no arguments" >&2; exit 2 ;;
+  case "$#:${1:-}" in
+    0:|1:) ;;
+    1:--json) report_json; return ;;
+    *:-h|*:--help) usage; exit 0 ;;
+    *) echo "error: report takes only --json" >&2; exit 2 ;;
   esac
   if off_switch; then echo "rollover is off: config/rollover-off is present, so no session is rolled"; fi
   conf_load || { echo "config-error: $CONF_ERR"; exit 1; }
@@ -1610,7 +1825,7 @@ cmd_tick() {
   mkdir -p "$RDIR" || return 1
   rotate_log
   if off_switch; then
-    rlog_verdict home off "config/rollover-off is present, so no session is rolled"
+    rlog_verdict home off "$OFF_HOME"
     return 0
   fi
   if ! conf_load; then
@@ -1620,7 +1835,7 @@ cmd_tick() {
   rlog_verdict home on "$(live_summary)"
   own=$(sed -n '1p' "$STATE/.lock-session" 2>/dev/null)
   if [ -f "$FM_HOME/.fm-secondmate-home" ] && ! leader_opt_in "$FM_HOME"; then
-    [ -z "$own" ] || rlog_verdict self skip "this secondmate home's own session is rolled by its parent home (config/rollover-primary-leader is absent)"
+    [ -z "$own" ] || rlog_verdict self skip "$ROLLED_BY_PARENT"
   elif tick_primary; then
     started=1
   fi
