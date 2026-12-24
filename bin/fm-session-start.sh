@@ -162,6 +162,13 @@
 #     deep queue costs a counter rather than kilobytes.
 #     (This replaces FM_SESSION_START_BACKLOG_LIMIT, which bounded the whole
 #     listing indiscriminately and so could drop a held or blocked row.)
+#   - A captain hold with a date stops reading as held on that date, but the
+#     captain still owes the word. Such rows (hold_kind captain, held no, a
+#     date in hold_until) are listed under "came back on their date, waiting on
+#     the captain", oldest date first, 10 at most with the rest counted, and are
+#     left out of the ready listing. They stay in their in-flight or blocked
+#     group too. When that read fails, or under the title-line rendering below,
+#     no such group is printed.
 # When compatible tasks-axi is selected and available, the shared tasks-axi
 # backend probe remains the compatibility owner and this script asks
 # `tasks-axi list` for the compact identity fields plus blocked_by, hold_kind,
@@ -470,6 +477,9 @@ case "$ENDPOINT_JOBS" in ''|*[!0-9]*) ENDPOINT_JOBS=8 ;; esac
 case "$ENDPOINT_TIMEOUT" in ''|*[!0-9]*) ENDPOINT_TIMEOUT=10 ;; esac
 [ "$ENDPOINT_TIMEOUT" -gt 0 ] 2>/dev/null || ENDPOINT_TIMEOUT=10
 BACKLOG_FIELDS=blocked_by,hold_kind,hold_reason
+# `held` is tasks-axi's own verdict on whether a hold date has been reached.
+RETURNED_FIELDS=held,hold_kind,hold_until,hold_reason
+RETURNED_LIMIT=10
 
 RULE='================================================================================'
 SUBRULE='--------------------------------------------------------------------------------'
@@ -595,8 +605,86 @@ print_ready_queued_bounded() {
   '
 }
 
+# The rows held for the captain whose date has been reached, read from the
+# listing's own columns and never from titles. Line 1 is their ids, for the
+# ready listing to leave out; the rest is the printable group. Prints only an
+# empty line when no row came back, and returns 1 when a listing cannot be read.
+read_returned_calls() {  # <backlog-path>
+  local path=$1 in_flight queued
+  in_flight=$(tasks-axi list --file "$path" --state in_flight --fields "$RETURNED_FIELDS" 2>/dev/null) || return 1
+  queued=$(tasks-axi list --file "$path" --state queued --fields "$RETURNED_FIELDS" 2>/dev/null) || return 1
+  printf '%s\n%s\n' "$in_flight" "$queued" | fm_hold_reason_decode_stream | perl -e '
+    my $max = shift;
+    my (@names, $columns, @found);
+    while (my $line = <STDIN>) {
+      chomp $line;
+      if ($line =~ /^tasks\[\d+\](\{([^}]*)\}:)$/) {
+        $columns = $1;
+        @names = split /,/, $2;
+        next;
+      }
+      if ($line !~ /^  /) { @names = (); next }
+      next unless @names;
+      my @fields = substr($line, 2) =~ /("(?:[^"\\]|\\.)*"|[^,]+)/g;
+      next unless @fields == @names;
+      my %row;
+      @row{@names} = @fields;
+      push @found, { %row, line => $line }
+        if $row{held} eq "no" && $row{hold_kind} eq "captain" && $row{hold_until} =~ /\d/;
+    }
+    print join(" ", map { $_->{id} } @found), "\n";
+    exit 0 unless @found;
+    @found = sort { $a->{hold_until} cmp $b->{hold_until} } @found;
+    my $total = @found;
+    my $shown = $total > $max ? $max : $total;
+    print "count: $total\n", "tasks[$shown]$columns\n";
+    print "$_->{line}\n" for @found[0 .. $shown - 1];
+    if ($total > $shown) {
+      print "(shown $shown of $total returned item(s), oldest date first)\n";
+      print "(", $total - $shown, " more returned - bin/fm-tasks-axi.sh list --fields held,hold_kind,hold_until)\n";
+    }
+  ' "$RETURNED_LIMIT"
+}
+
+# The `tasks-axi ready` output without the named ids, its own counts corrected.
+drop_ready_rows() {  # <ready-output> <space-separated-ids>
+  printf '%s\n' "$1" | awk -v ids="$2" '
+    function flush_rows(   i) {
+      print "count: " kept
+      if (kept) {
+        sub(/\[[0-9]+\]/, "[" kept "]", header)
+        print header
+        for (i = 1; i <= kept; i++) print rows[i]
+      } else {
+        print "ready: 0 unblocked queued tasks"
+      }
+      in_rows = 0
+    }
+    BEGIN {
+      n = split(ids, list, " ")
+      for (i = 1; i <= n; i++) skip[list[i]] = 1
+    }
+    in_rows && /^[[:space:]]/ {
+      id = $0
+      sub(/^[[:space:]]+/, "", id)
+      sub(/,.*/, "", id)
+      if (!(id in skip)) rows[++kept] = $0
+      next
+    }
+    in_rows { flush_rows() }
+    /^ready\[/ { header = $0; in_rows = 1; kept = 0; count = ""; next }
+    count != "" { print count; count = "" }
+    /^count: / { count = $0; next }
+    { print }
+    END {
+      if (in_rows) flush_rows()
+      if (count != "") print count
+    }
+  '
+}
+
 print_backlog_tasks_axi_compact() {
-  local path=$1 in_flight held blocked ready err
+  local path=$1 in_flight held blocked ready returned err
   if ! in_flight=$(tasks-axi list --file "$path" --state in_flight --fields "$BACKLOG_FIELDS" 2>&1); then
     err=$in_flight
   elif ! held=$(tasks-axi list --file "$path" --state held --fields "$BACKLOG_FIELDS" 2>&1); then
@@ -614,6 +702,11 @@ print_backlog_tasks_axi_compact() {
     printf '%s\n' "$held" | fm_hold_reason_decode_stream | strip_axi_help
     printf '\nblocked queued:\n'
     printf '%s\n' "$blocked" | fm_hold_reason_decode_stream | strip_axi_help
+    if returned=$(read_returned_calls "$path") && [ -n "$returned" ]; then
+      printf '\ncame back on their date, waiting on the captain:\n'
+      printf '%s\n' "${returned#*$'\n'}"
+      ready=$(drop_ready_rows "$ready" "${returned%%$'\n'*}")
+    fi
     printf '\nready queued (dispatchable now):\n'
     print_ready_queued_bounded "$ready"
     return 0
