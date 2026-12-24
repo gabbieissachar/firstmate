@@ -160,6 +160,61 @@ test_an_unreadable_backlog_is_not_an_empty_one() {
   pass "a backlog that cannot be read fails instead of reading as empty"
 }
 
+# A caller passes what fm_calls_rows_json printed, which is nothing when the read
+# failed; "no calls" is only ever the answer to real rows.
+test_related_refuses_rows_that_were_not_read() {
+  local input out rc
+  assert_equals '[]' "$(fm_calls_related '[]' job text)" "a home with no rows has no related calls"
+  for input in '' ' ' 'not json' '{}' '[] []'; do
+    out=$(fm_calls_related "$input" job text 2>/dev/null) && rc=0 || rc=$?
+    assert_not_equals 0 "$rc" "rows '$input' are refused"
+    assert_equals '' "$out" "rows '$input' print nothing"
+  done
+  pass "related fails on rows that were never read"
+}
+
+# tasks-axi cuts at UTF-16 units, where an emoji counts two.
+test_a_word_split_by_the_cut_names_nothing() {
+  local home rows pad
+  home=$(make_home split-word)
+  pad=$(printf 'x%.0s' $(seq 1 73))
+  axi "$home" add cut-title "🔧 $pad api-gateway needs a decision" --kind captain
+  hold "$home" cut-title 'a long title'
+  # The hold's stamp takes the body's first 40 units.
+  pad=$(printf 'x%.0s' $(seq 1 453))
+  axi "$home" add cut-body 'Short' --kind captain --body "🔧 $pad api-gateway and more"
+  hold "$home" cut-body 'a long body'
+
+  rows=$(fm_calls_rows_json "$home") || fail "the rows could not be read"
+  assert_equals 'true' "$(row "$rows" cut-title '.title | endswith(" api")')" "the title is cut inside the id"
+  assert_equals 'true' "$(row "$rows" cut-body '.body | endswith(" api")')" "the body is cut inside the id"
+  assert_equals '[]' "$(fm_calls_related "$rows" api 'The api')" "a half word names nothing"
+  pass "a word split by the cut is not read as an id, also after an emoji"
+}
+
+# A release records its answer above the origin line, and a later hold without
+# --origin leaves it there, past the point where the listing cuts the body.
+test_a_released_and_reheld_call_keeps_its_origin() {
+  local home rows answer
+  home=$(make_home reheld)
+  axi "$home" add work-item 'Build it' --kind ship
+  hold "$home" work-item 'go or wait' --origin scout-a
+  answer=$(printf 'go ahead %.0s' $(seq 1 80))
+  printf '%s\n' "$answer" > "$home/answer.txt"
+  PATH="$home/fakebin:$PATH" FM_HOME="$home" \
+    "$ROOT/bin/fm-captain-hold.sh" answer work-item --decision-file "$home/answer.txt" --release >/dev/null \
+    || fail "fixture: could not release work-item"
+  hold "$home" work-item 'go on or stop'
+
+  rows=$(fm_calls_rows_json "$home") || fail "the rows could not be read"
+  assert_equals '2026-02-03T04:05:06Z,scout-a,false' \
+    "$(row "$rows" work-item '[.hold_set, .origin, .cut] | join(",")')" "the origin is read past the answer"
+  assert_contains "$(row "$rows" work-item .body)" 'Captain hold origin: scout-a' "the body is read in full"
+  assert_equals '[{"id":"work-item","reason":"origin scout-a"}]' \
+    "$(fm_calls_related "$rows" other 'see data/scout-a/report.md')" "the scout's report leads to the call"
+  pass "a released and re-held call still names its origin"
+}
+
 test_overrides_apply_only_to_the_callers_own_home() {
   local own other elsewhere
   own=$(make_home own)
@@ -240,6 +295,11 @@ test_related_reads_origins_paths_and_the_calls_own_text() {
     "$(related_ids "$rows" job 'per data/gone-scout/report.md')" \
     "a report path leads to its scout's calls, and a call that names the task is listed"
 
+  rows=$(made_rows 'gone|1|a|' 'why|1|a|' | jq -c '.[1].reason = "after job"')
+  assert_equals 'gone=id prefix of gone-x; why=names job' \
+    "$(related_ids "$rows" job 'per data/gone-x/report.md')" \
+    "a report path names its task even without a row, and a hold reason counts as the call's text"
+
   # A title cut at its 80 characters can end inside a longer id.
   cut=$(made_rows 'short-cut|1|t|' | jq -c '.[0].title = ("x" * 76 + " api") | .[0].cut = true')
   assert_equals '' "$(related_ids "$cut" api '')" "a half word left by the cut names nothing"
@@ -251,6 +311,9 @@ test_a_shortened_field_is_marked_and_cleaned
 test_body_lines_give_the_stamp_origin_and_reports
 test_an_unreadable_backlog_is_not_an_empty_one
 test_overrides_apply_only_to_the_callers_own_home
+test_related_refuses_rows_that_were_not_read
+test_a_word_split_by_the_cut_names_nothing
+test_a_released_and_reheld_call_keeps_its_origin
 test_related_follows_a_landing_back_to_its_question
 test_related_matches_whole_ids_only
 test_related_stops_after_two_steps

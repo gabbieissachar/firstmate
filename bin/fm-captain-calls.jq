@@ -2,7 +2,8 @@
 # bin/fm-captain-calls-lib.sh, which owns the row shape and the matching rule.
 #
 # --arg mode rows     input: the `tasks-axi list` table as objects of strings.
-# --arg mode related  input: the shaped rows; also --arg task and --rawfile text.
+# --arg mode reread   input: the same; prints the ids of the calls to read in full.
+# --arg mode related  -n, input: the shaped rows; also --arg task, --rawfile text.
 
 # tasks-axi prints "-" for a value a row does not have.
 def none: if . == null or . == "" or . == "-" then null else . end;
@@ -59,10 +60,14 @@ def words: [scan("[A-Za-z0-9._-]+") | sub("^\\.+"; "") | sub("\\.+$"; "") | sele
 
 def path_ids: [scan("(?<![A-Za-z0-9_-])data/([A-Za-z0-9_][A-Za-z0-9._-]*)/") | .[0]];
 
+# tasks-axi counts UTF-16 units, so a character such as an emoji counts two.
+def units: [explode[] | if . > 65535 then 2 else 1 end] | add // 0;
+
 # A shortened field can end part way through a word, which must not read as the
-# id it happens to spell. Only a field at its limit (title 80, body 500) was cut.
+# id it happens to spell. Only a field right at its limit (title 80, body 500)
+# was cut: a body read in full is longer.
 def whole_words($cut; $limit):
-  (. // "") | if $cut and length >= $limit then sub("[A-Za-z0-9._-]+$"; "") else . end;
+  (. // "") | if $cut and units == $limit then sub("[A-Za-z0-9._-]+$"; "") else . end;
 
 def row_text:
   [(.cut as $cut | .title | whole_words($cut; 80)),
@@ -102,4 +107,20 @@ def related($task; $text):
      | select($why != null)
      | {id: $row.id, reason: $why}];
 
-if $mode == "rows" then map(shape) else related($ARGS.named.task; $ARGS.named.text) end
+# The calls whose recorded answer sits above an origin the listing may have cut.
+def reread:
+  .[]
+  | select(shape | .captain and .cut
+      and ((.body // "") | contains("Resolution recorded by fm-captain-hold.")))
+  | .id;
+
+# No rows at all is a failed read, never an empty backlog.
+def one_home_rows:
+  [inputs]
+  | if length == 1 and (.[0] | type) == "array" then .[0]
+    else error("fm-captain-calls: related needs the rows of one home") end;
+
+if $mode == "rows" then map(shape)
+elif $mode == "reread" then reread
+else one_home_rows | related($ARGS.named.task; $ARGS.named.text)
+end
