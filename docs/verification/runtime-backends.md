@@ -4534,7 +4534,7 @@ ok - claude 2.1.346 (Claude Code) on herdr 0.9.5: text in a worker's input line 
 
 Negative controls, each run against the live guard with one reading removed from the library and then restored:
 
-- With Claude's busy status, Herdr's working status and the busy-footer reading all removed, the first four cases still pass and the busy-worker case fails: a wake-up line was typed into a worker that `claude agents --json` listed as busy, so its request no longer reads `recorded`.
+- With Claude's busy status, Herdr's working status and the busy-footer reading all removed, the first four cases still pass and the busy-worker case fails: a wake-up line was typed into a worker that `claude agents --json` listed as busy, so its request was no longer skipped as busy.
 - With only the input-line reading removed, the text-in-the-input case fails on its ledger assertion: the shared verified submit still refuses to type over the text (the status becomes `failed`, not `skipped-pending`), so the typed text survives either way and the guard names which layer refused.
 
 A first version of the guard waited for the woken target to move its record to `handled/`.

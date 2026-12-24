@@ -10,7 +10,9 @@ path-only arguments remain argv values.
 | `fm-ask.sh`: `who_fields` | JSON on stdin | Safe. |
 | `fm-ask.sh`: `json_status_from_meta` | Metadata path, state flags, and reply-file path | Safe. Reply text is read from the file. |
 | `fm-ask.sh`: leader receipt status | Receipts on stdin; note and request IDs in argv | Safe. |
-| `fm-ask.sh`: `--wait` outcome and reply extraction | Status JSON on stdin | Safe. |
+| `fm-ask.sh`: `--wait` outcome, state, and reply extraction | Status JSON on stdin | Safe. |
+| `fm-ask.sh`: `who_presence` | JSON on stdin | Safe. |
+| `fm-ask.sh`: `refuse_closed_leader` | Who JSON on stdin; request ID, role, home, task ID, and mode flag in argv | Safe. |
 | `fm-ask.sh`: target note and copy ID extraction | JSON on stdin | Safe. |
 | `fm-doc-audience-check.sh` | Root and inventory option paths from its bounded CLI | Safe. Path-only arguments stay in argv. |
 | `fm-ensure-agents-md.sh` | Two filesystem paths | Safe. |

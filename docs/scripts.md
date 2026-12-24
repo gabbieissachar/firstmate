@@ -56,8 +56,9 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-driver.sh`           | Mark a crew as driven by the captain in its task record, clear the mark, and list marked crews or proposed ones ([contract](configuration.md#captain-driven-crews-driver-in-the-task-record)) |
 | `fm-driver-lib.sh`       | Shared readers for the captain-driven mark and the typing detector's evidence |
 | `fm-captain-typed.sh`    | Touch a crew's typing evidence when a prompt reaching its window is not Firstmate's own input; evidence only |
-| `fm-who.sh`              | Resolve a durable fleet role or a registered plain session to its home or registry, endpoint, Claude session, and readiness, plus a leader's or worker's `presence` (listening, open-not-listening, not-running, or unknown) |
-| `fm-ask.sh`              | Send a durable peer request to a fleet role or a registered plain session and inspect its acknowledgement or reply |
+| `fm-who.sh`              | Resolve a durable fleet role or a registered plain session to its home or registry, endpoint, Claude session, and readiness, plus a leader's or worker's `presence` (listening, open-not-listening, not-running, or unknown), a leader's `loop`, and, for a leader that is not running, the leaders that are open |
+| `fm-ask.sh`              | Send a durable peer request to a fleet role or a registered plain session, refusing a closed leader unless `--keep`, and report where it stands and any reply |
+| `fm-message-state-lib.sh` | Single owner of the message states (saved, delivered, handled, answered) and of how each is read from the files |
 | `fm-ring-idle-lib.sh`    | Single owner of the proof that lets `fm-ask` and the rollover's roll request (through `fm-roll-route-lib.sh`) type one wake-up line into an idle Claude target's Herdr tab, and of the line's wording for a leader; types nothing when the target is not proven idle |
 | `fm-session.sh`          | Register a plain agent session under a name (or its Herdr tab label), show it pending `fm-ask` requests through a Claude per-turn hook, wake an idle Claude session (or an idle sender waiting for an answer) through a background Stop hook, and record its replies |
 | `fm-session-lib.sh`      | Single owner of the plain-session registry layout and name rules shared by `fm-session`, `fm-who`, and `fm-ask` |
