@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# Tests for bin/fm-captain-calls-lib.sh and its bin/fm-captain-calls.jq: the rows
+# of a home's backlog, and the calls that may belong to a task. Every case runs
+# in a scratch home built here; nothing reads or writes a real home's backlog.
+set -u
+
+# shellcheck source=tests/lib.sh
+# shellcheck disable=SC1091
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=bin/fm-captain-calls-lib.sh
+# shellcheck disable=SC1091
+. "$ROOT/bin/fm-captain-calls-lib.sh"
+
+TMP_ROOT=$(fm_test_tmproot fm-captain-calls)
+
+command -v jq >/dev/null 2>&1 || { echo "skip: jq not found"; exit 0; }
+command -v tasks-axi >/dev/null 2>&1 || { echo "skip: tasks-axi not found"; exit 0; }
+
+make_home() {  # <name>
+  local home="$TMP_ROOT/$1" fakebin
+  mkdir -p "$home/data" "$home/state" "$home/config" "$home/projects"
+  fm_test_tasks_toml "$home/.tasks.toml"
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$home/data/backlog.md"
+  fakebin=$(fm_fakebin "$home")
+  fm_fake_exit0 "$fakebin" tmux treehouse no-mistakes gh gh-axi
+  printf '%s\n' "$home"
+}
+
+axi() {  # <home> <tasks-axi args...>
+  local home=$1
+  shift
+  (cd "$home" && tasks-axi "$@" >/dev/null) || fail "fixture: tasks-axi $1 failed"
+}
+
+hold() {  # <home> <task> <reason> [hold args...]
+  local home=$1 task=$2 reason=$3
+  shift 3
+  PATH="$home/fakebin:$PATH" FM_HOME="$home" FM_CAPTAIN_HOLD_NOW=2026-02-03T04:05:06Z \
+    "$ROOT/bin/fm-captain-hold.sh" hold "$task" --reason "$reason" "$@" >/dev/null \
+    || fail "fixture: could not hold $task"
+}
+
+row() {  # <rows-json> <id> <jq filter>
+  printf '%s' "$1" | jq -r --arg id "$2" ".[] | select(.id == \$id) | $3"
+}
+
+test_rows_have_the_whole_shape() {
+  local home rows reason got
+  home=$(make_home shape)
+  reason=$'Pick one (a or b), "soon":\nsee data/scout-a/report.md, then answer'
+  hold "$home" gate-question "$reason" --title 'Which way, then?' --repo sample --origin scout-a
+  axi "$home" add build-thing 'Build the thing' --kind ship --repo sample --priority 1
+  axi "$home" start build-thing
+  hold "$home" build-thing 'go or wait'
+  axi "$home" add came-back 'Asked again' --kind captain
+  hold "$home" came-back 'its date has come' --until 2020-01-01
+  axi "$home" add put-off 'Asked later' --kind captain
+  hold "$home" put-off 'not before then' --until 2999-01-01
+  axi "$home" add outside 'Waits on somebody else'
+  axi "$home" hold outside --reason 'a reply' --kind external
+  axi "$home" add behind 'Waits for the thing'
+  axi "$home" block behind --by build-thing
+  axi "$home" add answered 'Settled' --kind captain
+  hold "$home" answered 'was open'
+  axi "$home" 'done' answered
+
+  rows=$(fm_calls_rows_json "$home") || fail "the rows could not be read"
+
+  got=$(printf '%s' "$rows" | jq -c '.[] | select(.id == "gate-question") | del(.created, .body)')
+  assert_equals "$(jq -n -c --arg reason "$reason" '{
+    id: "gate-question", state: "queued", kind: "captain", repo: "sample", title: "Which way, then?",
+    captain: true, held: true, until: null, blocked_by: [], priority: null, reason: $reason,
+    hold_set: "2026-02-03T04:05:06Z", origin: "scout-a", reports: ["data/scout-a/report.md"],
+    cut: false}')" "$got" "a held question has every field"
+  assert_equals true "$(row "$rows" gate-question '.created | test("^\\d{4}-\\d\\d-\\d\\d$")')" "created is a date"
+  assert_contains "$(row "$rows" gate-question .body)" 'Captain hold origin: scout-a' "body is the row's text"
+
+  assert_equals 'in_flight,ship,true,true,1' \
+    "$(row "$rows" build-thing '[.state, .kind, .captain, .held, .priority] | join(",")')" \
+    "a work item held in flight is a call"
+  assert_equals 'true,false,2020-01-01' "$(row "$rows" came-back '[.captain, .held, .until] | join(",")')" \
+    "a call whose date has come is still a call, and no longer held"
+  assert_equals 'true,true,2999-01-01' "$(row "$rows" put-off '[.captain, .held, .until] | join(",")')" \
+    "a call put off is still a call"
+  assert_equals 'false,true' "$(row "$rows" outside '[.captain, .held] | join(",")')" \
+    "another hold kind is not a call"
+  assert_equals '{"blocked_by":["build-thing"],"repo":null,"reason":null,"hold_set":null,"origin":null,"reports":[],"body":true}' \
+    "$(printf '%s' "$rows" | jq -c '.[] | select(.id == "behind")
+      | {blocked_by, repo, reason, hold_set, origin, reports, body: (.body | type == "string" or . == null)}')" \
+    "empty values are null and empty lists are empty"
+  assert_equals 'done,false' "$(row "$rows" answered '[.state, .captain] | join(",")')" "a done row is not a call"
+  pass "rows carry the whole shape, and only open captain holds are calls"
+}
+
+test_a_shortened_field_is_marked_and_cleaned() {
+  local home rows long
+  home=$(make_home cut)
+  long=$(printf 'word %.0s' $(seq 1 200))
+  printf 'Origin: scout-b\n\nRead data/scout-b/report.md first.\n%s\n' "$long" > "$home/body.txt"
+  axi "$home" add long-one "$long" --kind captain --body-file "$home/body.txt"
+  hold "$home" long-one 'a long one'
+  axi "$home" add short-one 'Short' --body 'Small.'
+
+  rows=$(fm_calls_rows_json "$home") || fail "the rows could not be read"
+  assert_equals 'true,80,500' "$(row "$rows" long-one '[.cut, (.title | length), (.body | length)] | join(",")')" \
+    "title and body are cut at their limits"
+  assert_not_contains "$(row "$rows" long-one '.title + .body')" 'truncated' "the notice is removed"
+  assert_equals '2026-02-03T04:05:06Z,scout-b,data/scout-b/report.md' \
+    "$(row "$rows" long-one '[.hold_set, .origin, .reports[0]] | join(",")')" \
+    "the lines at the top survive the cut"
+  assert_equals 'false,Short,Small.' "$(row "$rows" short-one '[.cut, .title, .body] | join(",")')" \
+    "a short row is not marked"
+  pass "a shortened title or body is marked, and its notice removed"
+}
+
+test_body_lines_give_the_stamp_origin_and_reports() {
+  local home rows
+  home=$(make_home lines)
+  axi "$home" add both 'Both origin lines' \
+    --body $'Origin: first-scout\nCaptain hold origin: second-scout\nSee /made/up/data/one/report.md and data/two/report.md.'
+  axi "$home" add plain 'Plain origin' \
+    --body $'Recorded answer:\nCaptain hold set: 2026-01-01T00:00:00Z\n\nOrigin: third-scout\nNot metadata/x/report.md, data/y/report.mdx.'
+  axi "$home" add dated 'Date stamp' --body 'Captain hold set: 2026-01-02'
+  hold "$home" both 'compare data/two/report.md with data/three/report.md'
+
+  rows=$(fm_calls_rows_json "$home") || fail "the rows could not be read"
+  assert_equals 'second-scout' "$(row "$rows" both .origin)" "the captain-hold origin wins"
+  assert_equals 'data/two/report.md data/three/report.md data/one/report.md' \
+    "$(row "$rows" both '.reports | join(" ")')" "each report once, the reason's first"
+  assert_equals '["third-scout",null,[]]' \
+    "$(printf '%s' "$rows" | jq -c '.[] | select(.id == "plain") | [.origin, .hold_set, .reports]')" \
+    "an Origin line counts, a stamp below the first line does not, and look-alike paths do not"
+  assert_equals '2026-01-02' "$(row "$rows" dated .hold_set)" "an older date-only stamp is read"
+  pass "the stamp, origin and report paths come from the body and reason"
+}
+
+test_an_unreadable_backlog_is_not_an_empty_one() {
+  local home out rc
+  home=$(make_home unreadable)
+  assert_equals '[]' "$(fm_calls_rows_json "$home")" "an empty backlog has no rows"
+  rm "$home/data/backlog.md"
+  assert_equals '[]' "$(fm_calls_rows_json "$home")" "a home with no backlog file has no rows"
+
+  printf '## Queued\n' > "$home/data/real.md"
+  ln -s real.md "$home/data/backlog.md"
+  out=$(fm_calls_rows_json "$home" 2>/dev/null) && rc=0 || rc=$?
+  assert_not_equals 0 "$rc" "a refused read fails"
+  assert_equals '' "$out" "a refused read prints no rows"
+
+  out=$(fm_calls_rows_json "$TMP_ROOT/nowhere" 2>/dev/null) && rc=0 || rc=$?
+  assert_not_equals 0 "$rc" "a missing home fails"
+  assert_equals '' "$out" "a missing home prints no rows"
+
+  rm "$home/data/backlog.md"
+  printf '#!/bin/sh\nprintf "count: 2\\ntasks[2]{id,state}:\\n  only-one,queued\\n"\n' > "$home/fakebin/tasks-axi"
+  chmod +x "$home/fakebin/tasks-axi"
+  out=$(PATH="$home/fakebin:$PATH" fm_calls_rows_json "$home" 2>/dev/null) && rc=0 || rc=$?
+  assert_not_equals 0 "$rc" "a list shorter than its count fails"
+  assert_equals '' "$out" "a partial list prints no rows"
+  pass "a backlog that cannot be read fails instead of reading as empty"
+}
+
+test_overrides_apply_only_to_the_callers_own_home() {
+  local own other elsewhere
+  own=$(make_home own)
+  other=$(make_home other)
+  elsewhere=$(make_home elsewhere)
+  axi "$own" add in-own 'Own home'
+  axi "$other" add in-other 'Other home'
+  axi "$elsewhere" add in-elsewhere 'Moved data'
+
+  assert_equals 'in-elsewhere' \
+    "$(FM_HOME="$own" FM_DATA_OVERRIDE="$elsewhere/data" fm_calls_rows_json "$own" | jq -r '.[].id')" \
+    "the caller's own home keeps its data override"
+  assert_equals 'in-other' \
+    "$(FM_HOME="$own" FM_DATA_OVERRIDE="$elsewhere/data" fm_calls_rows_json "$other" | jq -r '.[].id')" \
+    "another home is read from itself"
+  pass "a named home is the one that is read"
+}
+
+# A carrier row lands work whose own text never names the question: the shared id
+# prefix leads to the work row, its report to the scout, the scout to the call.
+test_related_follows_a_landing_back_to_its_question() {
+  local home rows
+  home=$(make_home related)
+  axi "$home" add loop-scout 'Look into the loop' --kind scout
+  axi "$home" 'done' loop-scout
+  hold "$home" guard-deaf-fix 'fix the deaf guard or not' --title 'Deaf guard' --origin loop-scout
+  axi "$home" add loop-guard 'Guard the loop' --body 'Build what data/loop-scout/report.md recommends.'
+  axi "$home" add loop-guard-land2 'Carry the guard'
+  hold "$home" unrelated 'something else' --title 'Unrelated'
+
+  rows=$(fm_calls_rows_json "$home") || fail "the rows could not be read"
+  assert_equals '[{"id":"guard-deaf-fix","reason":"origin loop-scout"}]' \
+    "$(fm_calls_related "$rows" loop-guard-land2 'Carry the guard')" \
+    "the landing names the call"
+  pass "related finds a call through the id prefix, the report and the origin"
+}
+
+# Made-up rows: an id, its text, and for a call the origin it was filed from.
+made_rows() {  # <id>|<call 0/1>|<title>|<body>|<origin> ...
+  printf '%s\n' "$@" | jq -R -s -c 'split("\n") | map(select(. != "") | split("|")
+    | {id: .[0], state: (if .[1] == "1" then "queued" else "done" end), captain: (.[1] == "1"),
+       title: .[2], body: .[3], reason: null, origin: (if (.[4] // "") == "" then null else .[4] end),
+       cut: false})'
+}
+
+related_ids() {  # <rows-json> <task> <text>
+  fm_calls_related "$1" "$2" "$3" | jq -r '[.[] | "\(.id)=\(.reason)"] | join("; ")'
+}
+
+test_related_matches_whole_ids_only() {
+  local rows
+  rows=$(made_rows 'api|1|a|' 'web-api|1|a|' 'api.v2|1|a|' 'closed|0|a|')
+  assert_equals 'web-api=named by job; api.v2=named by job' \
+    "$(related_ids "$rows" job 'Change web-api and api.v2, not closed.')" \
+    "a longer id is not the shorter one, and a done row is never listed"
+  assert_equals 'api=named by job' "$(related_ids "$rows" job 'This is the api.')" \
+    "a full stop ends a word"
+  assert_equals 'api=this task' "$(related_ids "$rows" api '')" "a task that is a call lists itself"
+  assert_equals '' "$(related_ids "$rows" job 'the apis and my-api')" "part of a word is not an id"
+  pass "related matches whole ids only"
+}
+
+test_related_stops_after_two_steps() {
+  local rows
+  rows=$(made_rows 'hop-one|0|a|then hop-two' 'hop-two|1|a|then hop-three' 'hop-three|1|a|' \
+    'm|1|a|' 'm-n-o|1|a|')
+  assert_equals 'hop-two=named by hop-one' "$(related_ids "$rows" start 'see hop-one')" \
+    "the ids just added are followed once"
+  assert_equals 'm=id prefix of m-n-o; m-n-o=id prefix of m-n-o-z' "$(related_ids "$rows" m-n-o-z '')" \
+    "the longest prefix is taken first"
+  pass "related expands twice and no further"
+}
+
+test_related_reads_origins_paths_and_the_calls_own_text() {
+  local rows cut
+  rows=$(made_rows 'from-scout|1|a||gone-scout' 'says-so|1|a|waits for job.|' 'by-path|1|a|see data/job/notes|')
+  assert_equals 'from-scout=origin gone-scout; says-so=names job; by-path=names job' \
+    "$(related_ids "$rows" job 'per data/gone-scout/report.md')" \
+    "a report path leads to its scout's calls, and a call that names the task is listed"
+
+  # A title cut at its 80 characters can end inside a longer id.
+  cut=$(made_rows 'short-cut|1|t|' | jq -c '.[0].title = ("x" * 76 + " api") | .[0].cut = true')
+  assert_equals '' "$(related_ids "$cut" api '')" "a half word left by the cut names nothing"
+  pass "related reads origins, report paths and the call's own words"
+}
+
+test_rows_have_the_whole_shape
+test_a_shortened_field_is_marked_and_cleaned
+test_body_lines_give_the_stamp_origin_and_reports
+test_an_unreadable_backlog_is_not_an_empty_one
+test_overrides_apply_only_to_the_callers_own_home
+test_related_follows_a_landing_back_to_its_question
+test_related_matches_whole_ids_only
+test_related_stops_after_two_steps
+test_related_reads_origins_paths_and_the_calls_own_text

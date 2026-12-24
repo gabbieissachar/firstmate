@@ -1,0 +1,105 @@
+# fm-captain-calls.jq - row shaping and related-call matching for
+# bin/fm-captain-calls-lib.sh, which owns the row shape and the matching rule.
+#
+# --arg mode rows     input: the `tasks-axi list` table as objects of strings.
+# --arg mode related  input: the shaped rows; also --arg task and --rawfile text.
+
+# tasks-axi prints "-" for a value a row does not have.
+def none: if . == null or . == "" or . == "-" then null else . end;
+
+# A shortened field ends with a notice that names its own task.
+def uncut($id):
+  "\n... (truncated, " as $mark
+  | if endswith(" chars total - use show \($id) --full to see complete text)") and contains($mark)
+    then {text: (split($mark) | .[:-1] | join($mark)), cut: true}
+    else {text: ., cut: false}
+    end;
+
+# The first nonblank value that follows $prefix at the start of a line.
+def line_value($prefix):
+  [.[] | select(startswith($prefix)) | ltrimstr($prefix)
+   | sub("^\\s+"; "") | sub("\\s+$"; "") | select(. != "")] | .[0];
+
+def report_paths:
+  [scan("(?<![A-Za-z0-9_-])data/[A-Za-z0-9_][A-Za-z0-9._-]*/report\\.md(?![A-Za-z0-9_-])")];
+
+def unique_in_order: reduce .[] as $x ([]; if index([$x]) then . else . + [$x] end);
+
+def shape:
+  .id as $id
+  | ((.title // "") | uncut($id)) as $title
+  | ((.body // "") | uncut($id)) as $body
+  # A shortened body ends part way through a line, which is not a whole value.
+  | ($body.text | split("\n") | if $body.cut then .[:-1] else . end) as $lines
+  | (.hold_reason | none) as $reason
+  | {
+      id: $id,
+      state,
+      kind,
+      repo: (.repo | none),
+      title: $title.text,
+      captain: (.state != "done" and .hold_kind == "captain"),
+      held: (.held == "yes"),
+      until: (.hold_until | none),
+      created: (.created | none),
+      blocked_by: (if .blocked_by == "none" then [] else (.blocked_by // "") | split(",") end),
+      priority: (.priority | none | if . == null then null else tonumber? // . end),
+      reason: $reason,
+      hold_set: ([$body.text | split("\n") | .[0] // ""
+        | capture("^Captain hold set: (?<at>[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?)$")
+        | .at] | .[0]),
+      origin: ($lines | line_value("Captain hold origin: ") // line_value("Origin: ")),
+      reports: ([($reason // ""), $body.text | report_paths | .[]] | unique_in_order),
+      body: ($body.text | none),
+      cut: ($title.cut or $body.cut)
+    };
+
+# Whole words in the sense of task ids: a sentence's full stop is not part of one.
+def words: [scan("[A-Za-z0-9._-]+") | sub("^\\.+"; "") | sub("\\.+$"; "") | select(. != "")];
+
+def path_ids: [scan("(?<![A-Za-z0-9_-])data/([A-Za-z0-9_][A-Za-z0-9._-]*)/") | .[0]];
+
+# A shortened field can end part way through a word, which must not read as the
+# id it happens to spell. Only a field at its limit (title 80, body 500) was cut.
+def whole_words($cut; $limit):
+  (. // "") | if $cut and length >= $limit then sub("[A-Za-z0-9._-]+$"; "") else . end;
+
+def row_text:
+  [(.cut as $cut | .title | whole_words($cut; 80)),
+   (.reason // ""),
+   (.cut as $cut | .body | whole_words($cut; 500))]
+  | join("\n");
+
+# The ids one id leads to: those its text names, and the longest other row id that
+# it extends.
+def leads($rows; $known; $id; $text):
+  [(($text | words | map(select($known[.]))) + ($text | path_ids))[]
+   | {id: ., why: "named by \($id)"}]
+  + ([$rows[].id | select(. as $short | $id | startswith($short + "-"))]
+     | if length == 0 then [] else [{id: max_by(length), why: "id prefix of \($id)"}] end);
+
+def add_new: reduce .[] as $lead ({}; if has($lead.id) then . else .[$lead.id] = $lead.why end);
+
+def related($task; $text):
+  . as $rows
+  | ([$rows[] | .id, (.origin // empty) | {(.): true}] | add // {}) as $known
+  | (INDEX($rows[]; .id)) as $by_id
+  | {($task): "this task"} as $start
+  | (leads($rows; $known; $task; $text) | add_new) as $first
+  | ($start + ($first | del(.[$task]))) as $near
+  | ([$first | keys_unsorted[] | select(. != $task)
+      | . as $id
+      | leads($rows; $known; $id; ($by_id[$id] // null | if . == null then "" else row_text end))[]]
+     | add_new) as $second
+  | ($second + $near) as $found
+  | [$rows[] | select(.captain)
+     | . as $row
+     | (if $found[$row.id] then $found[$row.id]
+        elif $row.origin != null and $found[$row.origin] then "origin \($row.origin)"
+        elif ($row | row_text | words | index($task)) then "names \($task)"
+        else null
+        end) as $why
+     | select($why != null)
+     | {id: $row.id, reason: $why}];
+
+if $mode == "rows" then map(shape) else related($ARGS.named.task; $ARGS.named.text) end
