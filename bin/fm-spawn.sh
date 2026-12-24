@@ -2528,8 +2528,15 @@ spawn_refuse_if_away_spend_cap
 # last fm_backlog_row_probe. Queued rows only: a row in flight keeps its
 # relaunch, and a row the captain released carries no hold kind.
 spawn_refuse_passed_captain_date() {
+  local away=''
   [ "$FM_BACKLOG_ROW_STATE" = "queued no no" ] && [ "$FM_BACKLOG_ROW_HOLD_KIND" = captain ] || return 0
-  echo "error: backlog item $ID is held for the captain; its date has passed. With the captain's yes: bin/fm-captain-hold.sh answer $ID --release --decision-file <file>. Otherwise hold it again with a new date." >&2
+  # The two away records `answer --release` refuses on
+  # (bin/fm-captain-hold.sh's release_attended).
+  if { [ -e "$STATE/.afk" ] && [ "$(fm_afk_mode "$STATE")" = away ]; } ||
+    [ "$(FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-afk-contract.sh" mode 2>/dev/null)" = away ]; then
+    away=" This home is in away mode: the yes is recorded after the captain's return."
+  fi
+  echo "error: backlog item $ID is held for the captain; its date has passed. With the captain's yes: bin/fm-captain-hold.sh answer $ID --release --decision-file <file>. Otherwise hold it again with a new date.$away" >&2
   exit 1
 }
 spawn_require_relocated_queued_work() {

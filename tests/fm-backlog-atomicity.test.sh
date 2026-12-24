@@ -1090,6 +1090,8 @@ test_dispatch_refuses_a_queued_row_whose_captain_date_has_passed() {
       "the $kind refusal did not say how the captain's yes is recorded"
     assert_contains "$out" "hold it again with a new date" \
       "the $kind refusal did not name the other way out"
+    assert_not_contains "$out" "away mode" \
+      "the $kind refusal called an attended home away"
     assert_absent "$(home_of "$case_dir")/state/$id.meta" \
       "the $kind refusal published a task record"
     assert_absent "$case_dir/fakebin/.spawn-window" \
@@ -1101,28 +1103,54 @@ test_dispatch_refuses_a_queued_row_whose_captain_date_has_passed() {
 }
 
 # Under the away-posture record the supervision branch dispatches queued work on
-# the captain's behalf, which must not reach a call the captain still owes.
+# the captain's behalf, which must not reach a call the captain still owes. A
+# manual-backlog home has no backlog preflight, so there the branch's own check
+# is the only thing between that row and a worker.
 test_away_branch_refuses_a_queued_row_whose_captain_date_has_passed() {
+  local case_dir id out rc backend
+  for backend in markdown manual; do
+    id=atomic-dispatch-passed-away-$backend-b17
+    case_dir=$(make_home "dispatch-passed-away-$backend" "$id")
+    add_item "$case_dir" "$id"
+    tasks-axi hold "$id" --reason "may this start" --kind captain --until 2001-01-01 \
+      --file "$(backlog_of "$case_dir")" >/dev/null
+    [ "$backend" = markdown ] ||
+      printf '%s\n' manual > "$(home_of "$case_dir")/config/backlog-backend"
+    FM_HOME="$(home_of "$case_dir")" "$ROOT/bin/fm-afk-contract.sh" enter >/dev/null 2>&1 \
+      || fail "away entry failed"
+
+    rc=0
+    out=$(FM_SUPERVISION_ACTOR=branch run_ship_spawn "$case_dir" "$id") || rc=$?
+    [ "$rc" -ne 0 ] || fail "the away branch started a $backend row held for the captain past its date"
+    assert_contains "$out" "held for the captain; its date has passed" \
+      "the away $backend refusal did not say why the row still cannot start"
+    assert_contains "$out" "This home is in away mode: the yes is recorded after the captain's return." \
+      "the away $backend refusal sent the reader to a release that refuses while away"
+    assert_absent "$(home_of "$case_dir")/state/$id.meta" \
+      "the away $backend refusal published a task record"
+    assert_absent "$case_dir/fakebin/.spawn-window" \
+      "the away $backend refusal created an unowned endpoint"
+    [ "$(row_state "$case_dir" "$id")" = queued ] \
+      || fail "the away $backend refusal changed the backlog state"
+  done
+  pass "the away branch refuses queued rows whose captain hold date has passed"
+}
+
+# The older away flag makes a release refuse too.
+test_dispatch_names_the_away_flag_when_a_captain_date_has_passed() {
   local case_dir id out rc=0
-  id=atomic-dispatch-passed-away-b17
-  case_dir=$(make_home dispatch-passed-away "$id")
+  id=atomic-dispatch-passed-afk-flag-b17
+  case_dir=$(make_home dispatch-passed-afk-flag "$id")
   add_item "$case_dir" "$id"
   tasks-axi hold "$id" --reason "may this start" --kind captain --until 2001-01-01 \
     --file "$(backlog_of "$case_dir")" >/dev/null
-  FM_HOME="$(home_of "$case_dir")" "$ROOT/bin/fm-afk-contract.sh" enter >/dev/null 2>&1 \
-    || fail "away entry failed"
+  : > "$(home_of "$case_dir")/state/.afk"
 
-  out=$(FM_SUPERVISION_ACTOR=branch run_ship_spawn "$case_dir" "$id") || rc=$?
-  [ "$rc" -ne 0 ] || fail "the away branch started a row held for the captain past its date"
-  assert_contains "$out" "held for the captain; its date has passed" \
-    "the away refusal did not say why the row still cannot start"
-  assert_absent "$(home_of "$case_dir")/state/$id.meta" \
-    "the away refusal published a task record"
-  assert_absent "$case_dir/fakebin/.spawn-window" \
-    "the away refusal created an unowned endpoint"
-  [ "$(row_state "$case_dir" "$id")" = queued ] \
-    || fail "the away refusal changed the backlog state"
-  pass "the away branch refuses queued rows whose captain hold date has passed"
+  out=$(run_ship_spawn "$case_dir" "$id") || rc=$?
+  [ "$rc" -ne 0 ] || fail "spawn accepted a row held for the captain past its date while away"
+  assert_contains "$out" "This home is in away mode: the yes is recorded after the captain's return." \
+    "the refusal did not say the yes waits for the captain's return"
+  pass "dispatch says the yes waits for the return in a home flagged away"
 }
 
 test_dispatch_starts_a_row_the_captain_released() {
@@ -3336,6 +3364,7 @@ test_dispatch_refuses_a_blocked_row_before_creating_resources
 test_dispatch_refuses_a_held_in_flight_row_before_relaunch
 test_dispatch_refuses_a_queued_row_whose_captain_date_has_passed
 test_away_branch_refuses_a_queued_row_whose_captain_date_has_passed
+test_dispatch_names_the_away_flag_when_a_captain_date_has_passed
 test_dispatch_starts_a_row_the_captain_released
 test_dispatch_starts_a_row_whose_other_hold_date_has_passed
 test_dispatch_relaunches_an_in_flight_row_whose_captain_date_has_passed
