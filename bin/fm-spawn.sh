@@ -846,6 +846,9 @@
 # after publication removes the record it just wrote rather than leaving a
 # worker the backlog does not own. A relaunch re-reads the row instead of
 # re-running the transition, so an eligible In-flight item is left untouched.
+# A Queued item held for the captain whose hold date has passed reads unheld but
+# still waits on the captain, so it refuses the same way until the hold is
+# released; an In-flight item keeps its relaunch.
 # The transition is
 # skipped entirely for --secondmate spawns (persistent agents are not work
 # items), on a config/backlog-backend=manual home, and in a markdown home that
@@ -2520,6 +2523,15 @@ spawn_refuse_if_away_spend_cap() {
 # exists, so a refusal costs nothing to unwind; rechecked after the task-set
 # lock so two fresh spawns cannot both publish from a stale count.
 spawn_refuse_if_away_spend_cap
+# A captain hold with a date stops reading as held on that date, so its queued
+# row reads dispatchable although the captain still owes the word. Reads the
+# last fm_backlog_row_probe. Queued rows only: a row in flight keeps its
+# relaunch, and a row the captain released carries no hold kind.
+spawn_refuse_passed_captain_date() {
+  [ "$FM_BACKLOG_ROW_STATE" = "queued no no" ] && [ "$FM_BACKLOG_ROW_HOLD_KIND" = captain ] || return 0
+  echo "error: this home's backlog item $ID is held for the captain; its date has passed, so it still needs the captain's word; refusing before creating its endpoint or local copy. Next step: read the question with bin/fm-tasks-axi.sh show $ID --full and put it to the captain" >&2
+  exit 1
+}
 spawn_require_relocated_queued_work() {
   local actor
   [ "$RELAUNCH" -ne 1 ] || return 0
@@ -2533,6 +2545,7 @@ spawn_require_relocated_queued_work() {
     echo "error: spawn refused - the supervision branch under the away-posture record may dispatch only queued unblocked work (already queued, or filed by the branch from the captain's away words); task $ID has no dispatchable backlog item in this home" >&2
     exit 1
   fi
+  spawn_refuse_passed_captain_date
 }
 if [ "$RELAUNCH" -eq 1 ]; then
   SPAWN_CONTROL_LOCK="$STATE/.control-$ID.lock"
@@ -5659,6 +5672,7 @@ if fm_backlog_transition_applies "$CONFIG" "$DATA" "$KIND"; then
     echo "error: task $ID's backlog item could not be read before dispatch ($FM_BACKLOG_ROW_ERROR)" >&2
     exit 1
   fi
+  spawn_refuse_passed_captain_date
   spawn_preflight_actor=$(fm_lease_actor) || exit "$FM_LEASE_REFUSE_EXIT"
   if [ "$RELAUNCH" -ne 1 ] && [ "$spawn_preflight_actor" = branch ] && fm_lease_away_relocated; then
     if [ "$BACKLOG_ROW_STATE" != "queued no no" ]; then
