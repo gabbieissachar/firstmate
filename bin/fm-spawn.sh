@@ -2529,7 +2529,7 @@ spawn_refuse_if_away_spend_cap
 # relaunch, and a row the captain released carries no hold kind.
 spawn_refuse_passed_captain_date() {
   [ "$FM_BACKLOG_ROW_STATE" = "queued no no" ] && [ "$FM_BACKLOG_ROW_HOLD_KIND" = captain ] || return 0
-  echo "error: this home's backlog item $ID is held for the captain; its date has passed, so it still needs the captain's word; refusing before creating its endpoint or local copy. Next step: read the question with bin/fm-tasks-axi.sh show $ID --full and put it to the captain" >&2
+  echo "error: backlog item $ID is held for the captain; its date has passed. With the captain's yes: bin/fm-captain-hold.sh answer $ID --release --decision-file <file>. Otherwise hold it again with a new date." >&2
   exit 1
 }
 spawn_require_relocated_queued_work() {

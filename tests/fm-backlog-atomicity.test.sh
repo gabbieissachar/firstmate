@@ -1086,8 +1086,10 @@ test_dispatch_refuses_a_queued_row_whose_captain_date_has_passed() {
     [ "$rc" -ne 0 ] || fail "spawn accepted a $kind row held for the captain past its date"
     assert_contains "$out" "held for the captain; its date has passed" \
       "the $kind refusal did not say why the row still cannot start"
-    assert_contains "$out" "bin/fm-tasks-axi.sh show $id --full" \
-      "the $kind refusal did not say how to read the question"
+    assert_contains "$out" "bin/fm-captain-hold.sh answer $id --release --decision-file" \
+      "the $kind refusal did not say how the captain's yes is recorded"
+    assert_contains "$out" "hold it again with a new date" \
+      "the $kind refusal did not name the other way out"
     assert_absent "$(home_of "$case_dir")/state/$id.meta" \
       "the $kind refusal published a task record"
     assert_absent "$case_dir/fakebin/.spawn-window" \
@@ -1130,7 +1132,11 @@ test_dispatch_starts_a_row_the_captain_released() {
   add_item "$case_dir" "$id"
   tasks-axi hold "$id" --reason "may this start" --kind captain --until 2001-01-01 \
     --file "$(backlog_of "$case_dir")" >/dev/null
-  tasks-axi unhold "$id" --file "$(backlog_of "$case_dir")" >/dev/null
+  # The refusal's own next step: the captain's yes, recorded as a release.
+  printf '%s\n' "Yes, start it." > "$case_dir/answer.txt"
+  FM_HOME="$(home_of "$case_dir")" "$ROOT/bin/fm-captain-hold.sh" answer "$id" \
+    --release --decision-file "$case_dir/answer.txt" >/dev/null 2>&1 \
+    || fail "the captain's answer could not release a hold whose date had passed"
 
   out=$(run_ship_spawn "$case_dir" "$id") || fail "spawn refused released work: $out"
   [ "$(row_state "$case_dir" "$id")" = in_flight ] \
