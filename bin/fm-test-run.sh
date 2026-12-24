@@ -429,7 +429,8 @@ family_for_basename() {
     fm-backend-rex-composer-live-e2e.test.sh|\
     fm-watch-wedge-cap-live.test.sh|fm-read-repetition-live.test.sh|\
     fm-secondmate-context-live-e2e.test.sh|fm-pool-treehouse-live-e2e.test.sh|\
-    fm-claude-worker-resume-live-e2e.test.sh|fm-claude-tool-exclude-live.test.sh)
+    fm-claude-worker-resume-live-e2e.test.sh|fm-claude-tool-exclude-live.test.sh|\
+    fm-claude-md-exclude-live.test.sh)
       printf '%s\n' live-harness-optin
       ;;
     fm-backend-herdr.test.sh|fm-backend-tmux-smoke.test.sh|fm-backend.test.sh|\
@@ -1488,6 +1489,7 @@ families_for_changed_path() {
       ;;
     tests/fixtures/fm-claude-request-capture.py)
       printf '%s\n' __script__:fm-claude-tool-exclude-live.test.sh
+      printf '%s\n' __script__:fm-claude-md-exclude-live.test.sh
       ;;
     .pi/extensions/fm-branch-supervision.ts|.pi/extensions/lib/fm-async-exec.ts|\
     .pi/extensions/lib/fm-branch-dispatch.ts|.pi/extensions/lib/fm-native-contract.ts)

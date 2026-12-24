@@ -951,7 +951,7 @@ A relaunch, a task that already has a record or a presentation journal, and a se
 Teardown returns the leased slot as it returns every other slot.
 The setup is split between the worktree and the launch line:
 
-- The per-task `.claude/settings.local.json` is the single carrier of the worker's `env` block (`FM_TASK_ID`, `FM_TASK_INBOX`, `GOTMPDIR`, `COMPACT_ADVISER_DISABLE`, the two `CLAUDE_CODE_*` switches, the git hook entry, `LAVISH_AXI_HOST`), its `permissions` (the inbox acknowledgement allow rule and the four task folders as `additionalDirectories`), `feedbackDrafts`, the attribution policy, `effortLevel`, the context gauge, and the busy, captain-typed, and waker hooks, with the waker naming its inbox itself.
+- The per-task `.claude/settings.local.json` is the single carrier of the worker's `env` block (`FM_TASK_ID`, `FM_TASK_INBOX`, `GOTMPDIR`, `COMPACT_ADVISER_DISABLE`, the two `CLAUDE_CODE_*` switches, the git hook entry, `LAVISH_AXI_HOST`), its `permissions` (the inbox acknowledgement allow rule and the four task folders as `additionalDirectories`), `feedbackDrafts`, the attribution policy, `effortLevel`, the context gauge, and the busy, captain-typed, and waker hooks, with the waker naming its inbox itself, plus `claudeMdExcludes` for a worker launched from a secondmate home.
   `bin/fm-spawn.sh`'s `write_claude_task_settings` owns the content, and the T3 backend keeps its own environment channel.
 - The launch line keeps only the name, the appended system prompt, the model, and the effort and permission flags.
 - Only the four persistable effort levels reach `effortLevel` (`max` is flag-only), and `defaultMode` is written only as `auto`, because Claude ignores `bypassPermissions` there: the resumed session then asks for every command.

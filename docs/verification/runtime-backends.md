@@ -809,6 +809,25 @@ ok - every checked harness loads the trimmed secondmate context and skills list 
 Pi's skills section drops from 15,725 to 11,804 characters on the fixture home, about 3.9K to 3.0K estimated tokens per turn; location paths make the exact size depend on the home path.
 A harness not verified for the trimmed context keeps every skill, and a stale generated `.fdignore` is removed with the context.
 
+## Workers launched from a secondmate home
+
+Verified 2026-12-24 on Claude Code 2.1.358.
+A ship or scout worker's worktree sits under the home that launched it, so it would load that home's `CLAUDE.md`, whose `@AGENTS.md` import lies outside the worktree and raises "Allow external CLAUDE.md file imports?".
+`bin/fm-spawn.sh` names the home's `CLAUDE.md` and `AGENTS.md` in the worker's `claudeMdExcludes` in `.claude/settings.local.json`, and the token-free live guard checks that the installed binary drops both from the model request while the project's own files still load.
+The `AGENTS.md` entry matters on its own: with only the home's `CLAUDE.md` excluded, a project that has no `CLAUDE.md` still loads the home's `AGENTS.md` through Claude's native loading.
+The paths stay unescaped: a home path carrying spaces, parentheses, brackets and braces matched as written, and the same path with its glob characters backslash-escaped matched nothing.
+
+```sh
+FM_CLAUDE_MD_EXCLUDE_LIVE=1 bin/fm-test-run.sh tests/fm-claude-md-exclude-live.test.sh
+```
+
+```
+ok - Claude Code 2.1.358 (Claude Code): claudeMdExcludes in settings.local.json drops the home's CLAUDE.md and AGENTS.md and keeps the project's
+```
+
+The dialog itself renders only in an interactive session.
+A real `bin/fm-spawn.sh --scout --harness claude --backend tmux` launch from a fixture secondmate home stopped on it without the exclusion, and with it, under `config/claude-permission-mode=auto`, sent its first request carrying only the project's instruction files.
+
 ## Secondmate busy contract
 
 Verified 2026-09-22 on this host with Claude Code 2.1.278, OpenCode 1.18.31, Pi 0.86.1, and Grok 1.0.40.

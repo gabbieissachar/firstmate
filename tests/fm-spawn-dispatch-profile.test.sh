@@ -2568,7 +2568,42 @@ test_claude_task_settings_file_carries_the_launch_setup() {
     and (.hooks.PreToolUse[1].hooks | length == 1)
     and (.hooks.PreToolUse[1].hooks[0].command | startswith("FM_TASK_INBOX=\u0027" + $inbox + "\u0027 bash ") and contains("/bin/fm-task-inbox-pretool.sh"))' \
     "$settings" >/dev/null || fail "settings carry no mid-turn inbox step with the inbox baked in: $(jq -c .hooks.PreToolUse "$settings")"
+  jq -e 'has("claudeMdExcludes") | not' "$settings" >/dev/null \
+    || fail "a worker outside a secondmate home must not exclude any memory file: $(jq -c .claudeMdExcludes "$settings")"
   pass "a claude ship worker's settings file carries the launch environment, folders, policy keys, and an inbox-aware waker"
+}
+
+# A worker's worktree sits under the launching secondmate home, so Claude's
+# memory walk would load that home's CLAUDE.md, whose @AGENTS.md import parks
+# the pane on the external-imports consent. The home is reached through a
+# symlink here because Claude matches the walk's real paths.
+test_claude_secondmate_home_workers_exclude_only_the_home_files() {
+  local kind rec id out status settings home_link home_real
+  for kind in ship scout; do
+    id=profile-claude-sm-excludes-$kind
+    rec=$(make_spawn_case "profile-claude-sm-excludes-$kind" claude "$id")
+    read_case_record "$rec"
+    printf 'mate-excludes\n' > "$HOME_DIR/.fm-secondmate-home"
+    # Glob characters in the home's path: the entries must stay unescaped.
+    mv "$HOME_DIR" "$CASE_DIR/home (a) [b] {c}"
+    HOME_DIR="$CASE_DIR/home (a) [b] {c}"
+    home_link=$CASE_DIR/home-link
+    ln -s "$HOME_DIR" "$home_link"
+    home_real=$(cd "$HOME_DIR" && pwd -P)
+
+    case "$kind" in
+    ship) out=$(run_ship_spawn "$home_link" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR") ;;
+    scout) out=$(run_spawn "$home_link" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --scout) ;;
+    esac
+    status=$?
+    expect_code 0 "$status" "claude $kind spawn from a secondmate home should succeed"$'\n'"$out"
+    settings=$WT_DIR/.claude/settings.local.json
+    jq -e --arg c "$home_real/CLAUDE.md" --arg a "$home_real/AGENTS.md" '.claudeMdExcludes == [$c, $a]' "$settings" >/dev/null \
+      || fail "a $kind worker must exclude exactly the home's CLAUDE.md and AGENTS.md: $(jq -c .claudeMdExcludes "$settings")"
+    jq -e '(.permissions.additionalDirectories | length == 4) and (.hooks.Stop | length == 1) and (.env.FM_TASK_ID != null)' "$settings" >/dev/null \
+      || fail "the exclusion must leave the $kind worker's other settings in place: $(jq -c 'del(.hooks)' "$settings")"
+  done
+  pass "claude ship and scout workers launched from a secondmate home exclude only that home's CLAUDE.md and AGENTS.md"
 }
 
 test_claude_task_settings_follow_the_permission_and_effort_config() {
@@ -3465,6 +3500,7 @@ test_claude_secondmate_launch_omits_task_control_channel_authority
 test_claude_long_launch_is_delivered_intact
 test_claude_crewmate_settings_carry_the_attribution_policy
 test_claude_task_settings_file_carries_the_launch_setup
+test_claude_secondmate_home_workers_exclude_only_the_home_files
 test_claude_task_settings_follow_the_permission_and_effort_config
 test_keep_ai_trailers_omits_attribution_settings_and_strip_hooks
 test_keep_ai_trailers_reaches_secondmate_crew_launches
