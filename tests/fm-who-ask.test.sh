@@ -109,7 +109,7 @@ test_leader_request_reply_and_replay() {
   out=$(FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" leader-a --request-id leader-1 --json -- 'please answer' 2>/dev/null)
   rc=$?
   set -e
-  expect_code 0 "$rc" "a stopped leader request is recorded"
+  expect_code 0 "$rc" "a request to a leader that cannot be proven closed is recorded"
   note=$(find "$A_HOME/state/inbox" -maxdepth 1 -name '*.note' -print -quit)
   note_id=$(basename "$note" .note)
   assert_grep 'from_kind=leader' "$note" "leader request records the sender kind"
@@ -225,7 +225,7 @@ test_secondmate_sender_uses_leader_label() {
     --request-id secondmate-sender --json -- 'secondmate sender identity' 2>/dev/null)
   rc=$?
   set -e
-  expect_code 0 "$rc" "a stopped primary request from a secondmate is recorded"
+  expect_code 0 "$rc" "a primary request from a secondmate is recorded"
   note=$(find "$ROOT_HOME/state/inbox" -maxdepth 1 -name '*.note' -print -quit)
   assert_grep 'from_kind=leader' "$note" "a secondmate request records a leader sender kind"
   assert_grep 'from_ref=leader-a' "$note" "a secondmate request records its leader label"
@@ -246,6 +246,15 @@ test_unavailable_child_can_be_handled_after_start() {
   mv "$record" "$B_HOME/state/task-b.inbox/handled/"
   status=$(FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" status deferred-1 --json 2>/dev/null)
   assert_equals acknowledged "$(printf '%s' "$status" | json_get outcome)" "status sees the later acknowledgement"
+  assert_equals handled "$(printf '%s' "$status" | json_get state)" "and the record reads handled"
+  FM_HOME="$ROOT_HOME" FM_STATE_OVERRIDE="$ROOT_HOME/state" "$ROOT_BIN/fm-inbox.sh" note \
+    'Peer reply to request deferred-1: done' >/dev/null || fail "the worker's answer lands in the sender's inbox"
+  rm -rf "$B_HOME/state/task-b.inbox"
+  status=$(FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" status deferred-1 --json 2>/dev/null)
+  assert_equals answered "$(printf '%s' "$status" | json_get state)" "an answer outlives the worker's inbox"
+  status=$(FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" fm-task-b \
+    --request-id deferred-1 --json -- 'handle later' 2>/dev/null)
+  assert_equals answered "$(printf '%s' "$status" | json_get state)" "and a repeat of the request says so too"
   pass "queued child work remains durable until the target handles it"
 }
 
@@ -309,7 +318,7 @@ EOF
     "$ROOT_BIN/fm-ask.sh" leader-a --request-id presence-1 -- 'please read' 2>&1)
   assert_contains "$out" "leader-a is open (Claude pid 4242, idle)" "fm-ask names the open leader"
   assert_contains "$out" "type anything in the leader-a tab" "fm-ask says how to start its turn"
-  assert_contains "$out" "recorded presence-1 target=leader-a" "the request is still recorded"
+  assert_contains "$out" "saved presence-1 target=leader-a" "the request is still saved"
   printf '[]\n' > "$cfg/agents.json"
   who=$(PATH="$fake:$PATH" FM_WHO_CLAUDE_CONFIG_DIRS="$cfg" FM_MAIN_HOME="$ROOT_HOME" \
     "$ROOT_BIN/fm-who.sh" --json leader-a 2>/dev/null)
@@ -348,8 +357,312 @@ test_sender_outside_lock_session_is_not_the_leader() {
   pass "only the session recorded beside a home's lock speaks as that home's leader"
 }
 
+# A leader whose lock is held by a live process named claude, for the cases that
+# turn on whether anything would start its turn. The fixture is a heartbeat, one
+# task to watch, and Claude's own listing; the Stop hook's claim is added by hand.
+LIVE_PIDS=''
+stop_live_processes() {
+  local pid
+  for pid in $LIVE_PIDS; do kill "$pid" 2>/dev/null || true; done
+}
+trap 'stop_live_processes; fm_test_cleanup' EXIT
+
+# claude_world: the stand-in Claude CLI and process for the current fleet.
+claude_world() {
+  FAKE="$FLEET_DIR/fakecli"
+  CFG="$FLEET_DIR/claude-config"
+  mkdir -p "$FAKE" "$CFG" "$FLEET_DIR/harness"
+  cat > "$FAKE/claude" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-} ${2:-}" = "agents --json" ] || exit 1
+cat "${CLAUDE_CONFIG_DIR:?}/agents.json"
+EOF
+  chmod +x "$FAKE/claude"
+  ln -s "$(command -v bash)" "$FLEET_DIR/harness/claude"
+  mkfifo "$FLEET_DIR/hold"
+  printf '[]\n' > "$CFG/agents.json"
+}
+
+# start_claude: LEAD_PID holds nothing and starts no child; it waits on a pipe.
+start_claude() {
+  # shellcheck disable=SC2016 # the stand-in shell expands "$1"
+  "$FLEET_DIR/harness/claude" -c 'read -r -t 90 _ <> "$1"' _ "$FLEET_DIR/hold" >/dev/null 2>&1 &
+  LEAD_PID=$!
+  LIVE_PIDS="$LIVE_PIDS $LEAD_PID"
+}
+
+dead_pid() {
+  ( exit 0 ) &
+  local pid=$!
+  wait "$pid"
+  printf '%s' "$pid"
+}
+
+fleet_who() { # <role>
+  PATH="$FAKE:$PATH" FM_WHO_CLAUDE_CONFIG_DIRS="$CFG" FM_MAIN_HOME="$ROOT_HOME" \
+    "$ROOT_BIN/fm-who.sh" --json "$1" 2>/dev/null
+}
+
+fleet_ask() { # <sender-home> <fm-ask args...>
+  local home=$1
+  shift
+  env -u CLAUDE_CODE_SESSION_ID PATH="$FAKE:$PATH" FM_WHO_CLAUDE_CONFIG_DIRS="$CFG" \
+    FM_HOME="$home" FM_MAIN_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" "$@"
+}
+
+notes_in() { # <home>
+  find "$1/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' '
+}
+
+test_leader_is_listening_only_when_something_would_start_its_turn() {
+  command -v jq >/dev/null 2>&1 || { pass "leader presence skipped: jq not found"; return 0; }
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  local sid who out identity
+  claude_world
+  start_claude
+  sid=1b2c3d4e-0000-4000-8000-0000000000bb
+  printf '%s\n' "$LEAD_PID" > "$A_HOME/state/.lock"
+  printf '%s\n' "$sid" > "$A_HOME/state/.lock-session"
+  : > "$A_HOME/state/.last-watcher-beat"
+  printf '[{"pid":%s,"sessionId":"%s","kind":"interactive","status":"idle","name":"a"}]\n' "$LEAD_PID" "$sid" > "$CFG/agents.json"
+
+  who=$(fleet_who leader-a)
+  assert_equals True "$(printf '%s' "$who" | json_get can_receive)" "the lock is held and the heartbeat fresh"
+  assert_equals off "$(printf '%s' "$who" | json_get loop state)" "no Stop hook is waiting"
+  assert_equals open-not-listening "$(printf '%s' "$who" | json_get presence)" \
+    "a fresh heartbeat alone does not make a leader listening"
+  out=$(fleet_ask "$ROOT_HOME" leader-a --request-id deaf-1 -- 'please read' 2>&1)
+  assert_contains "$out" "its supervision is off" "the sender is told nothing will start its turn"
+  assert_contains "$out" "saved deaf-1 target=leader-a" "and that the request is only saved"
+  assert_not_contains "$out" "delivered" "nothing showed it to the agent"
+
+  printf '[{"pid":%s,"sessionId":"%s","kind":"interactive","status":"busy","name":"a"}]\n' "$LEAD_PID" "$sid" > "$CFG/agents.json"
+  who=$(fleet_who leader-a)
+  assert_equals mid-turn "$(printf '%s' "$who" | json_get loop state)" "a busy leader arms its loop when the turn ends"
+  assert_equals listening "$(printf '%s' "$who" | json_get presence)" "a busy leader stays listening"
+
+  printf '[{"pid":%s,"sessionId":"%s","kind":"interactive","status":"idle","name":"a"}]\n' "$LEAD_PID" "$sid" > "$CFG/agents.json"
+  identity=$(FM_HOME="$A_HOME" FM_STATE_OVERRIDE="$A_HOME/state" \
+    bash -c '. "$1/fm-wake-lib.sh"; fm_pid_identity "$2"' _ "$ROOT_BIN" "$LEAD_PID")
+  printf 'epoch=1 owner_pid=%s outcome=arming session_pid=%s owner_session_id=%s claude_session=%s\n%s\n\n' \
+    "$LEAD_PID" "$LEAD_PID" "$sid" "$sid" "$identity" > "$A_HOME/state/.claude-autoarm-epoch"
+  who=$(fleet_who leader-a)
+  assert_equals on "$(printf '%s' "$who" | json_get loop state)" "a waiting Stop hook is a live loop"
+  assert_equals listening "$(printf '%s' "$who" | json_get presence)" "with it the leader is listening"
+  out=$(fleet_ask "$ROOT_HOME" leader-a --request-id claimed-1 -- 'please read' 2>&1)
+  assert_contains "$out" "leader-a is listening and will be shown this" "the sender is told so"
+  assert_contains "$out" "saved claimed-1 target=leader-a" "the request is saved until it is shown"
+  pass "a leader reads listening only when something would start its turn"
+}
+
+test_closed_leader_is_refused_unless_kept() {
+  command -v jq >/dev/null 2>&1 || { pass "closed-leader refusal skipped: jq not found"; return 0; }
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  local who out err rc ledger
+  claude_world
+  printf '%s\n' "$(dead_pid)" > "$A_HOME/state/.lock"
+  printf '%s\n' 1b2c3d4e-0000-4000-8000-0000000000aa > "$A_HOME/state/.lock-session"
+  printf '%s\n' 1b2c3d4e-0000-4000-8000-0000000000bb > "$B_HOME/state/.lock-session"
+  printf '[{"pid":4343,"sessionId":"1b2c3d4e-0000-4000-8000-0000000000bb","kind":"interactive","status":"idle","name":"b"}]\n' > "$CFG/agents.json"
+  ledger="$ROOT_HOME/state/fm-ask/closed-1.meta"
+  err="$FLEET_DIR/refusal.err"
+
+  who=$(fleet_who leader-a)
+  assert_equals not-running "$(printf '%s' "$who" | json_get presence)" "no process holds the recorded session"
+  assert_equals "['leader-b']" "$(printf '%s' "$who" | json_get open_leaders)" "the open leader is listed"
+
+  set +e
+  out=$(fleet_ask "$ROOT_HOME" leader-a --request-id closed-1 -- 'hi' 2>"$err")
+  rc=$?
+  set -e
+  expect_code 4 "$rc" "a request to a closed leader is refused"
+  assert_equals '' "$out" "a refusal prints nothing on stdout"
+  assert_grep 'refused: leader-a is closed (no process holds its session). Nothing was saved. Open now: leader-b. Send it to one of them, or repeat with --keep to leave it for when leader-a opens.' \
+    "$err" "the refusal names the open leader and the way out"
+  set +e
+  out=$(fleet_ask "$ROOT_HOME" leader-a --request-id closed-1 --json -- 'hi' 2>/dev/null)
+  rc=$?
+  set -e
+  expect_code 4 "$rc" "the refusal keeps its exit code with --json"
+  assert_equals refused "$(printf '%s' "$out" | json_get outcome)" "the outcome says refused"
+  assert_equals None "$(printf '%s' "$out" | json_get state)" "a refused request has no state"
+  assert_equals "['leader-b']" "$(printf '%s' "$out" | json_get open_leaders)" "the open leader is in the JSON"
+  assert_equals leader-a "$(printf '%s' "$out" | json_get target role)" "so is the target"
+  assert_equals 0 "$(notes_in "$A_HOME")" "a refusal writes no note"
+  assert_absent "$ledger" "and no ledger"
+
+  out=$(fleet_ask "$ROOT_HOME" leader-a --request-id closed-1 --keep -- 'hi' 2>&1) \
+    || fail "--keep saves a request for a closed leader: $out"
+  assert_contains "$out" "saved closed-1 target=leader-a" "the same request id works with --keep"
+  assert_contains "$out" "will be read when leader-a opens" "the sender is told when it will be read"
+  assert_equals 1 "$(notes_in "$A_HOME")" "one note is saved"
+  assert_grep 'kept=1' "$ledger" "the ledger says it was kept"
+  out=$(fleet_ask "$ROOT_HOME" leader-a --request-id closed-1 -- 'hi' 2>/dev/null) \
+    || fail "a saved request replays without --keep"
+  assert_equals 'replay closed-1' "$out" "the replay is not refused"
+
+  set +e
+  out=$(fleet_ask "$B_HOME" leader-a --request-id self-1 -- 'hi' 2>&1)
+  rc=$?
+  set -e
+  expect_code 4 "$rc" "the only open leader is refused too"
+  assert_contains "$out" "No other leader is open." "the sender is never suggested to itself"
+  assert_not_contains "$out" "Open now" "so no leader is offered"
+
+  fleet_ask "$ROOT_HOME" leader-b --request-id open-1 --keep -- 'hi' >/dev/null 2>&1 \
+    || fail "--keep does not change a request to an open leader"
+  assert_no_grep 'kept=' "$ROOT_HOME/state/fm-ask/open-1.meta" "an open target is not marked kept"
+
+  fleet_ask "$ROOT_HOME" fm-task-a --request-id worker-1 -- 'hi' >/dev/null 2>&1 \
+    || fail "a closed leader's worker is not refused"
+  assert_equals 2 "$(notes_in "$A_HOME")" "and the closed leader still gets its copy"
+  pass "a closed leader is refused with the open leaders named, and --keep saves the request"
+}
+
+# The listing is one line per Claude config dir, and a lookup that stops at the
+# first line must not lose it because a large line follows.
+test_an_open_leader_is_found_ahead_of_a_large_listing() {
+  command -v jq >/dev/null 2>&1 || { pass "large listing skipped: jq not found"; return 0; }
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  local who
+  claude_world
+  printf '%s\n' "$(dead_pid)" > "$A_HOME/state/.lock"
+  printf '%s\n' 1b2c3d4e-0000-4000-8000-0000000000aa > "$A_HOME/state/.lock-session"
+  printf '%s\n' 1b2c3d4e-0000-4000-8000-0000000000bb > "$B_HOME/state/.lock-session"
+  printf '[{"pid":4343,"sessionId":"1b2c3d4e-0000-4000-8000-0000000000bb","kind":"interactive","status":"idle","name":"b"}]\n' > "$CFG/agents.json"
+  mkdir -p "$FLEET_DIR/claude-config-2"
+  python3 -c 'import json
+print(json.dumps([{"pid": 10000 + n, "sessionId": "filler-%040d" % n, "status": "idle"} for n in range(9000)]))' \
+    > "$FLEET_DIR/claude-config-2/agents.json"
+  who=$(PATH="$FAKE:$PATH" FM_WHO_CLAUDE_CONFIG_DIRS="$CFG:$FLEET_DIR/claude-config-2" FM_MAIN_HOME="$ROOT_HOME" \
+    "$ROOT_BIN/fm-who.sh" --json leader-a 2>/dev/null)
+  assert_equals "['leader-b']" "$(printf '%s' "$who" | json_get open_leaders)" "the open leader on the first line is listed"
+  pass "an open leader is found however large the rest of the listing is"
+}
+
+# A leader on another harness is not in Claude's listing: it is open when the
+# process holding its lock is alive.
+test_an_open_leader_on_another_harness_is_listed() {
+  command -v jq >/dev/null 2>&1 || { pass "other-harness leader skipped: jq not found"; return 0; }
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  claude_world
+  start_claude
+  printf 'harness=codex\n' >> "$ROOT_HOME/state/mate-b.meta"
+  printf '%s\n' "$LEAD_PID" > "$B_HOME/state/.lock"
+  printf '%s\n' "$(dead_pid)" > "$A_HOME/state/.lock"
+  printf '%s\n' 1b2c3d4e-0000-4000-8000-0000000000aa > "$A_HOME/state/.lock-session"
+  assert_equals "['leader-b']" "$(fleet_who leader-a | json_get open_leaders)" "its live lock holder makes it open"
+  printf '%s\n' "$(dead_pid)" > "$B_HOME/state/.lock"
+  assert_equals '[]' "$(fleet_who leader-a | json_get open_leaders)" "and a dead one does not"
+  pass "a leader on another harness is listed as open by its lock holder"
+}
+
+# Both ways a message goes away with its receiver: the leader's note, and a
+# worker's inbox. A repeated request says so, as status does.
+test_a_repeat_says_the_receiver_was_cleaned_up() {
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  local out id target
+  claude_world
+  for target in leader-b fm-task-a; do
+    id="gone-$target"
+    fleet_ask "$ROOT_HOME" "$target" --request-id "$id" -- 'hi' >/dev/null 2>&1 || fail "the request to $target is saved"
+    out=$(fleet_ask "$ROOT_HOME" "$target" --request-id "$id" --json -- 'hi' 2>/dev/null)
+    assert_equals saved "$(printf '%s' "$out" | json_get state)" "a repeat names the state ($target)"
+    assert_equals None "$(printf '%s' "$out" | json_get notice)" "with nothing to add ($target)"
+    case "$target" in
+      leader-b) rm -f "$B_HOME"/state/inbox/*.note ;;
+      *) rm -rf "$A_HOME/state/task-a.inbox" ;;
+    esac
+    out=$(fleet_ask "$ROOT_HOME" "$target" --request-id "$id" --json -- 'hi' 2>/dev/null) || fail "the repeat succeeds"
+    assert_equals recorded "$(printf '%s' "$out" | json_get outcome)" "outcome keeps its word ($target)"
+    assert_equals None "$(printf '%s' "$out" | json_get state)" "a gone message has no state ($target)"
+    assert_contains "$(printf '%s' "$out" | json_get notice)" "$target was cleaned up" "and the repeat says why ($target)"
+    out=$(fleet_ask "$ROOT_HOME" "$target" --request-id "$id" -- 'hi' 2>&1)
+    assert_contains "$out" "replay $id" "the text repeat keeps its line ($target)"
+    assert_contains "$out" "$target was cleaned up" "and adds the reason ($target)"
+    out=$(fleet_ask "$ROOT_HOME" status "$id" 2>/dev/null)
+    assert_contains "$out" "gone $id target=$target" "status says gone ($target)"
+    assert_contains "$out" "$target was cleaned up" "with the same reason ($target)"
+  done
+  pass "a repeated request and status both say the receiver was cleaned up"
+}
+
+# Ledgers the previous version wrote say delivered and reached.
+test_an_older_ledger_is_read_in_the_new_words() {
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  local out ledger target
+  claude_world
+  for target in leader-b fm-task-a; do
+    fleet_ask "$ROOT_HOME" "$target" --request-id "old-$target" -- 'hi' >/dev/null 2>&1 || fail "the request is saved"
+    ledger="$ROOT_HOME/state/fm-ask/old-$target.meta"
+    grep -vE '^(outcome|ring_status|state)=' "$ledger" > "$ledger.old"
+    printf 'outcome=delivered\nring_status=reached\n' >> "$ledger.old"
+    mv "$ledger.old" "$ledger"
+    out=$(fleet_ask "$ROOT_HOME" "$target" --request-id "old-$target" --json -- 'hi' 2>/dev/null)
+    assert_equals recorded "$(printf '%s' "$out" | json_get outcome)" "an older delivered was only recorded ($target)"
+    assert_equals saved "$(printf '%s' "$out" | json_get state)" "the state comes from the files ($target)"
+    case "$target" in
+      leader-b) assert_equals None "$(printf '%s' "$out" | json_get ring_status)" "a leader's reached typed nothing" ;;
+      *) assert_equals typed "$(printf '%s' "$out" | json_get ring_status)" "a worker's reached was a typed line" ;;
+    esac
+  done
+  pass "an older ledger is read in the new words"
+}
+
+test_reply_reaches_a_sender_that_has_closed() {
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  local note_id status
+  claude_world
+  fleet_ask "$A_HOME" big-boss --request-id back-1 -- 'answer me' >/dev/null 2>&1 \
+    || fail "the request is saved"
+  note_id=$(basename "$(find "$ROOT_HOME/state/inbox" -maxdepth 1 -name '*.note' -print -quit)" .note)
+  printf '%s\n' "$(dead_pid)" > "$A_HOME/state/.lock"
+  printf '%s\n' 1b2c3d4e-0000-4000-8000-0000000000aa > "$A_HOME/state/.lock-session"
+  FM_HOME="$ROOT_HOME" FM_STATE_OVERRIDE="$ROOT_HOME/state" "$ROOT_BIN/fm-inbox.sh" reply "$note_id" 'here it is' >/dev/null \
+    || fail "a reply to a closed sender is recorded"
+  assert_equals 1 "$(notes_in "$A_HOME")" "the reply lands in the closed sender's inbox"
+  status=$(fleet_ask "$A_HOME" status back-1 --json 2>/dev/null)
+  assert_equals replied "$(printf '%s' "$status" | json_get outcome)" "the sender finds it"
+  assert_equals answered "$(printf '%s' "$status" | json_get state)" "and it reads answered"
+  pass "a reply still reaches a sender that has since closed"
+}
+
+test_a_leader_that_cannot_be_proven_closed_is_saved() {
+  command -v jq >/dev/null 2>&1 || { pass "unproven-closed leader skipped: jq not found"; return 0; }
+  setup_fleet
+  unset FM_TASK_ID FM_TASK_INBOX
+  local who out
+  claude_world
+  printf 'harness=codex\n' >> "$ROOT_HOME/state/mate-b.meta"
+  printf '%s\n' "$(dead_pid)" > "$B_HOME/state/.lock"
+  printf '%s\n' 1b2c3d4e-0000-4000-8000-0000000000cc > "$B_HOME/state/.lock-session"
+  who=$(fleet_who leader-b)
+  assert_equals unknown "$(printf '%s' "$who" | json_get presence)" \
+    "a leader on another harness with a dead lock is not proven closed"
+  out=$(fleet_ask "$ROOT_HOME" leader-b --request-id unproven-1 -- 'hi' 2>&1) \
+    || fail "an unproven leader is not refused: $out"
+  assert_contains "$out" "could not confirm" "the sender is told it could not be confirmed"
+  assert_equals 1 "$(notes_in "$B_HOME")" "the request is saved"
+  pass "a leader that cannot be proven closed is saved, not refused"
+}
+
 fm_test_run \
   test_leader_presence_and_notice \
+  test_leader_is_listening_only_when_something_would_start_its_turn \
+  test_closed_leader_is_refused_unless_kept \
+  test_an_open_leader_is_found_ahead_of_a_large_listing \
+  test_an_open_leader_on_another_harness_is_listed \
+  test_a_repeat_says_the_receiver_was_cleaned_up \
+  test_an_older_ledger_is_read_in_the_new_words \
+  test_reply_reaches_a_sender_that_has_closed \
+  test_a_leader_that_cannot_be_proven_closed_is_saved \
   test_sender_outside_lock_session_is_not_the_leader \
   test_who_resolves_roles_and_near_miss \
   test_who_refuses_duplicate_labels \

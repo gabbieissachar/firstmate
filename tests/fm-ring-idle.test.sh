@@ -29,9 +29,10 @@
 #   3. Not applicable. A record that is not a Herdr-hosted Claude session is
 #      left to the caller and touches nothing.
 #   4. Through fm-ask: an idle leader and an idle worker each get the line and
-#      the request reads `delivered`; a busy one, or one with text in its input
-#      line, gets nothing typed and a plain notice saying why; a worker that
-#      runs without its task setup reads open-not-listening and says so.
+#      the request reads `saved` until it is shown; a busy one, or one with text in its input
+#      line, gets nothing typed and a plain notice saying why; so does a leader
+#      whose home is in away mode; a worker that runs without its task setup
+#      reads open-not-listening and says so.
 #   5. The process reader behind that presence: a real process with and
 #      without FM_TASK_INBOX in its environment, by name only.
 # shellcheck disable=SC2016 # the doorbell text contains a literal "$FM_TASK_INBOX"
@@ -496,14 +497,15 @@ ask_fleet() {  # <name> [agent-pid]
 # fm-who and fm-ask resolve the home they run in from the working directory
 # first, and this checkout may sit inside a firstmate home: both run from the case
 # directory, with the stub Herdr and Claude first on PATH.
-run_ask() {  # <target> <request-id> -> output (stderr merged)
-  local target=$1 id=$2
+run_ask() {  # <target> <request-id> [status] -> output (stderr merged)
+  local -a args=("$1" --request-id "$2" -- 'please read this')
+  [ "${3:-}" != status ] || args=(status "$2")
   (
     cd "$D" || exit 1
     env -u CLAUDE_CODE_SESSION_ID -u FM_TASK_ID -u FM_TASK_INBOX \
       FM_FAKE_DIR="$D" FM_FAKE_SESSION="$HSESSION" PATH="$D/fakebin:$PATH" \
       FM_WHO_CLAUDE_CONFIG_DIRS="$CFG" FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" FM_SESSIONS_DIR="$D/sessions" \
-      "$ROOT_BIN/fm-ask.sh" "$target" --request-id "$id" -- 'please read this' 2>&1
+      "$ROOT_BIN/fm-ask.sh" "${args[@]}" 2>&1
   )
 }
 
@@ -528,13 +530,14 @@ test_ask_wakes_an_idle_leader() {
   set_listing idle 4242
   out=$(run_ask leader-a ask-idle-1)
   assert_contains "$out" "leader-a was idle, so one wake-up line was typed into its tab" "the sender is told the line was typed"
-  assert_contains "$out" "delivered ask-idle-1 target=leader-a" "an idle leader's request reads delivered"
+  assert_contains "$out" "saved ask-idle-1 target=leader-a" "a typed line does not yet show the request to the agent"
   assert_equals 1 "$(typed_count)" "one line was typed into the leader's tab"
   assert_contains "$(cat "$D/submitted")" 'bin/fm-session-start.sh' "the leader is sent to session start"
-  assert_equals reached "$(ledger_value "$ROOT_HOME" ask-idle-1 ring_status)" "the ledger records the typed line"
-  assert_equals delivered "$(ledger_value "$ROOT_HOME" ask-idle-1 outcome)" "and the delivery"
+  assert_equals typed "$(ledger_value "$ROOT_HOME" ask-idle-1 ring_status)" "the ledger records the typed line"
+  assert_equals recorded "$(ledger_value "$ROOT_HOME" ask-idle-1 outcome)" "and keeps the outcome word others read"
+  assert_equals saved "$(ledger_value "$ROOT_HOME" ask-idle-1 state)" "with the state beside it"
   assert_equals 1 "$(find "$A_HOME/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" "the durable note is still written"
-  pass "fm-ask types the wake-up line into an idle open leader and reports it delivered"
+  pass "fm-ask types the wake-up line into an idle open leader and reports it saved"
 }
 
 test_ask_types_nothing_into_a_busy_or_occupied_leader() {
@@ -543,7 +546,7 @@ test_ask_types_nothing_into_a_busy_or_occupied_leader() {
   printf '4242' > "$D/agent-pid"
   set_listing busy 4242
   out=$(run_ask leader-a ask-busy-1)
-  assert_contains "$out" "recorded ask-busy-1 target=leader-a" "a busy leader's request is only recorded"
+  assert_contains "$out" "saved ask-busy-1 target=leader-a" "a busy leader's request is only saved"
   assert_contains "$out" "Nothing was typed into its tab: Claude reports the session busy" "the notice says why nothing was typed"
   assert_contains "$out" "type anything in the leader-a tab" "and still says how to start its turn"
   assert_equals 0 "$(typed_count)" "nothing was typed into a busy leader"
@@ -560,6 +563,34 @@ test_ask_types_nothing_into_a_busy_or_occupied_leader() {
   assert_equals 'a half-typed question' "$(cat "$D/composer")" "the half-typed text is intact"
   assert_equals skipped-pending "$(ledger_value "$ROOT_HOME" ask-text-1 ring_status)" "the ledger records the pending text"
   pass "fm-ask types nothing into a busy leader or one with text in its input line"
+}
+
+test_ask_types_nothing_into_an_away_leader() {
+  local out
+  ask_fleet ask-leader-away
+  printf '4242' > "$D/agent-pid"
+  set_listing idle 4242
+  # Away mode with no daemon running: nothing would start a turn, and the tab is
+  # idle by every reading, so only the away record keeps the line out.
+  : > "$A_HOME/state/.afk"
+  out=$(run_ask leader-a ask-away-1)
+  assert_contains "$out" "leader-a is in away mode: saved, not rung" "the sender is told why nothing was typed"
+  assert_contains "$out" "saved ask-away-1 target=leader-a" "the request is saved"
+  assert_equals 0 "$(typed_count)" "nothing was typed into an away leader's tab"
+  assert_absent "$D/keys" "no key was pressed"
+  assert_equals skipped-away "$(ledger_value "$ROOT_HOME" ask-away-1 ring_status)" "the ledger records why"
+  assert_equals 1 "$(find "$A_HOME/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" "the durable note is written"
+  out=$(run_ask status ask-away-1 status)
+  assert_contains "$out" "leader-a is in away mode: saved, not rung" "status says the same as the send"
+  assert_not_contains "$out" "type anything" "and never asks for a line that would end away mode"
+
+  ask_fleet ask-leader-quiet
+  printf '4242' > "$D/agent-pid"
+  set_listing idle 4242
+  printf 'quiet\n' > "$A_HOME/state/.afk"
+  out=$(run_ask leader-a ask-quiet-1)
+  assert_equals 1 "$(typed_count)" "a quiet leader has its person present and is rung: $out"
+  pass "fm-ask never types into an away leader's tab, and still rings a quiet one"
 }
 
 # The workers below run as real processes so the presence reader has an
@@ -586,9 +617,9 @@ test_ask_wakes_an_idle_worker_with_and_without_its_setup() {
   set_listing idle "$pid"
   out=$(run_ask fm-task-b ask-worker-1)
   assert_contains "$out" "fm-task-b was idle, so one wake-up line was typed into its tab" "an idle worker with its setup is woken"
-  assert_contains "$out" "delivered ask-worker-1 target=fm-task-b" "its request reads delivered"
+  assert_contains "$out" "saved ask-worker-1 target=fm-task-b" "its request reads saved until a hook shows it"
   assert_contains "$(cat "$D/submitted")" '"$FM_TASK_INBOX"' "a worker with its setup gets the constant doorbell"
-  assert_equals reached "$(ledger_value "$ROOT_HOME" ask-worker-1 ring_status)" "the ledger records it"
+  assert_equals typed "$(ledger_value "$ROOT_HOME" ask-worker-1 ring_status)" "the ledger records it"
   assert_equals 1 "$(find "$B_HOME/state/task-b.inbox" -maxdepth 1 -name '*.msg' | wc -l | tr -d ' ')" "the durable record is written"
 
   pid=$(start_worker_process no)
@@ -618,7 +649,7 @@ test_ask_says_a_reopened_busy_worker_runs_without_its_setup() {
   assert_contains "$out" "runs without its task setup" "the notice says the worker lost its setup"
   assert_contains "$out" "Nothing was typed into its tab: Claude reports the session busy" "and why nothing was typed"
   assert_equals 0 "$(typed_count)" "nothing was typed into the busy worker"
-  assert_contains "$out" "recorded ask-worker-3 target=fm-task-b" "the request is recorded"
+  assert_contains "$out" "saved ask-worker-3 target=fm-task-b" "the request is saved"
   assert_equals 1 "$(find "$B_HOME/state/task-b.inbox" -maxdepth 1 -name '*.msg' | wc -l | tr -d ' ')" "the durable record is written"
   pass "fm-ask names a reopened worker open-not-listening and types nothing while it is busy"
 }
@@ -705,6 +736,7 @@ fm_test_run \
   test_a_failed_typing_is_reported_and_leaves_the_input_line_empty \
   test_ask_wakes_an_idle_leader \
   test_ask_types_nothing_into_a_busy_or_occupied_leader \
+  test_ask_types_nothing_into_an_away_leader \
   test_ask_wakes_an_idle_worker_with_and_without_its_setup \
   test_ask_says_a_reopened_busy_worker_runs_without_its_setup \
   test_worker_presence_listening_and_unknown \

@@ -173,7 +173,7 @@ test_request_hook_reply_and_status() {
   start_sleeper
   as_session sess-recv "$SLEEPER_PID" -- "$ROOT_BIN/fm-session.sh" register recv >/dev/null 2>&1
   out=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" recv --request-id req-1 -- 'what is two plus two' 2>/dev/null)
-  assert_contains "$out" "recorded req-1" "a running session receives the request"
+  assert_contains "$out" "saved req-1" "a running session receives the request"
   record=$(find "$REG/recv.inbox" -maxdepth 1 -name '*.msg' -print -quit)
   assert_present "$record" "the request is a durable record in the session inbox"
   assert_grep 'from-kind=session' "$record" "the record names a session sender"
@@ -214,7 +214,7 @@ test_recorded_when_not_running_and_replay_is_idempotent() {
   rc=$?
   set -e
   expect_code 0 "$rc" "a stopped session records the request successfully"
-  assert_contains "$out" "recorded req-q" "the outcome says recorded"
+  assert_contains "$out" "saved req-q" "the state says saved"
   assert_contains "$out" "next turn" "the sender is told when the request will be seen"
   set +e
   as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" recv --request-id req-q -- 'when you are back' >/dev/null 2>&1
@@ -247,11 +247,11 @@ test_missing_waiter_warns_in_send_and_status() {
   rc=$?
   set -e
   expect_code 0 "$rc" "a request with no waiter keeps its success exit code"
-  assert_contains "$out" "recorded req-no-wake" "the durable delivery result remains"
+  assert_contains "$out" "saved req-no-wake" "the durable delivery result remains"
   assert_contains "$out" "this request will not wake it" "delivery warns that no waiter is armed"
   assert_contains "$out" "tab registered as 'recv'" "delivery names the tab to type in"
   status=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" status req-no-wake 2>&1)
-  assert_contains "$status" "unread req-no-wake" "status remains unread until the request is read"
+  assert_contains "$status" "saved req-no-wake" "status says saved until the request is shown"
   assert_contains "$status" "this request will not wake it" "status repeats the no-waiter warning"
   assert_contains "$status" "tab registered as 'recv'" "status names the tab to type in"
   status_json=$(as_session sess-send "$SLEEPER_PID" -- "$ROOT_BIN/fm-ask.sh" status req-no-wake --json 2>/dev/null)

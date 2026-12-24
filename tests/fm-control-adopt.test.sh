@@ -680,7 +680,7 @@ test_fm_ask_reaches_the_moved_session_by_each_of_its_names() {
   point_record_at_the_live_pane "$dir"
   out=$(run_merged "$dir" "$ASK" bc-39-design --json -- "status please") || fail "fm-ask by the shared name should not be refused: $out"
   assert_not_contains "$out" "ambiguous" "the shared name is not ambiguous"
-  assert_contains "$out" '"outcome":"delivered"' "the request is delivered to the worker"
+  assert_contains "$out" '"ring_status":"typed"' "the wake-up line is typed for the worker"
   assert_contains "$out" '"kind":"child"' "it went to the task, not a second copy to the session"
 
   # After adopt: the worker label reaches the task's inbox with a doorbell that
@@ -690,7 +690,7 @@ test_fm_ask_reaches_the_moved_session_by_each_of_its_names() {
   control "$dir" lane adopt --session bc-39-design >/dev/null || fail "adopt should succeed"
   : > "$dir/fake/typed"
   out=$(run_merged "$dir" "$ASK" fm-lane --json -- "by the worker label") || fail "fm-ask by the worker label should succeed: $out"
-  assert_contains "$out" '"outcome":"delivered"' "the worker label reaches the adopted agent"
+  assert_contains "$out" '"ring_status":"typed"' "the worker label reaches the adopted agent"
   assert_contains "$(cat "$dir/fake/typed")" "$dir/home/state/lane.inbox" "the doorbell names the inbox"
   out=$(run_merged "$dir" "$ASK" bc-39-design --json -- "by the session name") || fail "fm-ask by the session name should succeed: $out"
   assert_not_contains "$out" "ambiguous" "the session name is not ambiguous after adopt"

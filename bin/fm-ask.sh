@@ -3,11 +3,27 @@
 # and to plain agent sessions that registered with bin/fm-session.sh.
 #
 # Usage:
-#   fm-ask.sh <role> [--request-id <id>] [--wait <seconds>] [--json] -- <text>
+#   fm-ask.sh <role> [--request-id <id>] [--wait <seconds>] [--keep] [--json] -- <text>
 #   fm-ask.sh status <request-id> [--json]
 #   fm-ask.sh wait <request-id> [--timeout <seconds>] [--json]
 # A request that is durably recorded exits 0, even when no live target can
-# read it yet. Exit 3 is reserved for a `--wait` timeout.
+# read it yet. Exit 3 is reserved for a `--wait` timeout, and exit 4 for a
+# refused request.
+#
+# A request to a leader that fm-who reads `not-running` is refused: exit 4,
+# nothing written (no note, no ledger), and stderr names the other leaders that
+# are open. `--keep` saves it anyway, to be read when that leader opens; it changes
+# nothing for an open target. A leader that cannot be proven closed, a worker
+# and a session are never refused, and replies and leader copies go through
+# fm-inbox.sh directly.
+#
+# The first word of the output says where the message stands, in the words of
+# bin/fm-message-state-lib.sh: saved, delivered, handled, answered, or `gone`
+# when the receiver was cleaned up. A send prints `saved` unless the files
+# already prove more. JSON carries that word as `state` (null when gone) and
+# keeps `outcome` with the words other programs already read: recorded at send
+# time, then unread, acknowledged or replied from status and wait, and refused.
+# wait returns once `outcome` is no longer unread.
 #
 # <role> is big-boss, leader-*, a Firstmate worker (its worker label: fm-<task-id>
 # or the home's configured prefix), or the name a plain session registered with
@@ -27,8 +43,10 @@
 # but only after bin/fm-ring-idle-lib.sh proves it idle; a busy target, one with
 # text in its input line, or one that cannot be proven idle gets nothing typed
 # and the request waits in its durable inbox, as before. `ring_status` in the
-# ledger and in --json says which: reached, skipped-busy, skipped-pending,
-# skipped-unproven, or failed.
+# ledger and in --json says which: typed, skipped-busy, skipped-pending,
+# skipped-unproven, skipped-away (nothing is ever typed into the tab of a leader
+# whose home is in away mode, because a line there can read as the owner coming
+# back), or failed.
 set -euo pipefail
 
 SCRIPT_PATH=${BASH_SOURCE[0]}
@@ -55,6 +73,11 @@ FM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/fm-session-lib.sh"
 # shellcheck source=bin/fm-ring-idle-lib.sh
 . "$SCRIPT_DIR/fm-ring-idle-lib.sh"
+# shellcheck source=bin/fm-message-state-lib.sh
+. "$SCRIPT_DIR/fm-message-state-lib.sh"
+# Defines functions only; it owns the away-mode test.
+# shellcheck source=bin/fm-roll-route-lib.sh
+. "$SCRIPT_DIR/fm-roll-route-lib.sh"
 
 die() { printf 'fm-ask: %s\n' "$*" >&2; exit 1; }
 
@@ -67,7 +90,7 @@ valid_request_id() {
 
 usage() {
   printf '%s\n' \
-    'usage: fm-ask.sh <role> [--request-id <id>] [--wait <seconds>] [--json] -- <text>' \
+    'usage: fm-ask.sh <role> [--request-id <id>] [--wait <seconds>] [--keep] [--json] -- <text>' \
     '       fm-ask.sh status <request-id> [--json]' \
     '       fm-ask.sh wait <request-id> [--timeout <seconds>] [--json]' >&2
   exit 1
@@ -288,7 +311,7 @@ sender_ledger_home() {
 json_status_from_meta() {
   local meta=$1 json_mode=$2 status_value=${3:-unread} reply_override_set=0 reply_override=
   local reply_file='' rc
-  local notice=''
+  local notice='' state=''
   if [ "$#" -ge 4 ]; then
     reply_override_set=1
     reply_override=$4
@@ -298,7 +321,10 @@ json_status_from_meta() {
   if [ "$#" -ge 5 ]; then
     notice=$5
   fi
-  if python3 - "$meta" "$json_mode" "$status_value" "$reply_override_set" "$reply_file" "$notice" <<'PY'
+  if [ "$#" -ge 6 ]; then
+    state=$6
+  fi
+  if python3 - "$meta" "$json_mode" "$status_value" "$reply_override_set" "$reply_file" "$notice" "$state" <<'PY'
 import json, sys
 from pathlib import Path
 meta = {}
@@ -307,13 +333,18 @@ for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").spli
         key, value = line.split("=", 1)
         meta[key] = value
 reply = Path(sys.argv[5]).read_text(encoding="utf-8", errors="replace") if sys.argv[4] == "1" else meta.get("reply")
-notice = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else None
+notice = sys.argv[6] or None
+# An older ledger says `reached` for a typed line, and also for a leader that
+# was only listening, where nothing was typed.
+ring = meta.get("ring_status") or None
+if ring == "reached":
+    ring = None if meta.get("target_kind") == "leader" else "typed"
 result = {
     "schema": "fm-ask-status.v2",
     "request_id": meta.get("request_id"),
     "outcome": sys.argv[3],
-    "delivery": meta.get("outcome") or None,
-    "ring_status": meta.get("ring_status") or None,
+    "state": sys.argv[7] or None,
+    "ring_status": ring,
     "ring_reason": meta.get("ring_reason") or None,
     "sender": {"kind": meta.get("sender_kind"), "role": meta.get("sender_ref")},
     "target": {"kind": meta.get("target_kind"), "role": meta.get("target_role"),
@@ -327,7 +358,7 @@ if sys.argv[2] == "1":
     print(json.dumps(result, separators=(",", ":")))
 else:
     target = result["target"].get("role") or "unknown"
-    print("%s %s target=%s" % (result["outcome"], result["request_id"], target))
+    print("%s %s target=%s" % (result["state"] or "gone", result["request_id"], target))
     if result["notice"]:
         print("notice: " + result["notice"])
     if result["reply"]:
@@ -376,7 +407,7 @@ elif presence == "not-running" and worker:
             "and is read when %s starts again." % (role, note, role))
 elif presence == "not-running":
     text = ("%s is not running: no Claude process holds its recorded session %s. "
-            "The request is saved as note %s and is read when %s starts again."
+            "The request is saved as note %s and will be read when %s opens."
             % (role, who.get("session_id") or "unknown", note, role))
 else:
     text = ("could not confirm that %s will see this soon. The request is saved as note %s and is read on its next turn."
@@ -423,9 +454,47 @@ find_reply_in_home() {
   return 1
 }
 
+# The state word for the request a ledger names (bin/fm-message-state-lib.sh),
+# or nothing when the message is gone. A worker answers through the sender's
+# inbox. Looking for one reads every note there, so a caller that already knows
+# whether it landed passes <answered> as yes or no.
+ledger_state() {  # <ledger> [<answered>]
+  local ledger=$1 answered=${2:-} record id alternate
+  record=$(meta_value "$ledger" target_record)
+  id=$(meta_value "$ledger" request_id)
+  case "$(meta_value "$ledger" target_kind)" in
+    leader)
+      fm_message_state_note "$(meta_value "$ledger" target_home)/state" "$(meta_value "$ledger" target_note_id)"
+      ;;
+    child)
+      if [ -z "$answered" ]; then
+        alternate=$(meta_value "$ledger" target_copy_note_id)
+        [ -n "$alternate" ] || alternate=$(meta_value "$ledger" target_copy_request_id)
+        ! find_reply_in_home "$(meta_value "$ledger" sender_home)" "$id" "$alternate" >/dev/null 2>&1 \
+          || answered=yes
+      fi
+      if [ "$answered" = yes ]; then
+        printf 'answered'
+      else
+        fm_message_state_task "$(meta_value "$ledger" target_state)" "$(meta_value "$ledger" target_task)" "${record##*/}"
+      fi
+      ;;
+    session)
+      fm_message_state_session "$(meta_value "$ledger" target_state)" "$(meta_value "$ledger" target_task)" "${record##*/}" "$id"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# The notice for a request whose message went away with its receiver.
+gone_notice() {  # <ledger>
+  printf '%s was cleaned up, so this request is gone with it and nothing says whether it was read.' \
+    "$(meta_value "$1" target_role)"
+}
+
 status_json() {
   local id=$1 json_mode=$2 sender_home path status_value=unread reply reply_override_set=0 reply_override=
-  local notice=''
+  local notice='' state answered=''
   sender_home=$(sender_ledger_home)
   path=$(ledger_path "$sender_home" "$id")
   [ -f "$path" ] || die "no request ledger for $id at $path"
@@ -460,10 +529,16 @@ for row in (data.get("pending", []) + data.get("handled", [])):
           write_meta "$path" request_id "$id" outcome "$(meta_value "$path" outcome)" ring_status "$(meta_value "$path" ring_status)" ring_reason "$(meta_value "$path" ring_reason)" sender_kind "$(meta_value "$path" sender_kind)" sender_ref "$(meta_value "$path" sender_ref)" sender_home "$sender_home" target_kind leader target_role "$(meta_value "$path" target_role)" target_home "$target_home" target_task "$(meta_value "$path" target_task)" target_record "$(meta_value "$path" target_record)" target_note_id "$target_note"
         fi
       fi
-      if [ "$status_value" = unread ]; then
+      state=$(ledger_state "$path" || true)
+      if [ "$status_value" = unread ] && [ "$state" = saved ]; then
         local target_who
         target_who=$(who_json "$(meta_value "$path" target_role)" 2>/dev/null || true)
-        notice=$(peer_presence_notice "$target_who" "$(meta_value "$path" target_role)" "$target_note" 2>/dev/null || true)
+        if [ "$(who_presence "$target_who" 2>/dev/null || true)" = open-not-listening ] \
+          && _fm_roll_home_away "$target_home/state"; then
+          notice=$(away_notice "$(meta_value "$path" target_role)")
+        else
+          notice=$(peer_presence_notice "$target_who" "$(meta_value "$path" target_role)" "$target_note" 2>/dev/null || true)
+        fi
       fi
       ;;
     session)
@@ -485,7 +560,7 @@ for row in (data.get("pending", []) + data.get("handled", [])):
       if [ "$status_value" != unread ]; then
         fm_session_awaiting_done "$state_dir" "$(fm_session_current_session_id)" "$id"
       fi
-      if [ "$status_value" = unread ]; then
+      if [ "$status_value" = unread ] && [ "$(ledger_state "$path" || true)" = saved ]; then
         notice=$(session_wake_notice "$state_dir" "$(meta_value "$path" target_role)" 2>/dev/null || true)
       fi
       ;;
@@ -501,7 +576,9 @@ for row in (data.get("pending", []) + data.get("handled", [])):
       fi
       alternate_id=$(meta_value "$path" target_copy_note_id)
       [ -n "$alternate_id" ] || alternate_id=$(meta_value "$path" target_copy_request_id)
+      answered=no
       if reply=$(find_reply_in_home "$sender_home" "$id" "$alternate_id" 2>/dev/null); then
+        answered=yes
         status_value=replied
         reply_override_set=1
         reply_override=$reply
@@ -509,10 +586,12 @@ for row in (data.get("pending", []) + data.get("handled", [])):
       fi
       ;;
   esac
+  state=$(ledger_state "$path" "$answered" || true)
+  [ -n "$state" ] || notice=$(gone_notice "$path")
   if [ "$reply_override_set" -eq 1 ]; then
-    json_status_from_meta "$path" "$json_mode" "$status_value" "$reply_override" "$notice"
+    json_status_from_meta "$path" "$json_mode" "$status_value" "$reply_override" "$notice" "$state"
   else
-    json_status_from_meta "$path" "$json_mode" "$status_value" '' "$notice"
+    json_status_from_meta "$path" "$json_mode" "$status_value" '' "$notice" "$state"
   fi
 }
 
@@ -547,7 +626,7 @@ cmd_wait() {
       if [ "$json_mode" -eq 1 ]; then
         printf '%s\n' "$current"
       else
-        printf '%s %s\n' "$outcome" "$id"
+        printf '%s %s\n' "$(printf '%s' "$current" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state") or "gone")')" "$id"
         printf '%s' "$current" | python3 -c 'import json,sys; r=json.load(sys.stdin).get("reply"); print("reply: " + r) if r else None'
       fi
       return 0
@@ -567,12 +646,54 @@ ring_typed_notice() {  # <role>
   printf '%s was idle, so one wake-up line was typed into its tab; it reads this request on that turn.' "$1"
 }
 
+away_notice() {  # <role>
+  printf '%s is in away mode: saved, not rung' "$1"
+}
+
+who_presence() {  # <fm-who-json>
+  printf '%s' "$1" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("presence") or "")'
+}
+
+# A request to a closed leader: say so and name the leaders that are open.
+# Writes nothing, so the same request id works again with --keep.
+refuse_closed_leader() {  # <fm-who-json> <request-id> <role> <home> <task-id|-> <json-mode> <sender-role>
+  printf '%s' "$1" | python3 -c '
+import json, sys
+request_id, role, home, task_id, json_mode, sender = sys.argv[1:7]
+who = json.load(sys.stdin)
+open_leaders = who.get("open_leaders")
+if open_leaders is not None:
+    open_leaders = [leader for leader in open_leaders if leader != sender]
+text = "refused: %s is closed (no process holds its session). Nothing was saved. " % role
+if open_leaders:
+    text += ("Open now: %s. Send it to one of them, or repeat with --keep to leave it for when %s opens."
+             % (", ".join(open_leaders), role))
+else:
+    if open_leaders is not None:
+        text += "No other leader is open. "
+    text += "Repeat with --keep to leave it for when %s opens." % role
+print(text, file=sys.stderr)
+if json_mode == "1":
+    print(json.dumps({
+        "schema": "fm-ask-status.v2",
+        "request_id": request_id,
+        "outcome": "refused",
+        "state": None,
+        "target": {"kind": "leader", "role": role, "home": home,
+                   "task_id": None if task_id == "-" else task_id},
+        "open_leaders": open_leaders or [],
+        "notice": text,
+    }, separators=(",", ":")))
+' "$2" "$3" "$4" "$5" "$6" "$7"
+}
+
 send_request() {
-  local target_role=$1 request_id=$2 wait_seconds=$3 json_mode=$4 body=$5
+  local target_role=$1 request_id=$2 wait_seconds=$3 json_mode=$4 body=$5 keep=$6
+  local presence='' kept='' state=''
   local target_json target_line target_kind resolved_role target_home target_state target_task target_leader target_meta target_can
   local target_session_id='' wake_armed_before=0
   local sender_line sender_kind sender_ref sender_home sender_state sender_task sender_leader _sender_meta _sender_can
-  local ledger path existing outcome=delivered target_note_id='' target_record='' ring_rc=0 ring_status=not-applicable wake_notice='' ring_record='' typed=0
+  local ledger path existing outcome=recorded target_note_id='' target_record='' ring_rc=0 ring_status=not-applicable wake_notice='' ring_record='' typed=0
   local target_copy_id target_copy_note_id='' sender_copy_id copy_rc=0 copy_json='' ring_reason=''
   local -a note_args copy_args
 
@@ -585,7 +706,8 @@ send_request() {
   path=$(ledger_path "$ledger" "$request_id")
   if [ -f "$path" ]; then
     existing=$(meta_value "$path" outcome)
-    [ -n "$existing" ] || existing=delivered
+    # An older ledger may say delivered or queued for what is only recorded.
+    case "$existing" in ''|delivered|queued) existing=recorded ;; esac
     if [ "$wait_seconds" -ge 0 ]; then
       if [ "$json_mode" -eq 1 ]; then
         cmd_wait "$request_id" --timeout "$wait_seconds" --json
@@ -594,12 +716,26 @@ send_request() {
       fi
       return $?
     fi
+    state=$(ledger_state "$path" || true)
+    [ -n "$state" ] || wake_notice=$(gone_notice "$path")
     if [ "$json_mode" -eq 1 ]; then
-      json_status_from_meta "$path" 1 "$existing"
+      json_status_from_meta "$path" 1 "$existing" '' "$wake_notice" "$state"
     else
       printf 'replay %s\n' "$request_id"
+      [ -z "$wake_notice" ] || printf 'fm-ask: %s\n' "$wake_notice" >&2
     fi
     return 0
+  fi
+
+  if [ "$target_kind" = leader ]; then
+    presence=$(who_presence "$target_json")
+    if [ "$presence" = not-running ]; then
+      if [ "$keep" -ne 1 ]; then
+        refuse_closed_leader "$target_json" "$request_id" "$resolved_role" "$target_home" "$target_task" "$json_mode" "$sender_ref"
+        return 4
+      fi
+      kept=1
+    fi
   fi
 
   case "$target_kind" in
@@ -614,12 +750,15 @@ send_request() {
         "$SCRIPT_DIR/fm-inbox.sh" "${note_args[@]}") || note_rc=$?
       target_note_id=$(printf '%s' "$note_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null || true)
       [ -n "$target_note_id" ] || die "target leader note did not return a note id"
-      if [ "$note_rc" -eq 0 ] && [ "$target_can" = true ]; then
-        ring_status=reached
-        outcome=delivered
+      if [ "$note_rc" -eq 0 ] && [ "$presence" = listening ]; then
+        wake_notice="$resolved_role is listening and will be shown this"
+      elif [ -n "$kept" ]; then
+        wake_notice=$(peer_presence_notice "$target_json" "$resolved_role" "$target_note_id" 2>/dev/null || true)
+      elif [ "$presence" = open-not-listening ] && _fm_roll_home_away "$target_home/state"; then
+        ring_status='skipped-away'
+        wake_notice=$(away_notice "$resolved_role")
       else
         ring_status=failed
-        outcome=recorded
         # Nothing will start this leader's turn by itself. When it runs in a
         # Herdr tab and is proven idle, one wake-up line is typed into the tab
         # (bin/fm-ring-idle-lib.sh owns the proof); otherwise nothing is typed.
@@ -629,7 +768,6 @@ send_request() {
           [ "$FM_RING_IDLE_STATUS" = not-applicable ] || ring_status=$FM_RING_IDLE_STATUS
           ring_reason=$FM_RING_IDLE_REASON
           if [ "$ring_rc" -eq 0 ]; then
-            outcome=delivered
             wake_notice=$(ring_typed_notice "$resolved_role")
           fi
         fi
@@ -688,13 +826,17 @@ send_request() {
       else
         ring_status=not-applicable
       fi
-      case "$ring_status" in
-        reached|rewake-armed) outcome=delivered ;;
-        *) outcome=recorded ;;
-      esac
+      # A listening worker of which nothing else was said: no notice above, and
+      # no doorbell that failed to land.
+      if [ "$target_kind" = child ] && [ -z "$wake_notice" ] && [ -z "$ring_reason" ] \
+        && [ "$(who_presence "$target_json")" = listening ]; then
+        wake_notice="$resolved_role is listening and will be shown this"
+      fi
       ;;
     *) die "target role $target_role has an unsupported kind: $target_kind" ;;
   esac
+  # The ring libraries say `reached`; here it means only that a line was typed.
+  [ "$ring_status" != reached ] || ring_status=typed
 
   if [ "$target_kind" = child ]; then
     target_copy_id="${request_id}-target-leader"
@@ -704,7 +846,7 @@ send_request() {
       copy_args+=(--reply-home "$sender_home")
     fi
     copy_args+=(--json -)
-    copy_json=$(printf 'Peer request %s delivered directly to %s:\n%s' "$request_id" "$resolved_role" "$body" | \
+    copy_json=$(printf 'Peer request %s sent to %s:\n%s' "$request_id" "$resolved_role" "$body" | \
       FM_HOME="$target_home" FM_STATE_OVERRIDE="$target_home/state" "$SCRIPT_DIR/fm-inbox.sh" "${copy_args[@]}") || copy_rc=$?
     target_copy_note_id=$(printf '%s' "$copy_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null || true)
     if [ "$sender_kind" = child ] && [ "$sender_home" != "$target_home" ]; then
@@ -724,7 +866,8 @@ send_request() {
     target_task "$target_task" target_leader "$target_leader" target_meta "$target_meta" \
     target_copy_request_id "${target_copy_id:-}" \
     target_copy_note_id "${target_copy_note_id:-}" \
-    target_note_id "$target_note_id" target_record "$target_record" ring_status "$ring_status" ring_reason "$ring_reason" || die "could not save request ledger"
+    target_note_id "$target_note_id" target_record "$target_record" ring_status "$ring_status" ring_reason "$ring_reason" \
+    state saved ${kept:+kept "$kept"} || die "could not save request ledger"
 
   if [ "$target_kind" = session ]; then
     # Remember that this sender waits on an answer: when it is a Claude session
@@ -735,7 +878,7 @@ send_request() {
   fi
   if { [ "$target_kind" = leader ] || [ "$target_kind" = child ]; } && [ -n "$wake_notice" ]; then
     printf 'fm-ask: %s\n' "$wake_notice" >&2
-  elif [ "$target_kind" = session ] && [ "$outcome" = recorded ] && [ "$target_can" != true ]; then
+  elif [ "$target_kind" = session ] && [ "$target_can" != true ]; then
     printf 'fm-ask: session %s is not known to be running; the request is recorded and shows up when it takes its next turn\n' \
       "$resolved_role" >&2
   elif [ "$target_kind" = session ]; then
@@ -756,10 +899,11 @@ send_request() {
     fi
     return $?
   fi
+  state=$(ledger_state "$path" no || true)
   if [ "$json_mode" -eq 1 ]; then
-    json_status_from_meta "$path" 1 "$outcome" '' "$wake_notice"
+    json_status_from_meta "$path" 1 "$outcome" '' "$wake_notice" "${state:-saved}"
   else
-    printf '%s %s target=%s\n' "$outcome" "$request_id" "$resolved_role"
+    printf '%s %s target=%s\n' "${state:-saved}" "$request_id" "$resolved_role"
   fi
 }
 
@@ -783,6 +927,7 @@ case "$COMMAND" in
     request_id=
     wait_seconds=-1
     json_mode=0
+    keep=0
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --request-id)
@@ -796,6 +941,7 @@ case "$COMMAND" in
           shift 2
           ;;
         --json) json_mode=1; shift ;;
+        --keep) keep=1; shift ;;
         --) shift; break ;;
         *) usage ;;
       esac
@@ -810,6 +956,6 @@ case "$COMMAND" in
     case "$wait_seconds" in
       ''|*[!0-9]*) [ "$wait_seconds" = -1 ] || die "wait must be a nonnegative integer" ;;
     esac
-    send_request "$target_role" "$request_id" "$wait_seconds" "$json_mode" "$body"
+    send_request "$target_role" "$request_id" "$wait_seconds" "$json_mode" "$body" "$keep"
     ;;
 esac

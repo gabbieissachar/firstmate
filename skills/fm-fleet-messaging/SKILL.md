@@ -13,18 +13,23 @@ Do not use Claude `SendMessage` for Firstmate roles. SendMessage addresses harne
 
 ## Telling the person what happened
 
-A request to `big-boss` or a `leader-*` is saved as a note in that leader's inbox, and `fm-ask` prints `delivered` when the leader is listening and `recorded` otherwise.
-`fm-who <role>` says which: `presence` is `listening`, `open-not-listening` (the leader's tab runs, but nothing will start its turn, as after a restart before anyone typed in it), `not-running`, or `unknown`.
+A request to `big-boss` or a `leader-*` is saved as a note in that leader's inbox, and `fm-ask` prints `saved <request-id>`, or a later word when the files already prove one.
+The words are `saved` (the record is in the receiver's inbox), `delivered` (the receiver's own loop or hook showed it to the agent), `handled`, and `answered`, and `fm-ask status` prints the one that holds now, or `gone` when the receiver was cleaned up.
+`saved` does not mean the target has read it, so say it is saved and pass on what the added line says about who starts the target's turn.
+`fm-who <role>` says which: `presence` is `listening`, `open-not-listening` (the leader's tab runs, but nothing will start its turn, as after a restart before anyone typed in it, or when no Stop hook of its session is waiting), `not-running`, or `unknown`.
 A worker has the same `presence`: a worker that Herdr reopened with a plain `claude --resume` runs without its task setup, so it reads `open-not-listening` too.
 When `fm-ask` adds a line saying the target is open but its supervision is off, tell the person exactly that: the target is open but idle, it reads the request on its next turn, and typing anything in its tab starts the turn now.
 Say a leader is not running only when `presence` is `not-running`; `live: false` and `can_receive: false` alone do not mean that.
+A request to a closed leader is refused with exit 4, and nothing is saved.
+After a refusal, pick one of the open leaders it names, or repeat with `--keep` to leave the request for when that leader opens; never loop.
 
 For a Claude target in a Herdr tab, `fm-ask` may start that turn itself.
 It types one wake-up line into the tab, once, and only after proving the target idle: Claude's own session listing says idle, Herdr's agent status says idle, the screen shows no busy footer, and the input line is empty with no dialog open.
 It finds the tab by the target's session id, never by a recorded pane id, and a line that would wrap past one row is never typed.
-When `fm-ask` says the line was typed, the request reads `delivered` and the target reads it on that turn.
-When the target is busy, has text in its input line, or cannot be proven idle, nothing is typed, the notice says why in a sentence starting "Nothing was typed into its tab", and the request stays `recorded` for the target's hooks to deliver.
-`ring_status` in `fm-ask status --json` says which: `reached`, `skipped-busy`, `skipped-pending`, `skipped-unproven`, or `failed`.
+When `fm-ask` says the line was typed, the target reads the request on that turn.
+When the target is busy, has text in its input line, or cannot be proven idle, nothing is typed, the notice says why in a sentence starting "Nothing was typed into its tab", and the request waits for the target's hooks to deliver it.
+Nothing is ever typed into the tab of a leader whose home is in away mode; the added line says the request is saved, not rung.
+`ring_status` in `fm-ask status --json` says which: `typed`, `skipped-busy`, `skipped-pending`, `skipped-unproven`, `skipped-away`, or `failed`.
 
 ## Being reachable
 

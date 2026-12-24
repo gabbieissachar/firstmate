@@ -336,8 +336,8 @@ case "$OUT" in
   *'leader-lab was idle, so one wake-up line was typed into its tab'*) ;;
   *) fail "$WHO: a worker's request to an idle open leader should type the line: $OUT [$(what_happened leader-lab "$LEADER_PANE")]" ;;
 esac
-case "$OUT" in *'delivered ring-w2l target=leader-lab'*) ;; *) fail "$WHO: the request should read delivered: $OUT" ;; esac
-[ "$(ledger ring-w2l ring_status)" = reached ] || fail "$WHO: the ledger should record reached, got '$(ledger ring-w2l ring_status)'"
+case "$OUT" in *'saved ring-w2l target=leader-lab'*|*'delivered ring-w2l target=leader-lab'*) ;; *) fail "$WHO: the request should read saved, or delivered once shown: $OUT" ;; esac
+[ "$(ledger ring-w2l ring_status)" = typed ] || fail "$WHO: the ledger should record typed, got '$(ledger ring-w2l ring_status)'"
 submitted_line_shown "$LEADER_PANE" 'peer request in your inbox, run bin/fm-session-start.sh' \
   || fail "$WHO: the wake-up line is not shown as a submitted prompt in the leader tab"
 woke_up "$SID_LEADER" "$START_MARKER" || fail "$WHO: the leader did not start a turn after its wake-up line"
@@ -349,7 +349,7 @@ pass "$WHO: a worker's request wakes an idle open leader found by session id (it
 [ "$(claude_status "$SID_WB")" = idle ] || fail "$WHO: the wb tab should be idle before the request"
 OUT=$(run_ask leader fm-task-wb ring-l2w "Wake-up test: create the empty file $TMP_ROOT/woken-wb with touch. No reply is needed.")
 case "$OUT" in *'fm-task-wb was idle, so one wake-up line was typed into its tab'*) ;; *) fail "$WHO: a leader's request to an idle worker should type the line: $OUT [$(what_happened fm-task-wb "$PANE_WB")]" ;; esac
-[ "$(ledger ring-l2w ring_status)" = reached ] || fail "$WHO: the ledger should record reached for the worker, got '$(ledger ring-l2w ring_status)'"
+[ "$(ledger ring-l2w ring_status)" = typed ] || fail "$WHO: the ledger should record typed for the worker, got '$(ledger ring-l2w ring_status)'"
 submitted_line_shown "$PANE_WB" 'Firstmate instruction waiting' || fail "$WHO: the wake-up line is not shown as a submitted prompt in the wb tab"
 woke_up "$SID_WB" "$TMP_ROOT/woken-wb" || fail "$WHO: the worker did not start a turn after its wake-up line"
 settle "$PANE_WB"
@@ -389,7 +389,7 @@ verdict=$(fm_backend_herdr_send_text_submit "$SESSION:$PANE_WD" 'Count from 1 to
 busy_now() { [ "$(claude_status "$SID_WD")" = busy ]; }
 wait_for 60 "the busy target starting its turn" busy_now
 OUT=$(run_ask leader fm-task-wd ring-busy "Reply with exactly WD-WOKEN and nothing else.")
-case "$OUT" in *'recorded ring-busy target=fm-task-wd'*) ;; *) fail "$WHO: a busy worker's request should only be recorded: $OUT" ;; esac
+case "$OUT" in *'saved ring-busy target=fm-task-wd'*) ;; *) fail "$WHO: a busy worker's request should only be saved: $OUT" ;; esac
 [ "$(ledger ring-busy ring_status)" = skipped-busy ] || fail "$WHO: the ledger should record skipped-busy, got '$(ledger ring-busy ring_status)' (output: $OUT)"
 assert_nothing_typed "$PANE_WD" wd
 [ -f "$LEADER_HOME/state/task-wd.inbox/001.msg" ] || fail "$WHO: the busy worker's durable record is missing"
@@ -402,7 +402,7 @@ lab pane send-text "$PANE_WG" 'a half-typed question' >/dev/null || fail "could 
 text_in_input() { case "$(lab pane read "$PANE_WG" --source visible 2>/dev/null)" in *'a half-typed question'*) return 0 ;; esac; return 1; }
 wait_for 20 "the fixture text appearing in the wg input line" text_in_input
 OUT=$(run_ask leader fm-task-wg ring-text "Reply with exactly WG-WOKEN and nothing else.")
-case "$OUT" in *'recorded ring-text target=fm-task-wg'*) ;; *) fail "$WHO: a worker with text in its input should only be recorded: $OUT" ;; esac
+case "$OUT" in *'saved ring-text target=fm-task-wg'*) ;; *) fail "$WHO: a worker with text in its input should only be saved: $OUT" ;; esac
 [ "$(ledger ring-text ring_status)" = skipped-pending ] || fail "$WHO: the ledger should record skipped-pending, got '$(ledger ring-text ring_status)' (output: $OUT)"
 assert_nothing_typed "$PANE_WG" wg
 text_in_input || fail "$WHO: the half-typed text in the wg input line was disturbed"

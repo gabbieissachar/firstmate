@@ -21,15 +21,24 @@
 # stays ambiguous.
 #
 # For a leader, `live` and `pid` describe the home's session lock, and
-# `can_receive` says whether the home's wake consumer is healthy, so a request
-# starts the leader's turn by itself. `presence` adds what the lock cannot see:
-# `process` is the running Claude session that holds the session id recorded
-# beside the lock (state/.lock-session), found with `claude agents --json` in
-# every Claude config dir in use, and presence is `listening`,
-# `open-not-listening` (running, but nothing will start its turn: a leader
-# resumed after a restart that has not taken a turn yet), `not-running` (no
-# Claude process holds the recorded session and the lock is not held), or
-# `unknown`.
+# `can_receive` says the lock is held and the wake consumer's heartbeat is
+# healthy. That alone does not prove anything would start the leader's turn: a
+# watcher left over from an earlier turn keeps the heartbeat fresh. So `loop`
+# carries the judgement of bin/fm-rollover-coverage-lib.sh ({state, reason};
+# state is on, off, mid-turn or not-needed), and `presence` is `listening` only
+# when can_receive is true AND the loop is on or mid-turn. `process` is the
+# running Claude session that holds the session id recorded beside the lock
+# (state/.lock-session), found with `claude agents --json` in every Claude
+# config dir in use. The other presence values are `open-not-listening`
+# (running, but nothing will start its turn: a leader resumed after a restart
+# that has not taken a turn yet, or one whose Stop hook no longer waits),
+# `not-running` (no Claude process holds the recorded session and the lock is
+# not held), and `unknown` (everything else, so a leader on another harness with
+# a free lock too). A `not-running` leader also carries `open_leaders`, one role
+# name for each other home whose leader is open: its recorded session is in the
+# same listing, or, on another harness, its lock holder is alive. Without jq, or
+# when the judgement cannot be made, `loop` and `open_leaders` are left out and
+# `presence` follows can_receive alone.
 #
 # For a worker, `process` is the Claude session found by the agent pid in its
 # endpoint, and `task_setup` says whether that process carries the worker's task
@@ -148,7 +157,7 @@ add_state() {
   local candidate=$1 existing
   [ -d "$candidate" ] || return 0
   candidate=$(real_dir "$candidate") || return 0
-  for existing in "${STATE_DIRS[@]}"; do
+  for existing in ${STATE_DIRS[@]+"${STATE_DIRS[@]}"}; do
     [ "$existing" = "$candidate" ] && return 0
   done
   STATE_DIRS+=("$candidate")
@@ -199,7 +208,7 @@ candidate_lines() {
   local root=$1 state meta id kind home label owner_home live_label
   printf 'leader\tbig-boss\t%s\t%s\t-\t-\n' "$root" "$root/state"
   printf 'leader\tfirstmate\t%s\t%s\t-\t-\n' "$root" "$root/state"
-  for state in "${STATE_DIRS[@]}"; do
+  for state in ${STATE_DIRS[@]+"${STATE_DIRS[@]}"}; do
     for meta in "$state"/*.meta; do
       [ -f "$meta" ] || continue
       id=${meta##*/}
@@ -307,10 +316,12 @@ claude_agents_lines() {
 # Whether the listing lines carry the session (or, without one, the pid) this
 # lookup is about.
 agents_hold_target() {  # <agents-lines> <session-id> <pid>
+  # Not a pipe: grep -q stops at its first match, and under pipefail a writer
+  # cut off by that would turn a match in a large listing into a miss.
   if [ -n "$2" ]; then
-    printf '%s' "$1" | grep -qF -- "$2"
+    grep -qF -- "$2" <<<"$1"
   else
-    printf '%s' "$1" | grep -Eq "\"pid\" *: *$3([^0-9]|\$)"
+    grep -Eq "\"pid\" *: *$3([^0-9]|\$)" <<<"$1"
   fi
 }
 
@@ -406,7 +417,8 @@ if match is not None:
     }
 
 # presence answers "is the leader there, and will a request start its turn":
-#   listening           the home's wake consumer is healthy (can_receive true)
+#   listening           the home's wake consumer is healthy (can_receive true);
+#                       honest_leader lowers this when nothing would wake it
 #   open-not-listening  a Claude process holds the recorded session, but nothing
 #                       will start its turn (lock stale or watcher down)
 #   not-running         every Claude config dir answered and none holds the
@@ -484,6 +496,112 @@ PY
   return "$rc"
 }
 
+# The harness a leader runs: Claude when a Claude process holds its session,
+# else what its record, its lock holder or its primary registration says.
+# Prints nothing when none of them does.
+leader_harness() {  # <has-process> <meta> <state> <lock-state> <lock-pid>
+  local harness=''
+  if [ "$1" = true ]; then
+    printf 'claude'
+    return 0
+  fi
+  [ -z "$2" ] || harness=$(fm_meta_get "$2" harness)
+  if [ -z "$harness" ] && [ "$4" = held ] && [ -n "$5" ]; then
+    harness=$("$SCRIPT_DIR/fm-harness.sh" ancestry "$5" 2>/dev/null || true)
+    harness=${harness#* }
+    [ "$harness" != unknown ] || harness=''
+  fi
+  [ -n "$harness" ] || harness=$(fm_meta_get "$3/.primary-control" harness)
+  printf '%s' "$harness"
+}
+
+# bin/fm-rollover-coverage-lib.sh's judgement of one home, as
+# "<loop><TAB><reason>". In a subshell, because the libraries it loads set
+# globals and replace fm_session_pid_alive, and only for a home that has its
+# state directory, because loading them would create a missing one.
+leader_coverage() {  # <home> <session-status> <harness> <session-id> <readiness-json>
+  (
+    set +e
+    [ -d "$1/state" ] || exit 1
+    unset FM_STATE_OVERRIDE FM_CONFIG_OVERRIDE FM_ROOT_OVERRIDE CONFIG
+    # shellcheck disable=SC2030 # this subshell judges another home
+    export FM_HOME="$1"
+    STATE="$1/state"
+    # shellcheck source=bin/fm-rollover-coverage-lib.sh
+    . "$SCRIPT_DIR/fm-rollover-coverage-lib.sh" || exit 1
+    fm_coverage_loop "$1" "$2" "$3" "$4" "$5"
+    [ -n "$FM_COVERAGE_LOOP" ] || exit 1
+    printf '%s\t%s' "$FM_COVERAGE_LOOP" "$FM_COVERAGE_LOOP_REASON"
+  )
+}
+
+# The other leaders that are open, one role name per home: its first row. A
+# Claude home is read from the listing this run already has; a home on another
+# harness by its lock holder.
+open_leaders() {  # <agents-lines> <home-asked-about>
+  local kind role home state _task meta sid pid harness seen="|$2|"
+  while IFS=$'\t' read -r kind role home state _task meta; do
+    [ "$kind" = leader ] || continue
+    case "$seen" in *"|$home|"*) continue ;; esac
+    seen="$seen$home|"
+    [ "$meta" != - ] || meta=''
+    sid=''
+    if [ -f "$state/.lock-session" ] && [ ! -L "$state/.lock-session" ]; then
+      sid=$(sed -n '1p' "$state/.lock-session" 2>/dev/null || true)
+    fi
+    if [ -n "$sid" ] && agents_hold_target "$1" "$sid" ''; then
+      printf '%s\n' "$role"
+      continue
+    fi
+    pid=$(sed -n '1p' "$state/.lock" 2>/dev/null || true)
+    fm_session_pid_alive "$pid" || continue
+    harness=$(leader_harness false "$meta" "$state" held "$pid")
+    case "$harness" in
+      ''|claude) ;;
+      *) printf '%s\n' "$role" ;;
+    esac
+  done <<<"$CANDIDATES"
+}
+
+# A leader's JSON with `loop` added and `presence` made to match it, plus
+# `open_leaders` when it is not running. Prints the JSON unchanged without jq or
+# when the loop cannot be judged.
+honest_leader() {  # <who-json> <home> <state> <meta> <agents-lines>
+  local who=$1 has_process status sid lock lock_pid harness ready judged out open
+  if ! command -v jq >/dev/null 2>&1; then
+    printf '%s' "$who"
+    return 0
+  fi
+  IFS=$'\t' read -r has_process status sid lock lock_pid <<EOF
+$(printf '%s' "$who" | jq -r '
+  [(.process != null), .process.status, .session_id, .readiness.lock.state, .readiness.lock.pid]
+  | map(if . == null or . == "" then "-" else tostring end) | @tsv' 2>/dev/null)
+EOF
+  [ "$sid" != - ] || sid=''
+  [ "$lock_pid" != - ] || lock_pid=''
+  case "$status" in idle|busy) ;; *) status=unknown ;; esac
+  harness=$(leader_harness "$has_process" "$4" "$3" "$lock" "$lock_pid")
+  ready=$(printf '%s' "$who" | jq -c '.readiness // null' 2>/dev/null || true)
+  judged=$(leader_coverage "$2" "$status" "$harness" "$sid" "$ready" 2>/dev/null || true)
+  if [ -z "$judged" ] || ! out=$(printf '%s' "$who" | jq -c \
+    --arg loop "${judged%%$'\t'*}" --arg reason "${judged#*$'\t'}" --arg harness "$harness" '
+      .loop = {state: $loop, reason: $reason}
+      | if .presence == "listening" and $loop != "on" and $loop != "mid-turn" then
+          .presence = (if .process != null then "open-not-listening" else "unknown" end)
+        elif .presence == "not-running" and $harness != "" and $harness != "claude" then
+          .presence = "unknown"
+        else . end' 2>/dev/null); then
+    printf '%s' "$who"
+    return 0
+  fi
+  if [ "$(printf '%s' "$out" | jq -r '.presence // empty' 2>/dev/null)" = not-running ]; then
+    open=$(open_leaders "$5" "$2")
+    out=$(printf '%s' "$out" | jq -c --arg open "$open" \
+      '.open_leaders = ($open | split("\n") | map(select(length > 0)))' 2>/dev/null || printf '%s' "$out")
+  fi
+  printf '%s' "$out"
+}
+
 NO_SESSIONS=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -502,12 +620,14 @@ ROOT=$(real_dir "$ROOT") || die "Firstmate home is unavailable: $ROOT"
 discover_states "$ROOT"
 
 matches=()
+# Kept for open_leaders: candidate_lines asks Herdr once per task record.
+CANDIDATES=$(candidate_lines "$ROOT")
 while IFS=$'\t' read -r kind resolved home state task_id meta; do
   [ -n "$resolved" ] || continue
   case "$resolved" in
     "$ROLE") matches+=("$kind"$'\t'"$resolved"$'\t'"$home"$'\t'"$state"$'\t'"$task_id"$'\t'"$meta") ;;
   esac
-done < <(candidate_lines "$ROOT")
+done <<<"$CANDIDATES"
 
 if [ "${#matches[@]}" -eq 0 ] && [ "$NO_SESSIONS" -eq 0 ] && resolve_session "$ROLE"; then
   exit 0
@@ -679,6 +799,9 @@ if [ "$KIND" = child ] && [ -n "${CHILD_PID:-}" ]; then
   TASK_SETUP=$(fm_agent_process_task_setup "$CHILD_PID")
 fi
 WHO_JSON=$(emit_json ok "$ROLE" "$KIND" "$RESOLVED" "$TASK_ID" "$LEADER" "$TARGET_HOME" "$STATE" "$META" "$READY" "$SESSION_ID" "$AGENTS_JSON" "$RECORD_LABEL" "$HERDR_LABEL" "$TASK_SETUP")
+if [ "$KIND" = leader ]; then
+  WHO_JSON=$(honest_leader "$WHO_JSON" "$TARGET_HOME" "$STATE" "$META" "$AGENTS_JSON")
+fi
 printf '%s\n' "$WHO_JSON"
 printf '%s' "$WHO_JSON" | python3 -c 'import json, sys
 kind, role, home, task_id, session_id, record_label, herdr_label = sys.argv[1:8]
@@ -699,6 +822,8 @@ if who.get("presence"):
     proc = who.get("process") or {}
     if proc.get("pid"):
         presence += " process=%s(%s)" % (proc["pid"], proc.get("status") or "unknown")
+if who.get("loop"):
+    presence += " loop=%s" % who["loop"].get("state")
 print("fm-who: %s %s home=%s pid=%s session=%s can_receive=%s%s identity=%s" %
       (kind, role, home, pid if pid is not None else "unknown",
        session_id or "unknown", ready.get("can_receive", "unknown"), presence, identity))

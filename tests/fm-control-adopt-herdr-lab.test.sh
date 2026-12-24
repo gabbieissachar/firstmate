@@ -288,7 +288,7 @@ WHO_OUT=$(cd "$SCRATCH" && env FM_MAIN_HOME="$HOME_DIR" FM_SESSIONS_DIR="$REGIST
 ASK_OUT=$(cd "$SCRATCH" && env PATH="$SCRATCH/fakebin:$PATH" FM_MAIN_HOME="$HOME_DIR" FM_SESSIONS_DIR="$REGISTRY" \
   HERDR_SESSION="$SESSION" "$ROOT/bin/fm-ask.sh" bc-39-design --json -- "status please" 2>/dev/null | sed -n '1p') \
   || fail "fm-ask by the shared name should not be refused"
-[ "$(printf '%s' "$ASK_OUT" | jq -r '.outcome')" = delivered ] || fail "fm-ask by the shared name was not delivered: $ASK_OUT"
+[ "$(printf '%s' "$ASK_OUT" | jq -r '.ring_status')" = typed ] || fail "fm-ask by the shared name did not ring the worker: $ASK_OUT"
 [ "$(printf '%s' "$ASK_OUT" | jq -r '.target.kind')" = child ] || fail "fm-ask by the shared name did not reach the task: $ASK_OUT"
 herdr tab rename "$NEW_TAB" fm-lane --session "$SESSION" >/dev/null || fail "could not put the tab label back"
 pass "real herdr: a worker label and a session name that point at one pane resolve to one target, and fm-ask reaches it"
