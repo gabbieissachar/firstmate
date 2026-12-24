@@ -641,7 +641,7 @@ read_returned_calls() {  # <backlog-path>
     print "$_->{line}\n" for @found[0 .. $shown - 1];
     if ($total > $shown) {
       print "(shown $shown of $total returned item(s), oldest date first)\n";
-      print "(", $total - $shown, " more returned - bin/fm-tasks-axi.sh list --fields held,hold_kind,hold_until)\n";
+      print "(", $total - $shown, " more returned - bin/fm-tasks-axi.sh list --state queued --fields held,hold_kind,hold_until,hold_reason)\n";
     }
   ' "$RETURNED_LIMIT"
 }
@@ -684,7 +684,7 @@ drop_ready_rows() {  # <ready-output> <space-separated-ids>
 }
 
 print_backlog_tasks_axi_compact() {
-  local path=$1 in_flight held blocked ready returned err
+  local path=$1 in_flight held blocked ready returned kept_ready err
   if ! in_flight=$(tasks-axi list --file "$path" --state in_flight --fields "$BACKLOG_FIELDS" 2>&1); then
     err=$in_flight
   elif ! held=$(tasks-axi list --file "$path" --state held --fields "$BACKLOG_FIELDS" 2>&1); then
@@ -705,7 +705,8 @@ print_backlog_tasks_axi_compact() {
     if returned=$(read_returned_calls "$path") && [ -n "$returned" ]; then
       printf '\ncame back on their date, waiting on the captain:\n'
       printf '%s\n' "${returned#*$'\n'}"
-      ready=$(drop_ready_rows "$ready" "${returned%%$'\n'*}")
+      # A filter that cannot run leaves the ready listing whole, never empty.
+      kept_ready=$(drop_ready_rows "$ready" "${returned%%$'\n'*}") && ready=$kept_ready
     fi
     printf '\nready queued (dispatchable now):\n'
     print_ready_queued_bounded "$ready"
