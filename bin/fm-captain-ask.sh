@@ -99,8 +99,10 @@
 # marks the one choice that starts work (`go`), which a gate that holds any piece
 # of work needs on exactly one of its questions. A question, choice, --short or
 # --why that is still a `<...>` blank of a printed command is refused, as is such
-# a `skip` reason. Each gate and --also entry of a record with a card also keeps
-# `asked` (a digest of the hold reason), `title` and `repo` of its row.
+# a `skip` reason.
+#
+# Each gate and --also entry, with a card or without, keeps `asked` (a digest of
+# the hold reason), `title` and `repo` of its row.
 #
 # RECORDS live in the writing home's state/ask-records/ (directory 0700, files
 # 0600, never deleted by this command). Two files per ask:
@@ -652,7 +654,7 @@ EOF
   done <<EOF
 $also_specs
 EOF
-  if [ -n "$card" ] && [ -n "$gate_specs" ]; then
+  if [ -n "$gate_specs" ]; then
     gates=$(printf '%s' "$gates" | jq -c --arg mode asked --slurpfile rows <(printf '%s' "$rows") -f "$JQ_PROG") \
       || die "could not read the gated rows"
   fi

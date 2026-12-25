@@ -212,7 +212,8 @@ test_a_reply_never_closes_a_gate_that_was_re_held_since_the_ask() {
   id=$(id_of "$out")
   printf 'released for other reasons\n' > "$home/answer.txt"
   env_of "$home" "$ROOT/bin/fm-captain-hold.sh" answer gate-a --decision-file "$home/answer.txt" --release >/dev/null || fail "release failed"
-  hold "$home" gate-a "a different question on the same work"
+  # Held again in the same words, so only the call's identity tells them apart.
+  hold "$home" gate-a
   out=$(printf 'Z1=a\n' | ask "$home" answered 2>&1); status=$?
   expect_code 1 "$status" "a reply to a re-held gate is not accepted as a close"
   assert_contains "$out" "no longer the open captain call these cards were asked against" "the refusal says why"
@@ -307,8 +308,9 @@ test_a_card_object_is_added_only_by_card_options_and_its_limits_are_checked() {
   hold "$home" gate-a
   out=$(printf 'Z1 | q | a* | b\n' | ask "$home" open --title "Plain" --gate Z1=gate-a 2>&1) || fail "open failed: $out"
   id=$(id_of "$out")
-  jq -e '(has("card") | not) and (.cards[0].gate | keys) == ["identity", "mode", "task"] and (.cards[0].options | length) == 2' \
-    "$(record_of "$home" "$id")" >/dev/null || fail "a record written without the new options is unchanged"
+  jq -e '(has("card") | not) and (.cards[0].gate | keys) == ["asked", "identity", "mode", "repo", "task", "title"]
+    and (.cards[0].options | length) == 2' "$(record_of "$home" "$id")" >/dev/null \
+    || fail "a record written without the new options gains no card and no choice"
   ask "$home" withdraw "$id" --reason "next case" >/dev/null
 
   proof="$home/proof.txt"
@@ -344,7 +346,7 @@ test_a_card_object_is_added_only_by_card_options_and_its_limits_are_checked() {
     --card-file "$home/rest.json" --proof "Measured=$proof" --gate Y1=gate-a 2>&1) || fail "open from options failed: $out"
   assert_equals "$(jq -S -c '.card | del(.drawing)' "$file")" "$(jq -S -c '.card' "$(record_of "$home" "$(id_of "$out")")")" \
     "a card file and the matching options give the same object"
-  pass "open: card options add the card object within its limits, and a record without them is unchanged"
+  pass "open: card options add the card object within its limits, and a record without them gains none"
 }
 
 test_one_answer_closes_the_duplicate_rows_and_a_retry_finishes_a_failed_close() {
@@ -363,7 +365,8 @@ EOF
   chmod +x "$home/fakebin/tasks-axi"
   out=$(printf 'Z1 | q | a* | b\n' | ask "$home" open --title "Twice asked" --gate Z1=gate-a --also Z1=dup-a 2>&1) || fail "open failed: $out"
   id=$(id_of "$out")
-  jq -e '.cards[0].gate.also == [{task: "dup-a", identity: .cards[0].gate.also[0].identity, mode: "done"}]' \
+  jq -e '.cards[0].gate.also | length == 1 and .[0].task == "dup-a" and .[0].mode == "done"
+    and (.[0].identity | length) > 0 and (.[0].asked | length) > 0' \
     "$(record_of "$home" "$id")" >/dev/null || fail "the duplicate is stored on the gate"
   out=$(printf 'Z1 | q | a*\n' | ask "$home" open --title "Bad" --also Z1=dup-a 2>&1); status=$?
   expect_code 1 "$status" "--also without a gate on the key is refused"
@@ -798,6 +801,36 @@ test_a_call_re_held_with_another_question_is_left_to_the_leader() {
   pass "answered and close: a call re-held with another question is never settled by the old card"
 }
 
+# A card opened without --form is what the captain-asks steps describe first, and
+# it must be as careful: one answer closes a question, the other starts work.
+test_a_plain_card_never_settles_a_call_held_again_for_another_reason() {
+  local home out id status
+  home=$(make_home plain-reworded)
+  hold "$home" gate-a "which store to keep"
+  out=$(printf 'Z1 | Which store? | left* | right\n' | ask "$home" open --title "Store" --gate Z1=gate-a 2>&1) \
+    || fail "open failed: $out"
+  id=$(id_of "$out")
+  hold "$home" gate-a "may the production database be deleted"
+  assert_contains "$(ask "$home" missing 2>/dev/null)" "gate-a	no-card" "the new question has no card"
+  out=$(printf 'Z1=left\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
+  assert_contains "$out" "gate-a is now held for another reason than the card asked about" "the old answer waits"
+  assert_equals yes "$(task_held "$home" gate-a)" "and closes nothing"
+  assert_not_contains "$(task_state "$home" gate-a)" "done" "the question stays open"
+  out=$(ask "$home" close "$id" --gate gate-a 2>&1); status=$?
+  expect_code 1 "$status" "close does not put the old answer on the new question"
+  assert_contains "$out" "another reason" "and says why"
+
+  hold_work "$home" job-b
+  out=$(printf 'Z2 | Start it? | yes* | no\n' | ask "$home" open --title "Start" --gate Z2=job-b:release 2>&1) \
+    || fail "open failed: $out"
+  env_of "$home" "$ROOT/bin/fm-captain-hold.sh" hold job-b --reason "may the production database be deleted" >/dev/null \
+    || fail "hold again failed"
+  out=$(printf 'Z2=yes\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
+  assert_contains "$out" "job-b is now held for another reason than the card asked about" "the old go waits"
+  assert_equals yes "$(task_held "$home" job-b)" "and starts nothing"
+  pass "answered and close: a card opened without a form leaves a call held for another reason to the leader"
+}
+
 test_a_duplicate_row_that_cannot_be_read_stops_the_gate() {
   local home out status
   home=$(make_home unreadable)
@@ -833,7 +866,8 @@ test_a_duplicate_released_and_re_held_is_skipped() {
   out=$(printf 'Z1 | q | a*\n' | ask "$home" open --title "Twice" --gate Z1=gate-a --also Z1=dup-a 2>&1) || fail "open failed: $out"
   printf 'go on\n' > "$home/words"
   env_of "$home" "$ROOT/bin/fm-captain-hold.sh" answer dup-a --decision-file "$home/words" --release >/dev/null || fail "release failed"
-  hold "$home" dup-a "something else now"
+  # Held again in the same words, so only the call's identity tells them apart.
+  hold "$home" dup-a
   out=$(printf 'Z1=a\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
   assert_contains "$out" "gate dup-a: skipped" "the other call is left alone"
   assert_contains "$out" "gate gate-a: closed" "and the card's task closes"
@@ -1068,6 +1102,7 @@ fm_test_run \
   test_an_answer_waits_for_the_answers_lock \
   test_a_task_covered_by_also_takes_no_second_card \
   test_a_call_re_held_with_another_question_is_left_to_the_leader \
+  test_a_plain_card_never_settles_a_call_held_again_for_another_reason \
   test_a_duplicate_row_that_cannot_be_read_stops_the_gate \
   test_a_duplicate_released_and_re_held_is_skipped \
   test_a_row_closed_with_an_earlier_answer_is_named \
