@@ -798,12 +798,14 @@ EOF
   if [ -n "$card" ]; then
     local covered
     covered=$(printf '%s' "$existing" | jq -r --argjson cards "$cards" --argjson rev "$revises" '
-      ([$cards[].gate | select(. != null) | .task, (.also[]?.task)]) as $mine
+      # The identity counts too: a call held again is a new call, which the
+      # older answer would skip, so the older card no longer covers it.
+      ([$cards[].gate | select(. != null) | ., (.also[]?) | {task, identity}]) as $mine
       | [.[] | select(.card != null) | .id as $id | .cards[]?
          | select(.matchable and .gate != null) | .key as $k
          | select(any($rev[]; .id == $id and .key == $k) | not)
-         | (.gate.also[]?.task) as $t | select(any($mine[]; . == $t))
-         | "\($t) by \($id)#\($k)"]
+         | (.gate.also[]? | {task, identity}) as $t | select(any($mine[]; . == $t))
+         | "\($t.task) by \($id)#\($k)"]
       | unique | join(", ")') || die "could not read the existing records"
     [ -z "$covered" ] \
       || die "already covered through --also: $covered; pass --revises <ask-id>#KEY to replace that card, or withdraw it first"

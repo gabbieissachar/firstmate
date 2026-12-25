@@ -564,6 +564,21 @@ work-a	no-card" "$out" "missing lists what came back"
   pass "bring-back: a wrong close gives the question back as a held row"
 }
 
+test_a_held_call_without_a_stamp_is_listed_once() {
+  local home out
+  home=$(make_home unstamped)
+  env_of "$home" "$ROOT/bin/fm-tasks-axi.sh" add old-call "Old call" --kind ship --repo sample >/dev/null || fail "add failed"
+  env_of "$home" "$ROOT/bin/fm-tasks-axi.sh" hold old-call --kind captain --reason "keep it or not" >/dev/null \
+    || fail "hold failed"
+  out=$(ask "$home" missing 2>"$home/count" | cut -f1,2)
+  assert_equals "old-call	no-card" "$out" "a call with no hold stamp needs a card"
+  assert_equals "fm-captain-ask: 1 listed, 0 put off, 0 skipped" "$(cat "$home/count")" "and counts as listed"
+  out=$(printf 'U1 | Keep it? | yes* | no\n' | ask "$home" open --title "Old" --short s --gate U1=old-call --go U1=yes 2>&1) \
+    || fail "open failed: $out"
+  assert_not_contains "$(ask "$home" missing 2>/dev/null)" "old-call" "once carded it is not listed again"
+  pass "missing: a held call without a hold stamp is listed until a card shows it"
+}
+
 test_missing_says_why_each_held_call_needs_a_card() {
   local home out status
   home=$(make_home missing)
@@ -736,6 +751,17 @@ test_a_task_covered_by_also_takes_no_second_card() {
   assert_contains "$out" "gate-b by $id#G1" "and names the card"
   out=$(printf 'H1 | r | a*\n' | ask "$home" open --title "Again" --short s --gate H1=gate-b --revises "$id#G1" 2>&1) \
     || fail "--revises replaces it: $out"
+  # Released and held again it is a new call, which the older answer would skip.
+  hold "$home" gate-c
+  hold "$home" gate-d
+  out=$(printf 'G2 | q | a*\n' | ask "$home" open --title "Pair" --short s --gate G2=gate-c --also G2=gate-d 2>&1) \
+    || fail "open failed: $out"
+  printf 'released for other reasons\n' > "$home/answer.txt"
+  env_of "$home" "$ROOT/bin/fm-captain-hold.sh" answer gate-d --decision-file "$home/answer.txt" --release >/dev/null \
+    || fail "release failed"
+  hold "$home" gate-d "a new question"
+  out=$(printf 'J1 | s | a*\n' | ask "$home" open --title "New" --short s --gate J1=gate-d 2>&1) \
+    || fail "a call held again takes its own card: $out"
   pass "open: a task another card covers with --also takes a card only as its replacement"
 }
 
@@ -1016,6 +1042,7 @@ fm_test_run \
   test_a_new_card_replaces_the_answered_older_one \
   test_close_finishes_an_answer_that_waited \
   test_bring_back_undoes_a_wrong_close \
+  test_a_held_call_without_a_stamp_is_listed_once \
   test_missing_says_why_each_held_call_needs_a_card \
   test_free_keys_and_many_records \
   test_words_beside_the_go_choice_leave_work_held \
