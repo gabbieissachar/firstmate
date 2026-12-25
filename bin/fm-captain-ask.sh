@@ -1022,6 +1022,33 @@ $(printf '%s' "$gate" | jq -r '.tasks[] | [.task, .identity, .now] | join("\u001
 EOF
 }
 
+# Close what the answers on each gate task named now allow: a gate with every
+# question answered and none left for the leader is closed, and any other says
+# why it stays. Appends to CLOSED and sets STATUS as close_gate does.
+CLOSE_ROWS=''
+close_gates() {  # <id> <record-view> <choices-only true|false> <task>...
+  local id=$1 view=$2 choices_only=$3 task gate why
+  shift 3
+  for task in "$@"; do
+    [ -n "$CLOSE_ROWS" ] || CLOSE_ROWS=$(ask_rows) \
+      || die "recorded the answers but could not read the backlog; run the same command again"
+    gate=$(gate_view "$view" "$task" "$CLOSE_ROWS" "$choices_only") || die "could not read gate $task of $id"
+    if [ "$(printf '%s' "$gate" | jq '.missing | length')" -gt 0 ]; then
+      printf 'gate %s: waiting on %s\n' "$task" "$(printf '%s' "$gate" | jq -r '.missing | join(",")')"
+    elif [ "$(printf '%s' "$gate" | jq -r '.later')" = true ]; then
+      fm_ask_event "$ASK_STATE" "$id" gate_later task "$task" || true
+      printf 'gate %s: answered %s; re-hold with bin/fm-captain-hold.sh hold %s --reason <reason> --until <date>, not closed\n' "$task" "\`later\`" "$task"
+    else
+      why=$(printf '%s' "$gate" | jq -r '.wait // empty')
+      if [ -n "$why" ]; then
+        printf 'gate %s: waiting on the leader (%s)\n' "$task" "$why"
+      else
+        close_gate "$id" "$view" "$gate" 1 false
+      fi
+    fi
+  done
+}
+
 answered_line() {  # <id> <closed-tasks>
   local view sha
   view=$(derived_record "$1")
@@ -1103,31 +1130,17 @@ cmd_answered() {
 $(printf '%s' "$matches" | jq -r '.[] | select(.hits | length == 1) | [.key, .value, .hits[0]] | join("\u001f")')
 EOF
 
-  local final_lines='' task gate view rows='' why
+  local final_lines='' view tasks
   for id in $touched; do
     view=$(derived_record "$id")
     [ -n "$view" ] || die "record $id disappeared"
     local CLOSED=''
     # Gates of the cards this reply touched, once each, in card order.
-    for task in $(printf '%s' "$view" | jq -r --argjson m "$matches" --arg id "$id" '
-        [.cards[] | select(.gate != null and (.key as $k | $m | any(.key == $k and (.hits | index($id) != null)))) | .gate.task]
-        | unique | .[]'); do
-      [ -n "$rows" ] || rows=$(ask_rows) || die "recorded the answers but could not read the backlog; run answered again"
-      gate=$(gate_view "$view" "$task" "$rows" "$choices_only") || die "could not read gate $task of $id"
-      if [ "$(printf '%s' "$gate" | jq '.missing | length')" -gt 0 ]; then
-        printf 'gate %s: waiting on %s\n' "$task" "$(printf '%s' "$gate" | jq -r '.missing | join(",")')"
-      elif [ "$(printf '%s' "$gate" | jq -r '.later')" = true ]; then
-        fm_ask_event "$ASK_STATE" "$id" gate_later task "$task" || true
-        printf 'gate %s: answered %s; re-hold with bin/fm-captain-hold.sh hold %s --reason <reason> --until <date>, not closed\n' "$task" "\`later\`" "$task"
-      else
-        why=$(printf '%s' "$gate" | jq -r '.wait // empty')
-        if [ -n "$why" ]; then
-          printf 'gate %s: waiting on the leader (%s)\n' "$task" "$why"
-        else
-          close_gate "$id" "$view" "$gate" 1 false
-        fi
-      fi
-    done
+    tasks=$(printf '%s' "$view" | jq -r --argjson m "$matches" --arg id "$id" '
+      [.cards[] | select(.gate != null and (.key as $k | $m | any(.key == $k and (.hits | index($id) != null)))) | .gate.task]
+      | unique | .[]')
+    # shellcheck disable=SC2086 # one task slug per word
+    close_gates "$id" "$view" "$choices_only" $tasks
     final_lines="${final_lines}$(answered_line "$id" "$CLOSED")"$'\n'
   done
   [ -z "$final_lines" ] || printf '%s' "$final_lines"
