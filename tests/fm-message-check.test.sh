@@ -236,6 +236,20 @@ rung_order() {  # <pass-output> -> the roles rung, in order
   printf '%s\n' "$1" | sed -n 's/^message-check: ring \([^:]*\):.*/\1/p' | tr '\n' ' ' | sed 's/ $//'
 }
 
+# Hold <home>'s wake queue, so that nothing can be delivered to it, until HOLDER
+# is killed.
+hold_wake_lock() {  # <home>
+  local held="$D/held"
+  # shellcheck disable=SC2016 # the holder expands its own arguments
+  FM_STATE_OVERRIDE="$1/state" bash -c \
+    '. "$1/fm-wake-lib.sh" && fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" && : > "$2" && exec sleep 90' \
+    _ "$ROOT_BIN" "$held" >/dev/null 2>&1 &
+  HOLDER=$!
+  LIVE_PIDS="$LIVE_PIDS $HOLDER"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$held" ] && break; sleep 1; done
+  [ -e "$held" ] || fail "the lock was not taken"
+}
+
 tree_print() {
   find "$ROOT_HOME" "$A_HOME" "$HOME_DIR" "$D/sessions" -type f | LC_ALL=C sort | xargs cksum
 }
@@ -538,7 +552,7 @@ test_a_tool_call_that_hangs_costs_only_its_own_receiver() {
   printf 'case "$*" in *"pane read"*) [ -e "%s/hung" ] || { : > "%s/hung"; exec /bin/sleep 40; } ;; esac\n' \
     "$D" "$D" > "$D/during-herdr"
   start=$(date +%s)
-  out=$(FM_MESSAGE_CHECK_CALL_TIMEOUT=4 check run) || fail "the pass ends: $out"
+  out=$(FM_MESSAGE_CHECK_CALL_TIMEOUT=10 check run) || fail "the pass ends: $out"
   took=$(($(date +%s) - start))
   assert_present "$D/hung" "a call did hang"
   [ "$took" -lt 30 ] || fail "the pass waited $took seconds for one hung call"
@@ -567,6 +581,66 @@ test_a_pass_that_does_not_end_is_stopped_and_the_next_one_works() {
   assert_equals 1 "$(typed_count)" "the next pass takes the dead lock over and rings"
   assert_present "$LIST" "and writes the list"
   pass "a pass that does not end is stopped, and the next one works"
+}
+
+# The limit does not know whether the line was already typed.
+test_a_ring_cut_off_after_typing_is_not_made_again() {
+  fleet cut-after 4242
+  local out
+  deaf_leader "$A_HOME"
+  request_note "$A_HOME" late-cut 1200
+  hook_tool herdr
+  # Enter lands, then the call never comes back.
+  printf 'case "$*" in *send-keys*enter*) "$0.real" "$@"; exec /bin/sleep 40 ;; esac\n' > "$D/during-herdr"
+  out=$(FM_MESSAGE_CHECK_CALL_TIMEOUT=16 check run) || fail "pass one: $out"
+  assert_contains "$out" 'ring leader-a: timed-out' "the ring was cut off"
+  assert_equals 1 "$(typed_count)" "after its line was typed"
+  assert_equals True "$(json 'any("late-cut" in k and "rung_at" in v for k, v in d["messages"].items())' < "$MEM")" \
+    "so it counts as rung"
+  rm -f "$D/during-herdr"
+  # The leader finishes the turn that line started.
+  printf 'idle' > "$D/agent-status"
+  check run >/dev/null || fail "pass two"
+  assert_equals 1 "$(typed_count)" "the message is not rung again"
+  pass "a ring cut off after typing is remembered"
+}
+
+test_a_ring_that_has_used_half_its_limit_types_nothing() {
+  fleet slow-proof 4242
+  local out
+  deaf_leader "$A_HOME"
+  request_note "$A_HOME" slow-screen 1200
+  hook_tool herdr
+  printf 'case "$*" in *"pane read"*) [ -e "%s/slow" ] || { : > "%s/slow"; /bin/sleep 9; } ;; esac\n' \
+    "$D" "$D" > "$D/during-herdr"
+  out=$(FM_MESSAGE_CHECK_CALL_TIMEOUT=16 check run) || fail "the check runs: $out"
+  assert_present "$D/slow" "a screen read was slow"
+  assert_contains "$out" 'ring leader-a: skipped-withdrawn' "it is too late to start"
+  assert_equals 0 "$(typed_count)" "nothing is typed"
+  pass "a ring that has used half its limit types nothing"
+}
+
+test_a_pass_stopped_in_overdue_keeps_what_it_did() {
+  fleet stopped-late 4242
+  local out rc=0
+  deaf_leader "$A_HOME"
+  request_note "$A_HOME" kept-ring 1200
+  add_leader leader-s mate-s
+  ledger "$D/leader-s" gone-2 sender_ref=leader-s needs_answer=yes target_kind=child target_role=fm-task-z \
+    "target_state=$A_HOME/state" target_task=task-z sent_at=2026-01-01T00:00:00Z
+  hold_wake_lock "$D/leader-s"
+  out=$(FM_MESSAGE_TELL_TIMEOUT=100 FM_MESSAGE_CHECK_CALL_TIMEOUT=40 FM_MESSAGE_CHECK_TIMEOUT=20 check run) || rc=$?
+  expect_code 124 "$rc" "the pass is stopped in overdue"
+  assert_equals 1 "$(typed_count)" "after it rang"
+  assert_present "$LIST" "the list is written"
+  assert_equals True "$(json 'any("kept-ring" in k and "rung_at" in v for k, v in d["messages"].items())' < "$MEM")" \
+    "and the ring is remembered"
+  kill "$HOLDER" 2>/dev/null || true
+  wait "$HOLDER" 2>/dev/null || true
+  printf 'idle' > "$D/agent-status"
+  out=$(check run) || fail "the next pass runs: $out"
+  assert_equals 1 "$(typed_count)" "and does not ring again"
+  pass "a pass stopped in overdue keeps what it did"
 }
 
 test_a_worker_given_up_on_stays_so_with_a_second_message() {
@@ -739,7 +813,7 @@ test_a_made_up_message_puts_none_of_its_words_into_another_inbox() {
 
 test_a_sender_home_that_does_not_answer_blocks_no_ring() {
   fleet slow-home 4242
-  local out name holder held="$D/held" n=0
+  local out name n=0
   add_leader leader-s mate-s
   add_leader leader-c mate-c
   add_leader leader-d mate-d
@@ -752,14 +826,7 @@ test_a_sender_home_that_does_not_answer_blocks_no_ring() {
   done
   request_note "$A_HOME" well-1 3700
   note "$D/leader-e" ring-me 1200
-  # shellcheck disable=SC2016 # the holder expands its own arguments
-  FM_STATE_OVERRIDE="$D/leader-s/state" bash -c \
-    '. "$1/fm-wake-lib.sh" && fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" && : > "$2" && exec sleep 90' \
-    _ "$ROOT_BIN" "$held" >/dev/null 2>&1 &
-  holder=$!
-  LIVE_PIDS="$LIVE_PIDS $holder"
-  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$held" ] && break; sleep 1; done
-  [ -e "$held" ] || fail "the lock was not taken"
+  hold_wake_lock "$D/leader-s"
 
   out=$(FM_MESSAGE_TELL_TIMEOUT=3 check run) || fail "pass one: $out"
   assert_equals 'leader-e' "$(rung_order "$out")" "the leader that needs a ring gets it"
@@ -768,8 +835,8 @@ test_a_sender_home_that_does_not_answer_blocks_no_ring() {
   out=$(FM_MESSAGE_TELL_TIMEOUT=3 check run) || fail "pass two: $out"
   assert_not_contains "$out" 'could not be told yet' "and left alone for a while"
 
-  kill "$holder" 2>/dev/null || true
-  wait "$holder" 2>/dev/null || true
+  kill "$HOLDER" 2>/dev/null || true
+  wait "$HOLDER" 2>/dev/null || true
   # Fifteen minutes later it is asked again.
   python3 -I -c 'import json, sys
 d = json.load(open(sys.argv[1]))
@@ -958,6 +1025,9 @@ fm_test_run \
   test_a_message_read_while_its_receiver_is_checked_is_left_alone \
   test_a_tool_call_that_hangs_costs_only_its_own_receiver \
   test_a_pass_that_does_not_end_is_stopped_and_the_next_one_works \
+  test_a_ring_cut_off_after_typing_is_not_made_again \
+  test_a_ring_that_has_used_half_its_limit_types_nothing \
+  test_a_pass_stopped_in_overdue_keeps_what_it_did \
   test_a_worker_given_up_on_stays_so_with_a_second_message \
   test_a_watcher_back_during_the_proof_is_left_to_ring \
   test_a_leader_with_no_record_takes_its_turn \

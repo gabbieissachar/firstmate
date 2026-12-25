@@ -43,6 +43,11 @@
 # FM_MESSAGE_TELL_TIMEOUT, and the whole pass 240. A sender's home that did not
 # take its notice in time is left alone for 15 minutes.
 #
+# A limit cannot tell whether a line was typed, so a ring types nothing once half
+# of its limit is used, and one that is stopped after it began to type counts as
+# rung. `overdue` runs after the memory and the list are written, so a pass that
+# is stopped there has saved what it rang and told.
+#
 # A message can say anything, and a notice is read as its receiver's own leader's
 # word, so none of a message's words reach one: a request id or sender name that
 # is not a plain name is ignored, and a sender whose home is not one of the
@@ -513,8 +518,8 @@ lookup() {  # <leader|child> <home-index> <receiver>
   may_look "$@" || return 1
   home=${HSTATE[$2]%/state}
   receiver_role "$1" "$2" "$3"
-  WHO=$(cd / && export FM_HOME="$home" FM_MAIN_HOME="$ROOT" \
-    && fm_run_timed "$CALL_SECS" "$SCRIPT_DIR/fm-who.sh" --json --no-sessions "$ROLE" 2>/dev/null) \
+  WHO=$(cd / && FM_HOME="$home" FM_MAIN_HOME="$ROOT" \
+    fm_run_timed "$CALL_SECS" "$SCRIPT_DIR/fm-who.sh" --json --no-sessions "$ROLE" 2>/dev/null) \
     || WHO=
   LK_KEY[LOOKUPS]="$1$SEP$2$SEP$3"
   LK_WHO[LOOKUPS]=$WHO
@@ -564,19 +569,23 @@ watcher_dead() {  # <state-dir>
 # proof take seconds, and each of these can change in them.
 still_wanted() {
   [ -f "$RING_MESSAGE" ] || return 1
+  # Typing and its proof take seconds too: never start what the limit would cut.
+  [ "$SECONDS" -le $((CALL_SECS / 2)) ] || return 1
   case "$RING_KIND" in
     # A typed line in an away leader's tab reads as the owner coming back.
-    leader) ! _fm_roll_home_away "$RING_STATE" ;;
-    child) watcher_dead "$RING_STATE" ;;
+    leader) ! _fm_roll_home_away "$RING_STATE" || return 1 ;;
+    child) watcher_dead "$RING_STATE" || return 1 ;;
   esac
+  : > "$RING_TYPING"
 }
 
 # `_ring`, one receiver's ring in its own process so that a tool that hangs costs
 # only that receiver. Prints the ring-idle status word and returns its status;
 # returns 3 when nothing names the receiver's tab.
-cmd_ring() {  # <leader|child> <state-dir> <fm-who-json> <meta|-> <message-path>
+cmd_ring() {  # <leader|child> <state-dir> <fm-who-json> <meta|-> <message-path> <typing-mark>
   local who=$3 record=$4 rc=0
-  [ "$#" -eq 5 ] || usage
+  [ "$#" -eq 6 ] || usage
+  RING_TYPING=$6
   RING_KIND=$1
   RING_STATE=$2
   RING_MESSAGE=$5
@@ -653,13 +662,18 @@ ring_pass() {
       meta=${HMETA[M_HOME]}
     fi
     rc=0
+    rm -f "$WORK/typing"
     status=$(cd / && fm_run_timed "$CALL_SECS" "$BASH" "$SCRIPT_DIR/fm-message-check.sh" \
-      _ring "$M_KIND" "$state" "$WHO" "$meta" "$record" </dev/null 2>/dev/null) || rc=$?
+      _ring "$M_KIND" "$state" "$WHO" "$meta" "$record" "$WORK/typing" </dev/null 2>/dev/null) || rc=$?
     mark_receiver looked "$receiver"
     split_row "${ROWS[i - 1]}"
     receiver_role "$M_KIND" "$M_HOME" "$M_WHO"
     [ "$rc" -ne 3 ] || continue
-    ! fm_timed_out "$rc" || status=timed-out
+    if fm_timed_out "$rc"; then
+      status=timed-out
+      # A line may be in the tab: that is a ring, whatever its proof would say.
+      [ ! -e "$WORK/typing" ] || rc=2
+    fi
     status=${status:-failed}
     printf 'ring%s%s\n' "$SEP" "$status" >> "$EVENTS"
     say "ring $ROLE: $status"
@@ -764,8 +778,8 @@ stuck_pass() {
 overdue_pass() {
   local i counts
   for i in $OVERDUE_HOMES; do
-    counts=$(export FM_HOME="${HSTATE[i]%/state}" \
-      && fm_run_timed "$((CALL_SECS * 2))" "$SCRIPT_DIR/fm-ask.sh" overdue --home "${HSTATE[i]%/state}" \
+    counts=$(FM_HOME="${HSTATE[i]%/state}" \
+      fm_run_timed "$((CALL_SECS * 2))" "$SCRIPT_DIR/fm-ask.sh" overdue --home "${HSTATE[i]%/state}" \
         2>/dev/null </dev/null) || counts=
     resolve_home "$i"
     case "$counts" in
@@ -779,7 +793,7 @@ overdue_pass() {
 WORK=
 cleanup() {
   if [ -n "$WORK" ]; then
-    rm -f "$WORK/scan" "$WORK/events" "$WORK/rung" "$WORK/told"
+    rm -f "$WORK/scan" "$WORK/events" "$WORK/rung" "$WORK/told" "$WORK/typing"
     rmdir "$WORK" 2>/dev/null || true
   fi
   [ "$LOCKED" -eq 0 ] || fm_lock_release "$MEM_DIR/.lock"
@@ -868,13 +882,12 @@ cmd_run() {
   # A notice is written once, so it gets the lookups first.
   tell_pass
   ring_pass
-  if [ "$DRY" -eq 0 ]; then
-    overdue_pass
-  fi
   stuck_pass
   if [ "$DRY" -eq 0 ]; then
     publish "$(date +%s)" "$BASELINE" "$SECONDS" "${#HSTATE[@]}" "$HOMES_ERROR" "$EVENTS" \
       || die "the memory or the stuck list could not be written"
+    # Last, so that a stopped pass has saved what it rang and told.
+    overdue_pass
   fi
   homes_word=${#HSTATE[@]}
   if [ "$JSON" -eq 1 ]; then
