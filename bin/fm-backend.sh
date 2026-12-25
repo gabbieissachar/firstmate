@@ -673,7 +673,7 @@ fm_backend_capable() {  # <backend> <cap> [word]
   answer=$(fm_backend_capability "${1-}" "${2-}") || return 2
   if [ "$#" -ge 3 ]; then
     fm_backend_list_contains "$answer" "$3"
-    return
+    return $?
   fi
   case "$answer" in
     yes) return 0 ;;

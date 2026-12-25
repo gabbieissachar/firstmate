@@ -2382,7 +2382,7 @@ validate_worktree_teardown_safety() {
     # refs/heads/* by default, whether or not that update was asked for) must
     # never be read as proof the captain's clone actually retains anything
     # (adversarial review, 2026-09-17, HIGH #2).
-    non_origin_remote=$(git -C "$WT" branch -r --contains HEAD 2>/dev/null | sed 's/^[* ]*//' | grep -v '^origin/' | head -1 || true)
+    non_origin_remote=$(git -C "$WT" branch -r --contains HEAD 2>/dev/null | sed 's/^[* ]*//' | grep -Ev '^(origin|no-mistakes)/' | head -1 || true)
     if [ -z "$non_origin_remote" ]; then
       if ! captain_clone=$(resolve_captain_clone "$PROJ"); then
         echo "REFUSED: cannot verify delivery to the captain's clone for $WT." >&2

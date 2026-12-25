@@ -141,6 +141,22 @@ test_table_classifies_every_rule() {
   pass "fm-pool: every classification rule lands its slot in the right list with its reason and command"
 }
 
+test_recordless_gate_only_commit_is_held() {
+  local out rc=0
+  make_home gate-only 1
+  add_slot 1 gone-gated leased
+  local_commit 1 gone-gated
+  git init -q --bare "$H/gate.git"
+  git -C "$PROJ" remote add no-mistakes "$H/gate.git"
+  git -C "$POOLDIR/1/proj" push -q no-mistakes fm/gone-gated
+  write_status
+  out=$(run_pool status proj 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] || fail "status exited $rc: $out"
+  assert_contains "$out" "the task has no record here and the copy has commits that are on no remote" "gate-only commit"
+  assert_not_contains "$out" "free it with:" "a gate-only commit must not be offered for freeing"
+  pass "fm-pool: a commit held only by the no-mistakes gate keeps a record-less copy"
+}
+
 test_table_only_reads() {
   local before after
   build_full_pool reads
@@ -306,6 +322,7 @@ test_check_invalid_requests() {
 
 fm_test_run \
   test_table_classifies_every_rule \
+  test_recordless_gate_only_commit_is_held \
   test_table_only_reads \
   test_slot_order_and_sweep \
   test_max_trees_sources \
