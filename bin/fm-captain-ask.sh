@@ -124,7 +124,8 @@
 # done|release, identity, computed, also [{task, identity, mode}]}}], card,
 # revises [{id, key}], expires_at, optional origin {task, report} and, on a
 # version made by `revise`, `drafted` or `bring-back --card`, `revision` (which
-# call made it, from which record, and what was taken back). The origin
+# call made it, from which record, what was taken back and which keys got a new
+# name). The origin
 # report is each card's report link. Unknown fields are ignored by readers; a
 # record with another schema is counted as unsupported. A breaking change is
 # `fm-ask.v2` with its own `v2` token. state/ask-records/skips.jsonl holds `skip`
@@ -2662,9 +2663,12 @@ bring_back_card() {  # <id> <key> <json 0|1>
 
   NEXT_KEYS=$keys NEXT_TASKS=$map NEXT_RENAME=$renamed NEXT_ALL=true
   NEXT_SKIP=$(jq -n -c --arg k "$key" '[$k]')
+  # `renamed` is written down: `revises` is sorted by key, so its order does not
+  # pair with the cards of the new record.
   REVISION=$(jq -n -c --arg of "$id" --arg from "$newest" --arg call "$digest" --arg key "$key" --arg now "$new_key" \
-      --arg gate "$new_gate" --arg task "$gate" --arg value "$value" \
-      '{of: $of, from: $from, call: $call, taken_back: {key: $key, now: $now, gate: $gate, task: $task, value: $value}}')
+      --arg gate "$new_gate" --arg task "$gate" --arg value "$value" --argjson renamed "$renamed" \
+      '{of: $of, from: $from, call: $call, renamed: $renamed,
+        taken_back: {key: $key, now: $now, gate: $gate, task: $task, value: $value}}')
   revise_record "$base" >/dev/null
   views=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
   finish_taken_back "$views" "$RECORD_ID" "$root" "$json"
@@ -2683,9 +2687,7 @@ EOF
   base=$(with_gate_of "$(one_of "$views" "$from")" "$view" "$task") || die "could not read the card"
   NEXT_ALL=true
   NEXT_SKIP=$(jq -n -c --arg k "$key" '[$k]')
-  NEXT_RENAME=$(jq -n -c --slurpfile b <(printf '%s' "$base") --slurpfile r <(printf '%s' "$record") '
-    [$r[0].revises[] | .key] as $old | [$r[0].cards[] | .key] as $new
-    | [range(0; $old | length) | select($old[.] != $new[.]) | {($old[.]): $new[.]}] | add // {}')
+  NEXT_RENAME=$(printf '%s' "$record" | jq -c '.revision.renamed // {}') || die "could not read $made"
   carry_answers "$base" "$made"
   close_complete "$made" >&2 || true
   if [ "$(printf '%s' "$view" | jq --arg r "$made" 'any(.brought_back[]?; .record == $r)')" != true ]; then

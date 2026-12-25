@@ -926,6 +926,24 @@ test_taking_back_keeps_a_pressed_answer_and_finds_a_free_key() {
   pass "bring-back --card: a pressed answer on the same call stays, and a taken key is renamed"
 }
 
+test_a_taken_back_card_keeps_each_answer_on_its_own_question() {
+  local home id out next
+  home=$(chat_home own-question)
+  # The questions are not in the order of their letters.
+  out=$(printf '%s\n' 'E1 | Which store? | local -- fast | cloud -- shared' \
+    'E2 | Which name? | short -- brief | long -- clear' 'C1 | Which day? | monday -- m | friday -- f' \
+    | compare_open "$home" --title "Three" --short "Three" --gate E1=ask-a --gate E2=ask-a --gate C1=ask-b 2>&1) \
+    || fail "open failed: $out"
+  id=$(id_of "$out")
+  out=$(press "$home" "$id" 'E1=cloud; C1=monday') || fail "answered failed: $out"
+  out=$(ask "$home" bring-back "$id" --key C1 --card --json 2>/dev/null) || fail "bring-back failed: $out"
+  next=$(printf '%s\n' "$out" | tail -1 | jq -r .id)
+  assert_equals 'E1=cloud,E2=null,C1=null' \
+    "$(view_of "$home" "$next" '[.cards[] | "\(.key)=\(.value)"] | join(",")')" \
+    "the answer stays on the question it was given on"
+  pass "bring-back --card: each answer stays on its own question"
+}
+
 test_guide_notes_list_what_a_card_missed() {
   local home id out
   home=$(chat_home guide-notes)
@@ -1371,6 +1389,7 @@ test_line_and_direction_marks_do_not_reach_the_note() {
 }
 
 fm_test_run \
+  test_a_taken_back_card_keeps_each_answer_on_its_own_question \
   test_words_from_the_chat_never_stand_for_a_choice_code_wrote \
   test_a_repeat_of_not_what_i_meant_keeps_the_press_that_followed \
   test_a_call_held_for_another_reason_takes_no_new_version \
