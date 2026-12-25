@@ -107,6 +107,7 @@ fm_read_file_to() {  # <output-variable> <file>
   local _fm_rf_text
   # cat refuses a directory; the redirect would read it as empty and succeed.
   [ ! -d "$2" ] || { printf -v "$1" '%s' ''; return 1; }
+  [ -r "$2" ] || { printf -v "$1" '%s' ''; return 1; }
   { _fm_rf_text=$(<"$2"); } 2>/dev/null || { printf -v "$1" '%s' ''; return 1; }
   printf -v "$1" '%s' "$_fm_rf_text"
 }
