@@ -29,6 +29,10 @@
 
 FM_ASK_SCHEMA=fm-ask.v1
 FM_ASK_ID_PATTERN='^ask-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$'
+# Each event line behind its file's name. awk ends every line it prints, so a
+# file cut mid-write never joins the next.
+# shellcheck disable=SC2016 # $0 is awk's.
+FM_ASK_EVENT_LINES='FNR == 1 { n = split(FILENAME, part, "/"); name = part[n] } { print name "\t" $0 }'
 
 fm_ask_now() {
   if [ -n "${FM_CAPTAIN_ASK_NOW:-}" ]; then
@@ -90,8 +94,13 @@ fm_ask_load_stream() {  # <state>
   fi
   set -- "$dir"/ask-*.events
   [ -e "${1-}" ] || return 0
-  # awk ends every line it prints, so a file cut mid-write never joins the next.
-  LC_ALL=C awk 'FNR == 1 { n = split(FILENAME, part, "/"); name = part[n] } { print name "\t" $0 }' "$@" 2>/dev/null \
+  # Through xargs, because a large store holds more names than one command takes;
+  # file by file when that fails, so an unreadable one loses only itself.
+  if ! out=$(printf '%s\0' "$@" | LC_ALL=C xargs -0 awk "$FM_ASK_EVENT_LINES" 2>/dev/null); then
+    out=$(for file in "$@"; do LC_ALL=C awk "$FM_ASK_EVENT_LINES" "$file" 2>/dev/null; done)
+  fi
+  [ -n "$out" ] || return 0
+  printf '%s\n' "$out" \
     | jq -R -c 'index("\t") as $at | .[0:$at] as $f | (.[$at + 1:] | fromjson? // empty) | {file: $f, event: .}' \
     2>/dev/null || true
 }
@@ -165,7 +174,7 @@ fm_ask_event() {  # <state> <id> <event> [<field> <value>]...
   shift 3
   line=$(jq -n -c --arg at "$(fm_ask_now)" --arg event "$event" \
     '$ARGS.positional as $p | {at: $at, event: $event}
-     + ([range(0; ($p | length); 2) | {($p[.]): $p[. + 1]}] | add // {})' --args "$@") || return 1
+     + ([range(0; ($p | length); 2) | {($p[.]): $p[. + 1]}] | add // {})' --args -- "$@") || return 1
   fm_ask_append "$state/ask-records/$id.events" "$state/.ask-record-$id.lock" "$line"
 }
 

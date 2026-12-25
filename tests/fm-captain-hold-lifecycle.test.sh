@@ -1184,6 +1184,14 @@ test_a_held_call_without_a_card_is_announced_with_its_command() {
     "$ROOT/bin/fm-captain-ask.sh" answered 2>&1) || fail "answering the card failed: $out"
   assert_contains "$out" "gate sample-card-call: closed" "the card the command wrote closes the call"
 
+  # Two commands printed before either runs still take different keys.
+  run_captain "$home" hold sample-first-call --title "First" --reason "pick one" --repo sample >/dev/null 2>"$home/first" \
+    || fail "hold failed"
+  run_captain "$home" hold sample-second-call --title "Second" --reason "pick one" --repo sample >/dev/null 2>"$home/second" \
+    || fail "hold failed"
+  run_card_hint "$home" "$home/first" >/dev/null || fail "the first printed command does not work"
+  run_card_hint "$home" "$home/second" >/dev/null || fail "the second printed command does not work"
+
   tasks_in "$home" add sample-work-call "Build the importer" --kind ship --repo sample >/dev/null || fail "add failed"
   run_captain "$home" hold sample-work-call --reason "start or not" >/dev/null 2>"$home/err" || fail "hold failed"
   assert_contains "$(cat "$home/err")" "sample-work-call:release" "a piece of work gates as a release"

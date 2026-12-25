@@ -5,8 +5,10 @@
 #   cards     raw text on stdin (-R -s): the card grammar -> {cards: [...]} or {error: ...}
 #   card      -n: the `card` display object from --argjson flags and --slurpfile file
 #             -> {card: {...}} or {error: ...}
-#   reply     raw text on stdin (-R -s): the captain's reply -> {pairs: [{key, value}, ...]};
+#   reply     raw text on stdin (-R -s): the captain's reply ->
+#             {pairs: [{key, value}, ...], note: text or null};
 #             with --argjson choices_only true a `Note:` line ends the keyed part
+#   asked     gates on stdin, --slurpfile rows: what `open` keeps of each gated row
 #   derive    a JSONL stream of {file, record} and {file, event} items on stdin (-n):
 #             every record of one home with its derived state; see "derive" below
 #   gate      one derived record on stdin, --arg task, --slurpfile rows,
@@ -18,6 +20,13 @@
 
 def trim: gsub("^[[:space:]]+"; "") | gsub("[[:space:]]+$"; "");
 def clean: gsub("[\u0001-\u001f\u007f]"; " ");
+# A short stable digest of a hold reason, so a card can tell that its call now
+# asks something else. Plain arithmetic, so every jq computes the same one.
+def digest:
+  (. // "") | explode
+  | reduce .[] as $c ({n: 0, a: 0, b: 0};
+      {n: (.n + 1), a: ((.a * 131 + $c) % 2147483647), b: ((.b * 137 + $c) % 2147483629)})
+  | "\(.n)-\(.a)-\(.b)";
 
 # --- mode: cards -------------------------------------------------------------
 # `KEY | question | choice* | choice -- note`, one card per line. A trailing `*`
@@ -38,6 +47,7 @@ def parse_card:
       ($f[2:] | map(parse_option)) as $opts
       | if ($opts | length) > 8 then {error: "card \($f[0]) has more than 8 choices"}
         elif ($opts | any(.value == "")) then {error: "card \($f[0]) has an empty choice"}
+        elif ([$f[1]] + ($opts | map(.value)) | any(test("^<[^<>]+>$"))) then {error: "card \($f[0]) still holds a <...> placeholder; fill it in"}
         elif ($opts | any(.value | length > 60)) then {error: "card \($f[0]) has a choice longer than 60 characters"}
         elif ($opts | any(.value | test("[;|]"))) then {error: "card \($f[0]) has a choice with `;` or `|`"}
         elif ($opts | any(.note | length > 200)) then {error: "card \($f[0]) has a choice note longer than 200 characters"}
@@ -84,6 +94,8 @@ def card_errors:
        else "--form must be decision, work or compare" end),
     (select(has("short") and (.short | words(64) | not)) | "card short must be 1 to 64 characters"),
     (select(has("why") and (.why | words(80) | not)) | "card why must be 1 to 80 characters"),
+    (("short", "why") as $k | select(($c[$k] | type) == "string" and ($c[$k] | trim | test("^<[^<>]+>$")))
+     | "card \($k) still holds a <...> placeholder; fill it in"),
     (select(has("facts") and ((.facts | type) != "array" or (.facts | length) > 6))
      | "a card takes at most 6 facts"),
     (select((.facts | type) == "array" and (.facts | any(words(200) | not)))
@@ -124,21 +136,40 @@ def card_mode($file; $flags):
   end;
 
 # --- mode: reply -------------------------------------------------------------
-# The captain's keyed reply, read with the same grammar the reader uses:
-# `\b(KEY)\s*=\s*([^;\n]*)`. A later pair for the same key wins, and a key with
-# no value (`Z1=`) is no answer. A `Note:` line and all after it are the note.
-def note_line: split("\n") as $l | [range(0; $l | length) | select($l[.] | test("^\\s*Note:"))] | .[0];
+# The captain's keyed reply, read with the reader's grammar
+# `\b(KEY)\s*=\s*([^;\n]*)`, except that nothing here crosses a line break, so a
+# key with no value (`Z1=`) is no answer instead of taking the next line. A
+# later pair for the same key wins, and `later` and `still-open` are read in any
+# case. The note is a line starting `Note:` (any case) with all after it, and
+# before that line any words outside the pairs.
+def pair_re: "\\b([A-Z][0-9]{1,2})[^\\S\\r\\n]*=[^\\S\\r\\n]*([^;\\n]*)";
+
+def reply_parts:
+  split("\n") as $l
+  | ([range(0; $l | length) | select($l[.] | test("^\\s*note:"; "i"))] | .[0]) as $i
+  | if $i == null then {keyed: ., noted: null}
+    else {keyed: ($l[0:$i] | join("\n")), noted: ($l[$i:] | join("\n") | sub("^\\s*note:\\s*"; ""; "i"))}
+    end;
 
 def note_of:
-  note_line as $i
-  | if $i == null then null else split("\n") | .[$i:] | join("\n") | sub("^\\s*Note:\\s*"; "") end;
+  reply_parts
+  | (.keyed | gsub(pair_re; " ")) as $rest
+  | [(if ($rest | test("[^[:space:];,.*-]"))
+      then $rest | gsub("\\s+"; " ") | sub("^[ ;,.]+"; "") | sub("[ ;,]+$"; "") else empty end),
+     (.noted | select(. != null) | trim)]
+  | map(select(. != "")) | if length == 0 then null else join("\n") end;
+
+def canonical:
+  if test("^(later|still-open)[.!]*$"; "i") then ascii_downcase | sub("[.!]+$"; "") else . end;
 
 def reply_mode($choices_only):
-  (if $choices_only then note_line as $i | if $i == null then . else split("\n") | .[0:$i] | join("\n") end else . end)
-  | {pairs: ([scan("\\b([A-Z][0-9]{1,2})\\s*=\\s*([^;\\n]*)")
-            | {key: .[0], value: (.[1] | clean | trim | .[0:200])}]
-           | map(select(.value != ""))
-           | reduce .[] as $p ([]; map(select(.key != $p.key)) + [$p]))};
+  note_of as $note
+  | (if $choices_only then reply_parts | .keyed else . end)
+  | {pairs: ([scan(pair_re)
+              | {key: .[0], value: (.[1] | clean | trim | canonical | .[0:200])}]
+             | map(select(.value != ""))
+             | reduce .[] as $p ([]; map(select(.key != $p.key)) + [$p])),
+     note: $note};
 
 # --- mode: derive ------------------------------------------------------------
 # Derived state is never stored. Per card, first match wins: superseded (a record
@@ -152,35 +183,52 @@ def fkey: sub("\\.(json|events)$"; "");
 
 def plus_days($iso; $days): ($iso | fromdateiso8601) + $days * 86400 | todateiso8601;
 
-# The note that came with each key's current answer: the one of the last reply
-# stored before that answer, or null.
-def answer_notes:
-  reduce .[] as $e ({note: null, keys: {}};
-    if $e.event == "replied" then .note = (($e.text // "") | note_of)
-    elif $e.event == "card_answered" and ($e.key | type) == "string" then .keys[$e.key] = .note
-    else . end)
-  | .keys;
+# What the events of one record say, read in order. An answer carries the note
+# of its reply; one written before answers did takes the last reply stored before
+# it. `close --no-start` settles a gate only until an answer on it changes.
+def read_events($cards):
+  (reduce ($cards[] | select(.gate != null)) as $c ({}; .[$c.key] = [$c.gate.task, ($c.gate.also[]?.task)])) as $tasks_of
+  | reduce .[] as $e ({note: null, answers: {}, real: {}, nostart: {}};
+      if $e.event == "replied" then .note = (($e.text // "") | note_of)
+      elif $e.event == "card_answered" and ($e.key | type) == "string" then
+        {value: $e.value,
+         note: (if ($e | has("note")) then (if $e.note == "" then null else $e.note end) else .note end)} as $now
+        | (if .answers[$e.key] != null and .answers[$e.key] != $now
+           then reduce ($tasks_of[$e.key] // [])[] as $t (.; del(.nostart[$t]))
+           else . end)
+        | .answers[$e.key] = $now
+      elif $e.event == "gate_closed" and ($e.task | type) == "string" then
+        if $e.outcome == "no-start" then .nostart[$e.task] = ($e.at // "")
+        else .real[$e.task] = true | del(.nostart[$e.task]) end
+      else . end);
 
-def card_view($r; $events; $revised; $now; $gates; $notes):
+# A card is superseded when a live record revises it. A withdrawn record's
+# revision still stands for the questions nobody had answered, but gives back a
+# gate that had an answer waiting, with all its questions.
+def card_view($r; $events; $said; $revised; $dropped; $now; $gates):
   . as $c
   | ($events | map(select(.event == "card_answered" and .key == $c.key))) as $ans
   | (if $c.gate then ($gates[$c.gate.task] // null) else null end) as $g
   | ($r.expires_at // (if $c.gate then null else plus_days($r.created_at; 14) end)) as $exp
+  | ([$r.cards[]
+      | select(if $c.gate then .gate.task == $c.gate.task else .key == $c.key end)
+      | $said.answers[.key] | select(. != null)] | length > 0) as $waiting
   | (if ($revised | any(.id == $r.id and .key == $c.key)) then "superseded"
+     elif ($waiting | not) and ($dropped | any(.id == $r.id and .key == $c.key)) then "superseded"
      elif ($events | any(.event == "withdrawn")) then "withdrawn"
      elif ($ans | length) > 0 then "answered"
      elif $g != null and $g.open == true and ($g.identity // "") != ($c.gate.identity // "") then "stale"
      elif $g != null and $g.open == false then "closed-elsewhere"
      elif $exp != null and $exp < $now then "expired"
      else "open" end) as $state
-  | ($c.gate != null and ($events | any(.event == "gate_closed" and .task == $c.gate.task))) as $closed
+  | ($c.gate != null and $said.real[$c.gate.task // ""] == true) as $done
   | $c + {
       state: $state,
       value: (if ($ans | length) > 0 then ($ans | last | .value) else null end),
       answered_at: (if ($ans | length) > 0 then ($ans | last | .at) else null end),
-      note: ($notes[$c.key] // null),
-      gate_closed: $closed,
-      matchable: ($state == "open" or ($state == "answered" and $c.gate != null and ($closed | not)))
+      note: ($said.answers[$c.key].note // null),
+      gate_closed: ($done or ($c.gate != null and $said.nostart[$c.gate.task // ""] != null)),
+      matchable: ($state == "open" or ($state == "answered" and $c.gate != null and ($done | not)))
     };
 
 def record_state($cards):
@@ -199,12 +247,14 @@ def derive_mode($now; $gates):
   | ($items | map(select(has("record") or has("unreadable")))) as $recs
   | ($items | map(select(has("event")))) as $evs
   | ($recs | map(select(.record? and (.record | type) == "object" and .record.schema == "fm-ask.v1"))) as $good
-  | ([$good[] | (.record.revises // [])[]]) as $revised
+  | ([$evs[] | select(.event.event == "withdrawn") | .file | fkey]) as $gone
+  | ([$good[] | (.file | fkey) as $i | select(any($gone[]; . == $i) | not) | (.record.revises // [])[]]) as $revised
+  | ([$good[] | (.file | fkey) as $i | select(any($gone[]; . == $i)) | (.record.revises // [])[]]) as $dropped
   | ($good | map(
       .file as $file | (.record + {id: ($file | fkey)}) as $r
       | ($evs | map(select(.file == (($file | fkey) + ".events")) | .event)) as $events
-      | ($events | answer_notes) as $notes
-      | ($r.cards | map(card_view($r; $events; $revised; $now; $gates; $notes))) as $cards
+      | ($events | read_events($r.cards)) as $said
+      | ($r.cards | map(card_view($r; $events; $said; $revised; $dropped; $now; $gates))) as $cards
       | $r + {
           cards: $cards,
           state: record_state($cards),
@@ -212,9 +262,10 @@ def derive_mode($now; $gates):
           replies: ($events | map(select(.event == "replied") | .text)),
           answered: ($cards | map(select(.state == "answered") | .key)),
           open: ($cards | map(select(.state == "open") | .key)),
-          closed_tasks: ($events | map(select(.event == "gate_closed") | .task)),
+          closed_tasks: (($said.real | keys) + ($said.nostart | keys) | unique),
           has_chat: ($events | any(.event == "chat")),
-          dealt: ($events | map(select(.event == "gate_closed" and .outcome == "no-start") | .task)),
+          dealt: ($said.nostart | keys),
+          dealt_at: $said.nostart,
           brought_back: ($events | map(select(.event == "brought_back") | {task, new})),
           opened_sha: ($events | map(select(.event == "opened")) | (first // {}) | .sha // null)
         })) as $views
@@ -233,12 +284,18 @@ def gate_cards($task):
 
 def mode_for($kind): if $kind == "captain" then "done" else "release" end;
 
+# The row is still held, but for another reason than the card asked about.
+def reworded($rows):
+  . as $t
+  | $t.asked != null and any($rows[]; .id == $t.task and .captain and (.reason | digest) != $t.asked);
+
 def gate_mode($task; $rows; $choices_only):
   (reduce $rows[] as $r ({}; .[$r.id] = $r.kind)) as $kind
   | gate_cards($task) as $cards
   | ((([$cards[] | .gate.also // [] | .[]] | unique_by(.task))
-      + [$cards[0].gate | {task, identity, mode}])
+      + [$cards[0].gate | {task, identity, mode, asked}])
      | map(. + {now: (if $kind[.task] then mode_for($kind[.task]) else .mode end)})) as $tasks
+  | [$tasks[] | select(reworded($rows)) | .task] as $reworded
   | [$cards[] | select(.chosen == null) | .key] as $unlisted
   | [$cards[] | select(any(.options[]?; .go == true)) | .key] as $go
   | [$cards[] | select(any(.options[]?; .go == true) and .chosen.go != true) | .key] as $go_missed
@@ -254,8 +311,10 @@ def gate_mode($task; $rows; $choices_only):
      unsettled: [$cards[] | select(.value == "later" or .value == "still-open") | .key],
      go: $go,
      go_missed: $go_missed,
+     reworded: $reworded,
      wait: ([
        ($cards[] | select(.value == "still-open" or .chosen.wait == true) | "\(.value) on \(.key)"),
+       ($reworded[] | "\(.) is now held for another reason than the card asked about"),
        ($tasks[] | select(.now != .mode)
         | "\(.task) is now \(if .now == "release" then "a piece of work" else "a question" end)"),
        (if $choices_only and ($unlisted | length) > 0 then "free text on \($unlisted | join(","))" else empty end),
@@ -301,15 +360,18 @@ def latest_skips:
     else . end);
 
 # Each record's live cards on this call, with whether it closed or dealt with it.
-def on_call($views; $id; $held):
+def on_call($views; $id; $held; $reason):
   [$views[] | . as $v
    | ([.cards[]?
        | select(.gate != null and .state != "superseded" and .state != "withdrawn")
-       | select((.gate.task == $id and (.gate.identity | stamp) == $held)
-                or any(.gate.also[]?; .task == $id and (.identity | stamp) == $held))]) as $cards
+       | . as $c
+       | ([$c.gate | {task, identity, asked}, (.also[]?)]
+          | map(select(.task == $id and (.identity | stamp) == $held)) | .[0]) as $g
+       | select($g != null)
+       | $c + {reworded: ($g.asked != null and $g.asked != ($reason | digest))}]) as $cards
    | select($cards | length > 0)
    | {cards: $cards,
-      dealt: any($v.dealt[]?; . == $id),
+      dealt_at: ($v.dealt_at[$id] // null),
       closed: any($v.closed_tasks[]?; . == $id)}];
 
 # The newest answer a record holds for this call; `later` and `still-open` on any
@@ -335,11 +397,13 @@ def missing_mode($rows; $views; $skips; $today; $since; $only):
             | select($since == "" or (.hold_set // "")[0:10] >= $since)) as $row
       ({rows: [], put_off: 0, skipped: 0, dealt: 0};
        ($row.hold_set | stamp) as $held
-       | on_call($views; $row.id; $held) as $on
+       | on_call($views; $row.id; $held; $row.reason) as $on
        | if $skip[$row.id] == $held then .skipped += 1
-         elif any($on[]; any(.cards[]; .state == "open")) then .
+         elif any($on[]; any(.cards[]; .state == "open" and (.reworded | not))) then .
          elif $row.until != null and $row.until > $today then .put_off += 1
-         elif any($on[]; .dealt) then .dealt += 1
+         # Dealt with by `--no-start`, unless its date came or it asks anew since.
+         elif any($on[]; .dealt_at != null and ($row.until == null or .dealt_at[0:10] >= $row.until)
+                         and any(.cards[]; .reworded | not)) then .dealt += 1
          else ($on | last_answer) as $last
            | .rows += [$row + {needs: ($last | needs($row.until)), last_answer: $last}]
          end);
@@ -359,11 +423,21 @@ def free_mode($n):
     end
   | join(" ");
 
+# --- mode: asked -------------------------------------------------------------
+# What `open` keeps of each gated row: a digest of the reason it is held for, and
+# the title and project a brought-back row needs once the old one is archived.
+def asked_mode($rows):
+  (reduce $rows[] as $r ({};
+     .[$r.id] = ({asked: ($r.reason | digest), title: $r.title, repo: $r.repo}
+                 | with_entries(select(.value != null))))) as $by
+  | map_values(. + ($by[.task] // {}) | if .also then .also |= map(. + ($by[.task] // {})) else . end);
+
 $ARGS.named as $a
 | if $a.mode == "cards" then cards_mode
   elif $a.mode == "card" then card_mode($a.file; $a.flags)
   elif $a.mode == "reply" then reply_mode($a.choices_only // false)
   elif $a.mode == "gate" then gate_mode($a.task; $a.rows[0]; $a.choices_only // false)
+  elif $a.mode == "asked" then asked_mode($a.rows[0])
   elif $a.mode == "decision" then decision_mode($a.task)
   elif $a.mode == "missing" then missing_mode($a.rows[0]; $a.views[0]; $a.skips; $a.today; $a.since; $a.only)
   elif $a.mode == "free" then free_mode($a.n)

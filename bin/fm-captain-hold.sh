@@ -209,10 +209,10 @@
 # successive calls on one task id: re-holding released work starts a new
 # lifecycle without necessarily touching the task's status log, so a consumer
 # that bounds repeated work per call cannot use the task id alone.
-# `resolution` is read-only too: it prints the first line of the captain's words
-# in the newest resolution record on a task, and exits 1 when that record holds
-# none, so bin/fm-captain-ask.sh can tell its own interrupted close from a later
-# answer by someone else.
+# `resolution` is read-only too: it prints the captain's words of the newest
+# resolution record on a task, with whatever older text follows them, and exits 1
+# when that record holds none, so bin/fm-captain-ask.sh can tell its own
+# interrupted close from a later answer by someone else.
 # bin/fm-teardown.sh asks it before its automatic
 # backlog close and, on 0, returns the row to Queued with its deliverable
 # recorded instead (bin/fm-backlog-transition-lib.sh owns that transition), so
@@ -1301,25 +1301,28 @@ shell_quote() {  # <text>
 # on stderr with the commands that fix it. Advisory: it never changes the exit
 # status, and any read that fails prints nothing.
 print_card_hint() {  # <task-id>
-  local id=$1 row ask key title prefix=''
+  local id=$1 row ask title prefix='' next
   [ -f "$CONFIG/call-records" ] || return 0
   row=$(fm_run_timed 30 env -u FM_TASK_ID -u FM_TASK_INBOX FM_HOME="$FM_HOME" \
     "$SCRIPT_DIR/fm-captain-ask.sh" missing --task "$id" --json 2>/dev/null) || return 0
   [ "$(printf '%s' "$row" | jq 'length' 2>/dev/null)" = 1 ] || return 0
-  ask=$(shell_quote "$SCRIPT_DIR/fm-captain-ask.sh")
   [ "$FM_HOME" = "$FM_ROOT" ] || prefix="FM_HOME=$(shell_quote "$FM_HOME") "
-  key=$(fm_run_timed 30 env -u FM_TASK_ID -u FM_TASK_INBOX FM_HOME="$FM_HOME" \
-    "$SCRIPT_DIR/fm-captain-ask.sh" free-keys 1 2>/dev/null) || return 0
+  ask="$prefix$(shell_quote "$SCRIPT_DIR/fm-captain-ask.sh")"
   title=$(shell_quote "$(printf '%s' "$row" | jq -r '.[0].title[0:120]')")
+  # The command asks for its key when it runs, so two hints never share one.
+  next="k=\$($ask free-keys 1) && printf '%s | %s\\n' \"\$k\""
   printf 'fm-captain-hold: %s is held, but no card shows it yet. Write the card, filling each <...>:\n' "$id" >&2
+  # shellcheck disable=SC2016 # $k is read by the printed command.
   if [ "$(printf '%s' "$row" | jq -r '.[0].kind')" = captain ]; then
-    printf "  printf '%%s\\\\n' '%s | <the question> | <choice>* | <another choice>' | %s%s open --title %s --form decision --short '<at most 64 characters>' --why '<why now, at most 80>' --gate '%s=%s'\n" \
-      "$key" "$prefix" "$ask" "$title" "$key" "$id" >&2
+    printf '  %s %s | %s open --title %s --form decision --short %s --why %s --gate "$k=%s"\n' \
+      "$next" "'<the question> | <choice>* | <another choice>'" "$ask" "$title" \
+      "'<at most 64 characters>'" "'<why now, at most 80>'" "$id" >&2
   else
-    printf "  printf '%%s\\\\n' '%s | <the question> | <start choice>* | <another choice>' | %s%s open --title %s --form work --short '<at most 64 characters>' --why '<why now, at most 80>' --gate '%s=%s:release' --go '%s=<start choice>'\n" \
-      "$key" "$prefix" "$ask" "$title" "$key" "$id" "$key" >&2
+    printf '  %s %s | %s open --title %s --form work --short %s --why %s --gate "$k=%s:release" --go "$k="%s\n' \
+      "$next" "'<the question> | <start choice>* | <another choice>'" "$ask" "$title" \
+      "'<at most 64 characters>'" "'<why now, at most 80>'" "$id" "'<start choice>'" >&2
   fi
-  printf 'Or leave it without a card:\n  %s%s skip %s --reason %s\n' "$prefix" "$ask" "$id" "'<why no card>'" >&2
+  printf 'Or leave it without a card:\n  %s skip %s --reason %s\n' "$ask" "$id" "'<why no card>'" >&2
 }
 
 # Record a resolution block beneath any leading active hold-set stamp,
@@ -2458,7 +2461,7 @@ command_resolution() {  # <task-id>
   [ "$rest" != "$body" ] || rest=${body#'Resolution mode: '}
   [ "$rest" != "$body" ] || exit 1
   [ "$(printf '%s\n' "$rest" | sed -n '3p')" = 'Captain decision:' ] || exit 1
-  printf '%s\n' "$rest" | sed -n '4p'
+  printf '%s\n' "$rest" | sed -n '4,$p'
 }
 
 command_open() {  # <task-id> [--identity] [--distinguish-absent]

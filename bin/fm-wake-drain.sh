@@ -762,7 +762,9 @@ print_calls_without_card_section() {
     [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
     *) printf 'CALLS WITHOUT A CARD: not checked, config/call-records must hold a YYYY-MM-DD start date.\n' || true; return 0 ;;
   esac
-  listed=$(fm_run_timed 20 env -u FM_TASK_ID -u FM_TASK_INBOX FM_HOME="$FM_HOME" \
+  # A short bound: this runs under the presentation lock, which other drains
+  # give up on after PRESENTATION_LOCK_TIMEOUT.
+  listed=$(fm_run_timed 5 env -u FM_TASK_ID -u FM_TASK_INBOX FM_HOME="$FM_HOME" \
     "$SCRIPT_DIR/fm-captain-ask.sh" missing --new 2>/dev/null) || return 0
   [ -n "$listed" ] || return 0
   count=$(printf '%s\n' "$listed" | wc -l | tr -d ' ')

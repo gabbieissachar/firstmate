@@ -687,7 +687,11 @@ test_free_keys_and_many_records() {
     i=$((i + 1))
   done
   printf '{"event":"card_answered","key":"Z1","value":"cut' > "$home/state/ask-records/ask-20260101T000000Z-0000.events"
+  ln -s "$home/nothing-here" "$home/state/ask-records/ask-20260101T000000Z-0001.events"
+  printf '{"event":"withdrawn","reason":"r"}\n' > "$home/state/ask-records/ask-20260101T000000Z-0002.events"
   out=$(printf 'Y1 | q | a*\n' | ask "$home" open --title "Among many" --gate Y1=gate-a 2>&1) || fail "open with many records failed: $out"
+  assert_equals withdrawn "$(ask "$home" list --json | jq -r '.[] | select(.id == "ask-20260101T000000Z-0002") | .state')" \
+    "events after an unreadable file are still read"
   printf 'Y1=a\n' | ask "$home" answered >/dev/null 2>&1 || fail "answered with many records failed"
   assert_equals "done" "$(task_state "$home" gate-a)" "the gate closed"
   assert_equals 202 "$(ask "$home" list --json | jq 'length')" "every record is read"
@@ -697,6 +701,279 @@ test_free_keys_and_many_records() {
   assert_equals withdrawn "$(ask "$home" list --json | jq -r '.[] | select(.id == "ask-20260101T000000Z-0000") | .state')" \
     "an event appended after a half line is read"
   pass "free-keys and reads: unused keys are offered, many records are read, and a torn line loses only itself"
+}
+
+# One card whose only go choice starts one piece of work.
+open_start_card() {  # <home> <key> <task>
+  printf '%s | start? | yes* | no\n' "$2" | ask "$1" open --title "Start $3" --short s --form work \
+    --gate "$2=$3" --go "$2=yes" 2>&1
+}
+
+test_words_beside_the_go_choice_leave_work_held() {
+  local home out reply
+  home=$(make_home words)
+  hold_work "$home" work-row
+  out=$(open_start_card "$home" E1 work-row) || fail "open failed: $out"
+  for reply in $'E1=yes\nbut not before Friday' $'E1=yes\nnote: not before Friday' 'E1=yes; after legal says ok' $'wait\nE1=yes' '--wait E1=yes'; do
+    out=$(printf '%s\n' "$reply" | ask "$home" answered 2>&1) || fail "answered failed: $out"
+    assert_contains "$out" "(note on E1)" "words beside the go choice wait: $reply"
+    assert_equals yes "$(task_held "$home" work-row)" "and the work stays held: $reply"
+  done
+  out=$(printf 'E1=yes;\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
+  assert_contains "$out" "gate work-row: closed" "separators alone are no words"
+  pass "answered: any words beside the go choice leave the work for the leader"
+}
+
+test_later_in_any_case_and_an_empty_value() {
+  local home out
+  home=$(make_home casing)
+  hold "$home" gate-a
+  hold "$home" gate-b
+  hold "$home" gate-c
+  out=$(printf 'Y1 | q | a*\nX1 | q | a*\nX2 | q | a*\n' | ask "$home" open --title "Casing" --short s \
+    --gate Y1=gate-a --gate X1=gate-b --gate X2=gate-c 2>&1) || fail "open failed: $out"
+  out=$(printf 'Y1=Later.\nX1=\nX2=a\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
+  assert_contains "$out" "gate gate-a: answered \`later\`" "later is read in any case"
+  assert_not_contains "$out" "card X1=" "an empty value does not take the next line"
+  assert_contains "$out" "gate gate-c: closed" "which answers its own key"
+  assert_equals yes "$(task_held "$home" gate-a)" "nothing closed on later"
+  assert_equals yes "$(task_held "$home" gate-b)" "nothing closed on the empty value"
+  pass "answered: later never closes whatever its case, and an empty value is no answer"
+}
+
+test_two_answers_at_once_never_start_work_past_a_note() {
+  local home out id n
+  home=$(make_home at-once)
+  for n in 1 2 3 4; do
+    hold_work "$home" "work-$n"
+    out=$(printf 'E%s | start? | yes* | no\nF%s | colour? | red*\n' "$n" "$n" | ask "$home" open --title "Both $n" --short s \
+      --form work --gate "E$n=work-$n" --gate "F$n=work-$n" --go "E$n=yes" 2>&1) || fail "open failed: $out"
+    id=$(id_of "$out")
+    printf 'E%s=yes\nNote: not before Friday\n' "$n" | ask "$home" answered "$id" --choices-only >/dev/null 2>&1 &
+    printf 'F%s=red\n' "$n" | ask "$home" answered "$id" --choices-only >/dev/null 2>&1 &
+    wait
+    assert_equals yes "$(task_held "$home" "work-$n")" "the note holds the work, whichever answer came first"
+    assert_equals 2 "$(grep -c '"event":"card_answered"' "$home/state/ask-records/$id.events")" "both answers are recorded"
+  done
+  pass "answered: two answers at once never start work past a note"
+}
+
+test_a_call_re_held_with_another_question_is_left_to_the_leader() {
+  local home out old new status
+  home=$(make_home reworded)
+  hold "$home" gate-a "which store to keep"
+  out=$(printf 'R1 | Which store? | left* | right\n' | ask "$home" open --title "Store" --short s --gate R1=gate-a 2>&1) \
+    || fail "open failed: $out"
+  old=$(id_of "$out")
+  hold "$home" gate-a "may the production database be deleted"
+  assert_contains "$(ask "$home" missing 2>/dev/null)" "gate-a	no-card" "the new question has no card"
+  out=$(printf 'R1=left\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
+  assert_contains "$out" "gate-a is now held for another reason than the card asked about" "the old answer waits"
+  assert_equals yes "$(task_held "$home" gate-a)" "and closes nothing"
+  assert_contains "$(ask "$home" missing 2>/dev/null)" "gate-a	answer-waiting" "the leader is told of the answer"
+  out=$(ask "$home" close "$old" --gate gate-a 2>&1); status=$?
+  expect_code 1 "$status" "close does not put the old answer on the new question"
+  assert_contains "$out" "another reason" "and says why"
+  out=$(printf 'R2 | Delete it? | no* | yes\n' | ask "$home" open --title "Delete" --short s --gate R2=gate-a 2>&1) \
+    || fail "open failed: $out"
+  new=$(id_of "$out")
+  jq -e --arg old "$old" '.revises == [{id: $old, key: "R1"}]' "$(record_of "$home" "$new")" >/dev/null \
+    || fail "the new card replaces the old one"
+  out=$(printf 'R2=no\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
+  assert_contains "$out" "gate gate-a: closed" "the new card closes it"
+
+  hold "$home" gate-b "first question"
+  out=$(printf 'S1 | First? | a*\n' | ask "$home" open --title "First" --short s --gate S1=gate-b 2>&1) || fail "open failed: $out"
+  old=$(id_of "$out")
+  hold "$home" gate-b "second question"
+  out=$(printf 'S2 | Second? | a*\n' | ask "$home" open --title "Second" --short s --gate S2=gate-b 2>&1) || fail "open failed: $out"
+  assert_contains "$out" "not answered yet and replaced too: $old#S1" "an unanswered card whose question changed goes too"
+  pass "answered and close: a call re-held with another question is never settled by the old card"
+}
+
+test_a_duplicate_row_that_cannot_be_read_stops_the_gate() {
+  local home out status
+  home=$(make_home unreadable)
+  hold "$home" gate-a
+  hold "$home" dup-a
+  cat > "$home/fakebin/tasks-axi" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "show" ] && [ -f "$FM_HOME/unreadable" ] && [ "$2" = "$(cat "$FM_HOME/unreadable")" ]; then
+  echo "error: refused by the test" >&2
+  exit 1
+fi
+exec "$REAL_TASKS_AXI" "$@"
+EOF
+  chmod +x "$home/fakebin/tasks-axi"
+  out=$(printf 'Z1 | q | a*\n' | ask "$home" open --title "Twice" --gate Z1=gate-a --also Z1=dup-a 2>&1) || fail "open failed: $out"
+  printf 'dup-a\n' > "$home/unreadable"
+  out=$(printf 'Z1=a\n' | ask "$home" answered 2>&1); status=$?
+  expect_code 1 "$status" "a row that cannot be read is a failure: $out"
+  assert_contains "$out" "gate gate-a: not closed (the task dup-a could not be read)" "and says which"
+  assert_equals yes "$(task_held "$home" gate-a)" "the card's own task stays open for the retry"
+  command rm -f "$home/unreadable"
+  out=$(printf 'Z1=a\n' | ask "$home" answered 2>&1) || fail "the retry failed: $out"
+  assert_equals "done" "$(task_state "$home" dup-a)" "the retry closes the duplicate"
+  assert_equals "done" "$(task_state "$home" gate-a)" "and the gate"
+  pass "answered: a duplicate row that cannot be read keeps the gate open for a retry"
+}
+
+test_a_duplicate_released_and_re_held_is_skipped() {
+  local home out
+  home=$(make_home also-elsewhere)
+  hold "$home" gate-a
+  hold "$home" dup-a
+  out=$(printf 'Z1 | q | a*\n' | ask "$home" open --title "Twice" --gate Z1=gate-a --also Z1=dup-a 2>&1) || fail "open failed: $out"
+  printf 'go on\n' > "$home/words"
+  env_of "$home" "$ROOT/bin/fm-captain-hold.sh" answer dup-a --decision-file "$home/words" --release >/dev/null || fail "release failed"
+  hold "$home" dup-a "something else now"
+  out=$(printf 'Z1=a\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
+  assert_contains "$out" "gate dup-a: skipped" "the other call is left alone"
+  assert_contains "$out" "gate gate-a: closed" "and the card's task closes"
+  assert_equals yes "$(task_held "$home" dup-a)" "the re-held duplicate stays held"
+  pass "--also: a duplicate that became another call is skipped"
+}
+
+test_a_row_closed_with_an_earlier_answer_is_named() {
+  local home out id events
+  home=$(make_home earlier)
+  hold "$home" gate-a
+  out=$(printf 'H1 | q | a* | b\n' | ask "$home" open --title "Cut" --gate H1=gate-a 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+  events="$home/state/ask-records/$id.events"
+  printf 'H1=a\n' | ask "$home" answered >/dev/null 2>&1 || fail "answered failed"
+  # As a run cut between the close and its event would leave it.
+  grep -v '"event":"gate_closed"' "$events" > "$home/events"
+  cat "$home/events" > "$events"
+  out=$(printf 'H1=a\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
+  assert_not_contains "$out" "earlier answer" "the same answer again says nothing"
+  grep -v '"event":"gate_closed"' "$events" > "$home/events"
+  cat "$home/events" > "$events"
+  out=$(printf 'H1=b\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
+  assert_contains "$out" "gate gate-a: it was closed with an earlier answer of this card" "the difference is said"
+  pass "answered: a row already closed with an earlier answer is named"
+}
+
+test_no_start_holds_until_the_answer_or_the_date_changes() {
+  local home out id
+  home=$(make_home nostart)
+  hold_work "$home" work-row
+  out=$(open_start_card "$home" E1 work-row) || fail "open failed: $out"
+  id=$(id_of "$out")
+  printf 'E1=no\n' | ask "$home" answered >/dev/null 2>&1 || fail "answered failed"
+  FM_CAPTAIN_ASK_NOW=2030-01-01T00:00:00Z ask "$home" close "$id" --gate work-row --no-start >/dev/null 2>&1 \
+    || fail "close --no-start failed"
+  printf 'E1=no\n' | ask "$home" answered >/dev/null 2>&1 || fail "the same answer again is taken"
+  assert_not_contains "$(ask "$home" missing 2>/dev/null)" "work-row" "the same answer again changes nothing"
+  env_of "$home" "$ROOT/bin/fm-captain-hold.sh" hold work-row --reason "start work-row or not" --until 2030-02-01 >/dev/null \
+    || fail "re-hold failed"
+  assert_contains "$(FM_CAPTAIN_ASK_NOW=2030-02-02T00:00:00Z ask "$home" missing 2>/dev/null)" "work-row	date-passed" \
+    "a call put off after the close comes back on its date"
+  out=$(printf 'E1=yes\n' | ask "$home" answered 2>&1) || fail "a changed answer is taken: $out"
+  assert_contains "$out" "gate work-row: closed" "and the go choice starts the work"
+  assert_equals no "$(task_held "$home" work-row)" "the work is released"
+  pass "close --no-start: it stands until the answer changes or a later date comes"
+}
+
+test_withdrawing_a_new_card_gives_the_waiting_answer_back() {
+  local home out old new
+  home=$(make_home undo-replace)
+  hold "$home" gate-a
+  out=$(printf 'G1 | q | a* | b\n' | ask "$home" open --title "First" --short s --gate G1=gate-a 2>&1) || fail "open failed: $out"
+  old=$(id_of "$out")
+  printf 'G1=do it by hand\n' | ask "$home" answered --choices-only >/dev/null 2>&1 || fail "answered failed"
+  out=$(printf 'G2 | q | a*\n' | ask "$home" open --title "Second" --short s --gate G2=gate-a 2>&1) || fail "open failed: $out"
+  new=$(id_of "$out")
+  ask "$home" withdraw "$new" --reason "not needed" >/dev/null 2>&1 || fail "withdraw failed"
+  assert_contains "$(ask "$home" missing 2>/dev/null)" "gate-a	answer-waiting" "the waiting answer is back"
+  ask "$home" close "$old" --gate gate-a >/dev/null 2>&1 || fail "close of the older card failed"
+  assert_contains "$(resolution_of "$home" gate-a)" "do it by hand" "with the owner's words"
+  pass "withdraw: the card a withdrawn one replaced keeps its waiting answer"
+}
+
+test_a_new_card_replaces_every_question_of_the_old_one_on_that_call() {
+  local home out old status
+  home=$(make_home whole)
+  hold "$home" gate-a
+  out=$(printf 'E6 | q | a*\nE7 | r | red*\n' | ask "$home" open --title "Two" --short s --gate E6=gate-a --gate E7=gate-a 2>&1) \
+    || fail "open failed: $out"
+  old=$(id_of "$out")
+  printf 'E6=a\n' | ask "$home" answered >/dev/null 2>&1 || fail "answered failed"
+  out=$(printf 'G6 | q | a*\n' | ask "$home" open --title "Again" --short s --gate G6=gate-a 2>&1) || fail "open failed: $out"
+  assert_contains "$out" "not answered yet and replaced too: $old#E7" "the unanswered question is said"
+  assert_equals "superseded,superseded" "$(ask "$home" show "$old" --json | jq -r '[.cards[].state] | join(",")')" "the whole card is replaced"
+  out=$(printf 'E7=red\n' | ask "$home" answered 2>&1); status=$?
+  expect_code 1 "$status" "an answer to the replaced question is refused"
+  pass "open: a new card replaces all the older card's questions on the call"
+}
+
+test_a_leader_only_close_a_wait_choice_and_brought_back_rows() {
+  local home out id file status n
+  home=$(make_home leader-only)
+  hold "$home" gate-a
+  hold_work "$home" work-a
+  out=$(printf 'Z1 | q | a* | b\n' | ask "$home" open --title "Wait" --short s --gate Z1=gate-a 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+  file=$(record_of "$home" "$id")
+  # Only the card guide marks a choice that waits, so mark one here.
+  jq -c '.cards[0].options[0].wait = true' "$file" > "$home/record" && cat "$home/record" > "$file"
+  out=$(printf 'Z1=a\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
+  assert_contains "$out" "gate gate-a: waiting on the leader (a on Z1)" "a choice that waits closes nothing"
+  : > "$home/state/scout-one.inbox"
+  for n in close bring-back; do
+    out=$(FM_TASK_ID=scout-one FM_TASK_INBOX="$home/state/scout-one.inbox" ask "$home" "$n" "$id" --gate gate-a 2>&1); status=$?
+    expect_code 1 "$status" "a worker may not $n"
+    assert_contains "$out" "leader's command" "and is told so"
+  done
+  ask "$home" close "$id" --gate gate-a >/dev/null 2>&1 || fail "close failed"
+  # Eleven newer closed rows send the old one to the archive.
+  n=0
+  while [ "$n" -lt 11 ]; do
+    n=$((n + 1))
+    env_of "$home" "$ROOT/bin/fm-tasks-axi.sh" add "filler-$n" "Filler $n" --kind ship --repo other >/dev/null || fail "add failed"
+    env_of "$home" "$ROOT/bin/fm-tasks-axi.sh" "done" "filler-$n" >/dev/null || fail "done failed"
+  done
+  assert_not_contains "$(cat "$home/data/backlog.md")" "Gate gate-a" "the closed row is archived"
+  out=$(ask "$home" bring-back "$id" --gate gate-a 2>/dev/null) || fail "bring-back failed: $out"
+  assert_equals gate-a-back "$out" "one new row"
+  assert_contains "$(resolution_of "$home" gate-a-back)" "sample" "it keeps the project of the archived row"
+  assert_contains "$(resolution_of "$home" gate-a-back)" "Gate gate-a" "and its title"
+  # As a run cut between the hold and its event would leave it.
+  grep -v '"event":"brought_back"' "$home/state/ask-records/$id.events" > "$home/events"
+  cat "$home/events" > "$home/state/ask-records/$id.events"
+  assert_equals gate-a-back "$(ask "$home" bring-back "$id" --gate gate-a 2>/dev/null)" "the row already made is found again"
+  assert_not_contains "$(cat "$home/data/backlog.md")" "gate-a-back2" "and no second one is filed"
+
+  out=$(open_start_card "$home" E1 work-a) || fail "open failed: $out"
+  id=$(id_of "$out")
+  printf 'E1=yes\n' | ask "$home" answered >/dev/null 2>&1 || fail "answered failed"
+  printf 'window=w\n' > "$home/state/work-a.meta"
+  out=$(ask "$home" bring-back "$id" --gate work-a 2>&1) || fail "bring-back failed: $out"
+  assert_contains "$out" "a worker already runs work-a" "a running worker is named"
+  pass "close and bring-back: leader only, a choice that waits, and brought-back rows"
+}
+
+test_non_ascii_proof_labels_and_unfilled_blanks() {
+  local home out status proof
+  home=$(make_home blanks)
+  hold "$home" gate-a
+  proof="$home/proof.txt"
+  printf 'measured\n' > "$proof"
+  out=$(printf 'Y1 | q | a*\n' | ask "$home" open --title "Label" --proof "Größe=$proof" 2>&1) || fail "open failed: $out"
+  jq -e --arg p "$proof" '.card.proof == [{label: "Größe", path: $p}]' "$(record_of "$home" "$(id_of "$out")")" >/dev/null \
+    || fail "a label with a non-ASCII letter is split at the right place"
+  for out in 'W1 | <the question> | a*' 'W1 | q | <choice>* | b'; do
+    printf '%s\n' "$out" | ask "$home" open --title "Blank" >/dev/null 2>&1; status=$?
+    expect_code 1 "$status" "refused: $out"
+  done
+  printf 'W1 | q | a*\n' | ask "$home" open --title "Blank" --short '<at most 64 characters>' >/dev/null 2>&1; status=$?
+  expect_code 1 "$status" "a blank --short is refused"
+  printf 'W1 | q | a*\n' | ask "$home" open --title "Blank" --why '<why now, at most 80>' >/dev/null 2>&1; status=$?
+  expect_code 1 "$status" "a blank --why is refused"
+  ask "$home" skip gate-a --reason '<why no card>' >/dev/null 2>&1; status=$?
+  expect_code 1 "$status" "a blank skip reason is refused"
+  assert_equals 1 "$(records_in "$home")" "no blank card was written"
+  pass "open and skip: a printed command's blanks must be filled in, and any label splits right"
 }
 
 fm_test_run \
@@ -720,4 +997,16 @@ fm_test_run \
   test_close_finishes_an_answer_that_waited \
   test_bring_back_undoes_a_wrong_close \
   test_missing_says_why_each_held_call_needs_a_card \
-  test_free_keys_and_many_records
+  test_free_keys_and_many_records \
+  test_words_beside_the_go_choice_leave_work_held \
+  test_later_in_any_case_and_an_empty_value \
+  test_two_answers_at_once_never_start_work_past_a_note \
+  test_a_call_re_held_with_another_question_is_left_to_the_leader \
+  test_a_duplicate_row_that_cannot_be_read_stops_the_gate \
+  test_a_duplicate_released_and_re_held_is_skipped \
+  test_a_row_closed_with_an_earlier_answer_is_named \
+  test_no_start_holds_until_the_answer_or_the_date_changes \
+  test_withdrawing_a_new_card_gives_the_waiting_answer_back \
+  test_a_new_card_replaces_every_question_of_the_old_one_on_that_call \
+  test_a_leader_only_close_a_wait_choice_and_brought_back_rows \
+  test_non_ascii_proof_labels_and_unfilled_blanks
