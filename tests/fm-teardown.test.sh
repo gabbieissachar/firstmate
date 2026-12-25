@@ -6602,7 +6602,9 @@ test_teardown_with_nothing_unread_says_nothing_new() {
   run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
 
   expect_code 0 "$rc" "unread-none: $(cat "$case_dir/stderr")"
-  ! grep -q 'unread' "$case_dir/stdout" || fail "nothing is said about messages"
+  # The report's own lines, not the word: a printed path may hold it too.
+  ! grep -qE '^unread message |[0-9]+ unread message' "$case_dir/stdout" \
+    || fail "nothing is said about messages: $(cat "$case_dir/stdout")"
   grep -q '^teardown task-x1 complete (window [^)]*)$' "$case_dir/stdout" \
     || fail "the completion line is unchanged: $(cat "$case_dir/stdout")"
   assert_absent "$case_dir/data/task-x1/unread-messages" "nothing is kept"
