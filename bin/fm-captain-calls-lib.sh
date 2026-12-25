@@ -13,8 +13,9 @@
 # fm_calls_rows_json <home> [<task-id>...]
 #   Print one JSON array of <home>'s backlog rows, held or not:
 #     {id, state, kind, repo, title, captain, held, hold_kind, until, created,
-#      blocked_by[], priority, reason, hold_set, origin, reports[], body, cut}
-#   A row named by a <task-id> has its body read in full.
+#      blocked_by[], priority, reason, hold_set, origin, reports[], body, cut,
+#      title_cut}
+#   A row named by a <task-id> has its title and body read in full.
 #   kind      `task` for a row that names none, as tasks-axi lists it
 #   captain   a call held for the captain, also after its `until` date
 #   held      tasks-axi reports the hold in force today
@@ -29,13 +30,18 @@
 #             so read `show <id> --full` when the whole text matters. With `cut`,
 #             a null origin or a short reports list can mean it lies further down.
 #             A call that was answered and then held again has that answer above
-#             its origin, so when the listing cut it, its body is read in full.
+#             its origin, so when the listing cut it, it is read in full.
+#   title_cut the title is one of the shortened fields
 #   An empty value is null, and an empty list is [].
 #   <home> is read as its own FM_HOME; the caller's state, data and config
 #   overrides apply only when <home> is the caller's own home.
 #   A backlog that cannot be read returns nonzero and prints nothing on stdout,
 #   so a caller never takes "cannot tell" for "no calls". A data directory with
 #   no backlog.md lists as empty, as tasks-axi reads it.
+#
+# fm_calls_full_row <home> <task-id>
+#   Print {title, body} of one row of <home>, both in full. A row that cannot be
+#   read returns nonzero and prints nothing on stdout.
 #
 # fm_calls_related <rows-json> <task-id> <task-text>
 #   Print [{id, reason}], in row order: the calls in <rows-json> that may belong
@@ -64,8 +70,35 @@ fm_calls_tasks_axi() {  # <bin-dir> <real> <own> <tasks-axi args...>
   printf '%s\n' "$out"
 }
 
+fm_calls_full_row() {  # <home> <task-id>
+  local home=${1-} dir real own full
+  dir=$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd) || return 1
+  if [ -z "$home" ] || ! real=$(CDPATH='' cd -- "$home" 2>/dev/null && pwd -P); then
+    printf 'fm-captain-calls: no such home: %s\n' "$home" >&2
+    return 1
+  fi
+  own=$(CDPATH='' cd -- "${FM_HOME:-${FM_ROOT_OVERRIDE:-$dir/..}}" 2>/dev/null && pwd -P) || own=
+  full=$(fm_calls_tasks_axi "$dir" "$real" "$own" show "${2-}" --full) || return 1
+  printf '%s\n' "$full" | perl -MJSON::PP -e '
+    use strict;
+    use warnings;
+    binmode STDIN, ":encoding(UTF-8)";
+    binmode STDOUT, ":encoding(UTF-8)";
+    my $json = JSON::PP->new->allow_nonref;
+    my %row;
+    while (my $line = <STDIN>) {
+      chomp $line;
+      next unless $line =~ s/^  (title|body): //;
+      my $name = $1;
+      $row{$name} //= $line =~ /^"/ ? $json->decode($line) : $line;
+    }
+    die "fm-captain-calls: unreadable task\n" unless defined $row{title} && defined $row{body};
+    print $json->canonical->encode(\%row);
+  '
+}
+
 fm_calls_rows_json() {  # <home>
-  local home=${1-} dir real own listing table ids id full body
+  local home=${1-} dir real own listing table ids id full
   local fields=hold_kind,hold_until,held,created,blocked_by,priority,hold_reason,body
   dir=$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd) || return 1
   if [ -z "$home" ] || ! real=$(CDPATH='' cd -- "$home" 2>/dev/null && pwd -P); then
@@ -116,23 +149,9 @@ fm_calls_rows_json() {  # <home>
   done
   while IFS= read -r id; do
     [ -n "$id" ] || continue
-    full=$(fm_calls_tasks_axi "$dir" "$real" "$own" show "$id" --full) || return 1
-    body=$(printf '%s\n' "$full" | perl -MJSON::PP -e '
-      use strict;
-      use warnings;
-      binmode STDIN, ":encoding(UTF-8)";
-      binmode STDOUT, ":encoding(UTF-8)";
-      my $json = JSON::PP->new->allow_nonref;
-      while (my $line = <STDIN>) {
-        chomp $line;
-        next unless $line =~ s/^  body: //;
-        print $json->encode($line =~ /^"/ ? $json->decode($line) : $line);
-        exit 0;
-      }
-      die "fm-captain-calls: unreadable task\n";
-    ') || return 1
-    table=$(printf '%s' "$table" | jq -c --arg id "$id" --slurpfile body <(printf '%s' "$body") \
-      'map(if .id == $id then .body = $body[0] else . end)') || return 1
+    full=$(fm_calls_full_row "$real" "$id") || return 1
+    table=$(printf '%s' "$table" | jq -c --arg id "$id" --slurpfile full <(printf '%s' "$full") \
+      'map(if .id == $id then . + $full[0] else . end)') || return 1
   done <<EOF
 $ids
 EOF

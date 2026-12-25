@@ -4522,7 +4522,7 @@ backlog_refresh_reminder
 # The captain calls this work may settle. A forced cleanup discards work, which
 # settles nothing.
 if [ -f "$CONFIG/task-rules" ] && [ "$KIND" != secondmate ] && [ "$FORCE" != --force ]; then
-  fm_run_timed 10 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
-    "$SCRIPT_DIR/fm-outcome.sh" landed "$ID" || true
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
+    "$SCRIPT_DIR/fm-outcome.sh" landed "$ID" --bound 10 || true
 fi
 [ "$TEARDOWN_POOL_SLOT_LOST" = 0 ] || exit "$TEARDOWN_LOST_SLOT_EXIT"

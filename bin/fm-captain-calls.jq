@@ -53,7 +53,8 @@ def shape:
       origin: ($lines | line_value("Captain hold origin: ") // line_value("Origin: ")),
       reports: ([($reason // ""), $body.text | report_paths | .[]] | unique_in_order),
       body: ($body.text | none),
-      cut: ($title.cut or $body.cut)
+      cut: ($title.cut or $body.cut),
+      title_cut: $title.cut
     };
 
 # Whole words in the sense of task ids: a sentence's full stop is not part of one.

@@ -13,7 +13,7 @@
 #   fm-outcome.sh who <task-id> <w>|auto
 #   fm-outcome.sh list [--json]
 #   fm-outcome.sh check
-#   fm-outcome.sh landed <task-id>
+#   fm-outcome.sh landed <task-id> [--bound <seconds>]
 #   fm-outcome.sh slugs                            (one per line)
 #   <w> is owner, agent, nobody, person:<label> or date:YYYY-MM-DD.
 #
@@ -28,8 +28,10 @@
 # nobody. An item carries `who` only when someone set it by hand. moved_at
 # changes on `add`, on a new next move or who, and on `landed`, not on `assign`:
 # sorting is not progress. Every write drops the entries of rows that are no
-# longer open. A file that is malformed or a symlink is refused and left as it
-# is. A name or a label may name a person, so the file is private home data.
+# longer open, so a write is refused when the backlog lists no rows at all while
+# the file still has entries: a backlog that is missing must not empty it. A file
+# that is malformed or a symlink is refused and left as it is. A name or a label
+# may name a person, so the file is private home data.
 #
 # WHO MOVES NEXT for an open row; the first match wins:
 #   who stored for the row                     as stored
@@ -57,15 +59,19 @@
 #
 # landed <task-id> is what the landing commands run when config/task-rules
 # exists. It moves the row's outcome on, then prints the open captain calls that
-# bin/fm-captain-calls-lib.sh relates to the row, a call named by the row's
-# `Settles call:` body line first. For calls that are questions it prints one
-# filled command that asks the captain whether they are settled; for a call that
-# is a piece of work it prints no command, because an answer on a card must never
-# mark work as Done. It offers and never closes. It leaves out the row itself,
-# the calls a scout row raised, and a call that already has an open `settled`
-# card. With nothing to show it prints nothing. That card form is the "looks
-# settled" card of bin/fm-captain-ask.sh; a version of that command without it
-# refuses the printed line and changes nothing.
+# bin/fm-captain-calls-lib.sh relates to the row: ten at most with a count of the
+# rest, a call named by the row's `Settles call:` body line first, then those
+# tied to the row itself. For calls that are questions it prints one filled
+# command that asks the captain whether they are settled, six to a card, with
+# the card file at <data>/<task-id>/settled-card.json; for a call that is a piece
+# of work it prints no command, because an answer on a card must never mark work
+# as Done. It offers and never closes. It leaves out the row itself, the calls a
+# scout row raised unless the row says it settles one, and a call that already
+# has an open `settled` card. With nothing to show it prints nothing. That card
+# form is the "looks settled" card of bin/fm-captain-ask.sh; a version of that
+# command without it refuses the printed line and changes nothing.
+# --bound stops after that many seconds and says that the calls were not checked;
+# the landing commands pass 10.
 #
 # Test seam: FM_OUTCOME_NOW pins the UTC time (YYYY-MM-DDTHH:MM:SSZ).
 # Exit codes: 0 done; 1 refused or failed; 2 usage.
@@ -184,10 +190,10 @@ live_json() {
 
 # Change the file: one lock, then read, check, write beside it and move over.
 # The change runs in its own subshell so that the lock is released from ordinary
-# code after a refusal too: fm_lock_release called from an EXIT trap after a
-# failure keeps the lock.
+# code after a refusal too, not from an EXIT trap.
 write_change() (  # <op> <params-json>
-  mkdir -p "$DATA" || die "cannot create $DATA"
+  # Never make one: that would turn a mistyped FM_HOME into a second home.
+  [ -d "$DATA" ] || die "there is no data directory at $DATA; nothing was written"
   # shellcheck source=bin/fm-wake-lib.sh
   . "$SCRIPT_DIR/fm-wake-lib.sh"
   lock="$STATE/.outcomes.lock"
@@ -203,6 +209,9 @@ change_locked() {  # <op> <params-json>; only under write_change's lock
   trap '[ -z "$tmp" ] || rm -f -- "$tmp"' EXIT
   read_doc
   load_rows
+  if [ "$ROWS" = '[]' ] && printf '%s' "$DOC" | jq -e '.items | length > 0' >/dev/null; then
+    die "the backlog at $DATA lists no rows while $FILE still has entries for some; nothing was written"
+  fi
   new=$(printf '%s' "$DOC" | outcome_jq -c --arg mode apply --arg op "$op" --argjson p "$params" \
       --arg now "$(utc_now)" --arg home "$(home_label)" \
       --slurpfile open <(printf '%s' "$ROWS" | jq -c 'map(select(.state != "done") | {(.id): true}) | add // {}')) \
@@ -352,11 +361,47 @@ ask_records() {
   fm_ask_derive "$STATE"
 }
 
+# `landed` under a time limit, which a landing command cannot wait past.
+landed_within() {  # <seconds> <task-id>
+  local rc=0
+  # shellcheck source=bin/fm-timeout-lib.sh
+  . "$SCRIPT_DIR/fm-timeout-lib.sh"
+  fm_run_timed "$1" "$SCRIPT_DIR/fm-outcome.sh" landed "$2" || rc=$?
+  [ "$rc" = 124 ] || return "$rc"
+  printf 'fm-outcome: the calls %s may settle were not checked within %s s; run: bin/fm-outcome.sh landed %s\n' \
+    "$2" "$1" "$2" >&2
+  return 1
+}
+
+# Print CALLS with each cut title read in full: the captain decides on the words.
+with_full_titles() {  # <calls-json>
+  local calls=$1 id full
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    full=$(fm_calls_full_row "$FM_HOME" "$id") || die "cannot read $id"
+    calls=$(printf '%s' "$calls" | jq -c --arg id "$id" --slurpfile full <(printf '%s' "$full") \
+      '(.shown[] | select(.id == $id) | .title) = $full[0].title') || die "cannot read $id"
+  done < <(printf '%s' "$calls" | jq -r '.shown[] | select(.cut) | .id')
+  printf '%s' "$calls"
+}
+
 cmd_landed() {
-  local id status=0 row text related records carded used report=''
-  [ "$#" -eq 1 ] || usage
-  id=$1
+  local id='' bound='' status=0 row text related records carded used calls report='' data home
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --bound) [ "$#" -ge 2 ] || usage; bound=$2; shift ;;
+      -*) usage ;;
+      *) [ -z "$id" ] || usage; id=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$id" ] || usage
   require_task_id "$id"
+  if [ -n "$bound" ]; then
+    case "$bound" in *[!0-9]*) usage ;; esac
+    landed_within "$bound" "$id"
+    return
+  fi
   load_rows "$id"
   mark_moved "$id" || status=1
   row=$(printf '%s' "$ROWS" | jq -c --arg id "$id" 'map(select(.id == $id)) | .[0] // {}') || die "cannot read $id"
@@ -371,11 +416,17 @@ cmd_landed() {
     || die "cannot read the ask records"
   used=$(printf '%s' "$records" | jq -c '[.[] | .cards[]? | select(.matchable) | .key]') \
     || die "cannot read the ask records"
-  [ ! -f "$DATA/$id/report.md" ] || report="$(cd "$DATA/$id" && pwd)/report.md"
-  outcome_jq -n -r --arg mode landed --arg task "$id" \
-    --slurpfile rows <(printf '%s' "$ROWS") --slurpfile related <(printf '%s' "$related") \
-    --slurpfile carded <(printf '%s' "$carded") --slurpfile used <(printf '%s' "$used") \
-    --arg ask "$SCRIPT_DIR/fm-captain-ask.sh" --arg report "$report" --arg tmp "${TMPDIR:-/tmp}" \
+  calls=$(outcome_jq -n -c --arg mode calls --arg task "$id" --slurpfile rows <(printf '%s' "$ROWS") \
+      --slurpfile related <(printf '%s' "$related") --slurpfile carded <(printf '%s' "$carded")) \
+    || die "cannot show the calls of $id"
+  calls=$(with_full_titles "$calls") || exit 1
+  # The printed command runs from any directory and in any shell.
+  home=$(CDPATH='' cd -- "$FM_HOME" && pwd) || die "cannot resolve $FM_HOME"
+  data=$(CDPATH='' cd -- "$DATA" 2>/dev/null && pwd) || data=$DATA
+  [ ! -f "$data/$id/report.md" ] || report="$data/$id/report.md"
+  outcome_jq -n -r --arg mode landed --arg task "$id" --slurpfile calls <(printf '%s' "$calls") \
+    --slurpfile used <(printf '%s' "$used") --arg home_dir "$home" \
+    --arg ask "$SCRIPT_DIR/fm-captain-ask.sh" --arg report "$report" --arg dir "$data/$id" \
     || die "cannot show the calls of $id"
   return "$status"
 }

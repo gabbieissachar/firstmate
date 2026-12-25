@@ -769,7 +769,7 @@ test_teardown_closes_the_backlog_item_itself() {
 # cleanup discards work, so it offers nothing.
 test_teardown_names_the_calls_the_work_may_settle() {
   local name case_dir out
-  for name in calls-on calls-broken calls-forced; do
+  for name in calls-off calls-on calls-broken calls-forced; do
     case_dir=$(make_case "teardown-$name")
     write_meta "$case_dir" no-mistakes ship
     printf '%s\n' 'pr=https://github.com/example/repo/pull/7' >> "$case_dir/state/task-x1.meta"
@@ -779,7 +779,7 @@ test_teardown_names_the_calls_the_work_may_settle() {
       --file "$case_dir/data/backlog.md" >/dev/null || fail "fixture: could not file the call"
     tasks-axi hold ask-about-it --reason 'say yes or no' --kind captain \
       --file "$case_dir/data/backlog.md" >/dev/null || fail "fixture: could not hold the call"
-    : > "$case_dir/config/task-rules"
+    [ "$name" = calls-off ] || : > "$case_dir/config/task-rules"
     [ "$name" != calls-broken ] || printf 'not json' > "$case_dir/data/outcomes.json"
 
     if [ "$name" = calls-forced ]; then
@@ -789,6 +789,7 @@ test_teardown_names_the_calls_the_work_may_settle() {
     fi
     assert_contains "$out" 'teardown task-x1 complete' "$name: teardown did not complete"
     case "$name" in
+      calls-off) assert_not_contains "$out" 'may settle' 'a home without the flag was offered calls' ;;
       calls-on) assert_contains "$out" 'ask-about-it (' 'the cleanup named no call' ;;
       calls-broken) assert_contains "$out" 'left as it is' 'the failure was not reported' ;;
       calls-forced) assert_not_contains "$out" 'may settle' 'a forced cleanup offered calls' ;;
