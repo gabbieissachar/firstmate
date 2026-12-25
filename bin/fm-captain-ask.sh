@@ -13,7 +13,11 @@
 #   fm-captain-ask.sh open --title <text> [--kind decision|approval|question]
 #       [--gate KEY=task-id[:release]]... [--also KEY=task-id]... [--go KEY=<choice>]...
 #       [--revises ask-id#KEY]... [--expires <N>d]
-#       [--origin-task <id>] [--origin-report <path>] [card options]  (cards on stdin)
+#       [--origin-task <id>] [--origin-report <path>] [card options]
+#       [--dry-run] [--again KEY=<reason>]...  (cards on stdin)
+#   fm-captain-ask.sh guide
+#   fm-captain-ask.sh template decision|compare|work|settled|words|live|you
+#   fm-captain-ask.sh before <task-id> [--json]
 #   fm-captain-ask.sh answered [<ask-id>] [--choices-only]  (the captain's reply on stdin)
 #   fm-captain-ask.sh close <ask-id> --gate <task-id> [--go|--no-start]
 #   fm-captain-ask.sh bring-back <ask-id> --gate <task-id>
@@ -21,12 +25,12 @@
 #   fm-captain-ask.sh skip <task-id> (--reason <text> | --off)
 #   fm-captain-ask.sh free-keys <n>
 #   fm-captain-ask.sh withdraw <ask-id> --reason <text>
-#   fm-captain-ask.sh show <ask-id> [--json] [--markdown]
+#   fm-captain-ask.sh show <ask-id> [--json] [--markdown] [--card]
 #   fm-captain-ask.sh list [--open] [--all-homes] [--json] [--resolve]
 #   fm-captain-ask.sh check <ask-id> [--printed-sha <sha>]
 #
 # Card options: --short <text> --why <text> --fact <text>... --proof 'label=/abs/path'...
-#   --form decision|work|compare --back --rank 1|2|3 --old --since YYYY-MM-DD
+#   --form <kind> --back --rank 1|2|3 --old --since YYYY-MM-DD
 #   --checked --card-file <path.json>
 #
 # CARDS, one per stdin line:  KEY | question | choice* | choice -- note
@@ -35,20 +39,54 @@
 #   KEY and a question, and a question with no choices is free text. Choice values
 #   may not contain `;` or `|`, so `Z1=<value>` stays unambiguous. Limits: 12
 #   cards, 8 choices per card, 400 characters per question, 60 per choice value,
-#   200 per note, 16 KB per record; control characters become spaces. Blank lines
+#   200 per note, 16 KB per record (32 KB with a card); control characters become
+#   spaces. Blank lines
 #   and lines starting with `#` are skipped.
 #
 # CARD. Any card option adds the display object `card` to the record; without one
-# the record has none. --card-file is one JSON object with the same fields and any
-# other display field, and a flag wins over the file. Limits: short 64 characters,
-# why 80, 6 facts of 200 each, 6 proofs, each a label of 60 and the absolute path
-# of an existing file; rank 1, 2 or 3. The form is decision (default), work or
-# compare; `returned` means decision with back; settled, words, live and you are
-# refused until the card guide (F11) exists. --old marks a card that may be out of
-# date and needs --checked. Code fills `since` (the date the first gate was held,
-# unless --since), `checked_at` (--checked) and `covers` (every gated and --also
-# task); the file may not hold covers, checked_at, changed, talk, message.draft,
-# or a value or at in earlier. Other fields of the file are passed on unchecked.
+# the record has none. --card-file is one JSON object with the same fields, and a
+# flag wins over the file. --form names the kind: decision (the default), compare,
+# work, settled, words, live or you; `returned` means decision with back.
+# `template <kind>` prints the card line and the fields of a kind, each limit in
+# the place of its value, and bin/fm-captain-ask.jq holds the one map of the
+# fields, their limits (code points) and what each kind must have. `open` refuses
+# a field it does not know, a value outside its shape, an unfilled `<...>` blank
+# and a card that lacks what its kind needs, naming the fix and the guide
+# (`guide` prints .agents/skills/card-guide/SKILL.md); it never refuses wording.
+# Code fills `since` (the date the first gate was held, unless --since),
+# `checked_at` (--checked), `covers` (every gated and --also task) and the
+# `value` and `at` of `earlier`; the file may not hold those, changed, talk or
+# message.draft. --old marks a card that may be out of date and needs --checked.
+# --dry-run runs every check, writes nothing and prints the card as text, which
+# `show <id> --card` also prints; its last line says what an answer does.
+#
+# KINDS. `settled` closes calls that look done (`close it`, `still-open`),
+# `words` approves a message, `live` a change to a live system (`drop it` only:
+# the go is typed in the worker's tab), and `you` is something only the captain
+# can do (`done`, `I am stuck`). Code writes those choices, so the card lines are
+# `KEY | question`, every key needs --gate and --go is refused; `done` on a piece
+# of work is also its go. A choice that waits (still-open, drop it, done, I am
+# stuck, save as a draft, send it for me) is recorded and leaves its gate held for
+# the leader; `close` is refused on I am stuck. Words that are no choice of such
+# a card wait too, and a typed reply may spell a fixed choice in any case. No
+# other kind takes a fixed choice, and no card recommends later or still-open.
+# settled and words take questions only, a decision never takes a piece of work,
+# and `words` cannot be opened yet (--dry-run draws it).
+#
+# PICTURES. drawing.path and a choice's picture must be a regular PNG or JPEG
+# file of at most 5 MB, 20 MB for a card; `open` copies them to
+# ask-records/<id>.files/ and the record names the copy.
+#
+# EARLIER ANSWERS. `before <task>` prints what the captain answered on the same
+# work (the task, the ids its text names, its prefix parent and their origins),
+# newest first, then the calls there that were answered without a card. An
+# `earlier` entry names ask, key, fit (keeps|changes) and words. `open` refuses a
+# question whose words were answered on that work in the last 30 days, unless
+# --again KEY=<reason> says why, which it records in `earlier`; an answer taken
+# back with `bring-back` does not count, one ended with `close --no-start` does.
+# Other answers on the work that the card does not name are listed on stderr.
+# `later` is no answer.
+#
 # A record with a card also gets these: every gated question that has choices and
 # no `later` gains `later -- Not now`; a question takes at most 7 choices besides
 # `later`; no choice may hold `KEY=`, which no reply could carry; a choice that
@@ -346,6 +384,9 @@ split_spec() {  # <option> <spec>; sets SPEC_KEY and SPEC_VALUE
   SPEC_VALUE=${2#*=}
 }
 
+# A refusal of a card's content names where the rules are.
+die_card() { die "$* Guide: fm-captain-ask.sh guide"; }
+
 # The display object of the record, or nothing when no card option was given.
 build_card() {  # <card-file|""> <checked 0|1> <now>
   local file=$1 checked=$2 now=$3 parsed err path
@@ -359,7 +400,7 @@ build_card() {  # <card-file|""> <checked 0|1> <now>
       || die "could not read the card options"
   fi
   err=$(printf '%s' "$parsed" | jq -r '.error // empty')
-  [ -z "$err" ] || die "$err"
+  [ -z "$err" ] || die_card "$err."
   while IFS= read -r path; do
     [ -z "$path" ] || [ -f "$path" ] || die "proof file does not exist: $path"
   done <<EOF
@@ -373,9 +414,104 @@ EOF
   printf '%s' "$parsed" | jq -c '.card'
 }
 
+# The pictures a card names, one path per line, each once.
+card_pictures() {  # <card>
+  printf '%s' "$1" | jq -r '[(.drawing | select(.type == "picture") | .path), (.q[]?.choices[]?.picture // empty)]
+    | reduce .[] as $p ([]; if index([$p]) then . else . + [$p] end) | .[]'
+}
+
+# png or jpg for a picture that may be kept, else a refusal.
+picture_type() {  # <path>
+  local size
+  [ -f "$1" ] && [ ! -L "$1" ] || die_card "picture $1 is not a regular file."
+  [ -r "$1" ] || die_card "picture $1 cannot be read."
+  size=$(wc -c < "$1" | tr -d ' ') || die_card "picture $1 cannot be read."
+  [ "$size" -le 5242880 ] || die_card "picture $1 is larger than 5 MB."
+  case "$(head -c 8 "$1" | od -An -tx1 | tr -d ' \n')" in
+    89504e470d0a1a0a) printf 'png' ;;
+    ffd8ff*) printf 'jpg' ;;
+    *) die_card "picture $1 is neither a PNG nor a JPEG." ;;
+  esac
+}
+
+check_pictures() {  # <card>
+  local path total=0
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    picture_type "$path" >/dev/null
+    total=$((total + $(wc -c < "$path" | tr -d ' ')))
+  done <<EOF
+$(card_pictures "$1")
+EOF
+  [ "$total" -le 20971520 ] || die_card "the pictures of one card take at most 20 MB."
+}
+
+# Copy the pictures beside the record, because a picture often lies in a
+# temporary folder, and point the card at the copies. Sets CARD.
+keep_pictures() {  # <card> <folder> [plan: only point at them, copy nothing]
+  local folder=$2 mode=${3:-} path ext n=0
+  CARD=$1
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    n=$((n + 1))
+    ext=$(picture_type "$path") || return 1
+    [ "$mode" = plan ] || { cp -- "$path" "$folder/$n.$ext" && chmod 0600 "$folder/$n.$ext"; } || return 1
+    CARD=$(printf '%s' "$CARD" | jq -c --arg old "$path" --arg new "$folder/$n.$ext" '
+      reduce paths(. == $old) as $p (.;
+        if $p[-1] == "picture" or ($p[0] == "drawing" and $p[-1] == "path") then setpath($p; $new) else . end)') \
+      || return 1
+  done <<EOF
+$(card_pictures "$1")
+EOF
+}
+
+drop_pictures() {  # <folder>
+  local file
+  for file in "$1"/*; do
+    [ ! -f "$file" ] || command rm -f -- "$file"
+  done
+  rmdir -- "$1" 2>/dev/null || true
+}
+
+# The ids on the same work as the given tasks, as a JSON array.
+work_family() {  # <rows-json> <task>...
+  local rows=$1 task text found all=''
+  shift
+  for task in "$@"; do
+    [ -n "$task" ] || continue
+    text=$(printf '%s' "$rows" | jq -r --arg t "$task" \
+      '[.[] | select(.id == $t) | .title, .reason, .body | select(. != null)] | join("\n")') || return 1
+    found=$(fm_calls_family "$rows" "$task" "$text") || return 1
+    all="$all$(printf '%s' "$found" | jq -r '.[]')"$'\n'
+  done
+  printf '%s' "$all" | jq -R -s -c 'split("\n") | map(select(. != "")) | unique'
+}
+
+# The record of the open under way, from the variables cmd_open holds.
+assemble_record() {
+  jq -n -c --arg schema "$FM_ASK_SCHEMA" --arg id "$id" --arg at "$now" \
+    --argjson home "$home_json" --argjson writer "$writer" --arg title "$title" --arg kind "$kind" \
+    --argjson cards "$cards" --argjson revises "$revises" --argjson expires "$expires_at" \
+    --argjson origin "$origin" --argjson card "${CARD:-null}" \
+    '{schema: $schema, id: $id, created_at: $at, home: $home, writer: $writer, title: $title,
+      kind: $kind, cards: $cards, revises: $revises, expires_at: $expires}
+     + (if $card != null then {card: $card} else {} end)
+     + (if ($origin | length) > 0 then {origin: $origin} else {} end)'
+}
+
+# Refuse a record past its limit, leaving no copied picture behind.
+record_fits() {  # <record> <limit> <card|""> [<folder>]
+  [ "$(printf '%s\n' "$1" | wc -c | tr -d ' ')" -gt "$2" ] || return 0
+  [ -z "${4:-}" ] || drop_pictures "$4"
+  [ -n "$3" ] || die "the record is larger than 16 KB"
+  die_card "the record is larger than 32 KB; its largest parts are $(printf '%s' "$1" \
+    | jq -r --arg mode largest -f "$JQ_PROG")."
+}
+
 cmd_open() {
   local title='' kind=decision expires='' origin_task='' origin_report=''
   local gate_specs='' also_specs='' go_specs='' revise_specs='' card_file='' checked=0 spec key task
+  local dry_run=0 again='[]'
   # shellcheck disable=SC2016 # `$v` in a card_flag filter is jq's.
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -406,6 +542,14 @@ cmd_open() {
       --since) [ "$#" -ge 2 ] || usage; card_flag '.since = $v' "$2"; shift ;;
       --checked) checked=1 ;;
       --card-file) [ "$#" -ge 2 ] || usage; card_file=$2; shift ;;
+      --dry-run) dry_run=1 ;;
+      --again)
+        [ "$#" -ge 2 ] || usage
+        split_spec --again "$2"
+        again=$(printf '%s' "$again" | jq -c --arg k "$SPEC_KEY" --arg r "$SPEC_VALUE" '. + [{key: $k, reason: $r}]') \
+          || die "could not read --again"
+        shift
+        ;;
       *) usage ;;
     esac
     shift
@@ -419,7 +563,7 @@ cmd_open() {
   # 1. Caller role.
   local role=leader captain_driven=false
   if [ "$ASK_WORKER" = 1 ]; then
-    require_writer "open a record"
+    [ "$dry_run" = 1 ] || require_writer "open a record"
     role=worker
     captain_driven=true
   fi
@@ -431,9 +575,25 @@ cmd_open() {
   [ -z "$err" ] || die "$err"
   cards=$(printf '%s' "$parsed" | jq -c '.cards')
 
-  local now card rows='' gates='{}' identity row mode typed computed
+  local now card rows='' gates='{}' identity row mode typed computed form=''
   now=$(fm_ask_now)
   card=$(build_card "$card_file" "$checked" "$now") || exit 1
+  if [ -n "$card" ]; then
+    form=$(printf '%s' "$card" | jq -r '.form')
+    parsed=$(printf '%s' "$cards" | jq -c --arg mode fixed --arg form "$form" -f "$JQ_PROG") \
+      || die "could not read the cards"
+    err=$(printf '%s' "$parsed" | jq -r '.error // empty')
+    [ -z "$err" ] || die_card "$err."
+    cards=$(printf '%s' "$parsed" | jq -c '.cards')
+    case "$form" in
+      settled|words|live|you)
+        [ -z "$go_specs" ] || die_card "--go is not used on a $form card: the choices of this kind are fixed."
+        ;;
+    esac
+  else
+    [ "$dry_run" = 0 ] && [ "$again" = '[]' ] \
+      || die_card "--dry-run and --again need a card: say its form too."
+  fi
   if [ -n "$gate_specs" ]; then
     rows=$(ask_rows) || die "could not read the backlog"
   fi
@@ -494,6 +654,12 @@ EOF
   cards=$(printf '%s' "$cards" | jq -c --argjson g "$gates" 'map(. + {gate: ($g[.key] // null)})')
 
   # 3. The rules of a record with a card, and the go choices.
+  # On something only the owner can do, `done` starts the work it gates.
+  if [ "$form" = you ]; then
+    cards=$(printf '%s' "$cards" | jq -c 'map(
+      if .gate != null and (.gate.mode == "release" or any(.gate.also[]?; .mode == "release"))
+      then .options |= map(if .value == "done" then . + {go: true} else . end) else . end)')
+  fi
   if [ -n "$card" ]; then
     err=$(printf '%s' "$cards" | jq -r '
       [.[] | .key as $k
@@ -525,6 +691,16 @@ EOF
   done <<EOF
 $go_specs
 EOF
+  if [ -n "$card" ]; then
+    local checked_flag=false
+    [ "$checked" = 0 ] || checked_flag=true
+    parsed=$(jq -n -c --argjson card "$card" --argjson cards "$cards" '{card: $card, cards: $cards}' \
+      | jq -c --arg mode check --argjson checked "$checked_flag" -f "$JQ_PROG") || die "could not check the card"
+    [ -n "$parsed" ] || die "could not check the card"
+    err=$(printf '%s' "$parsed" | jq -r '.error // empty')
+    [ -z "$err" ] || die_card "$err."
+    printf '%s' "$parsed" | jq -r '.warnings[] | "fm-captain-ask: warning: \(.)"' >&2
+  fi
   local work
   work=$(printf '%s' "$cards" | jq -c '
     [.[] | select(.gate != null)] | group_by(.gate.task)
@@ -533,9 +709,9 @@ EOF
            computed: any(.[]; .gate.computed == true or any(.gate.also[]?; .mode == "release")),
            go: [.[] | select(any(.options[]; .go == true)) | .key]})')
   if [ -n "$card" ]; then
-    err=$(printf '%s' "$work" | jq -r --argjson cards "$cards" '
+    err=$(printf '%s' "$work" | jq -r --argjson cards "$cards" --arg form "$form" '
       . as $sets
-      | [($sets[] | select(.work and (.go | length) == 0)
+      | [($sets[] | select(.work and (.go | length) == 0 and $form != "live")
           | "gate \(.task) holds work: say which choice starts the work: --go \(.keys[0])=<choice>"),
          ($sets[] | select(.work and (.go | length) > 1)
           | "only one question of gate \(.task) may start the work, not \(.go | join(" and "))"),
@@ -566,6 +742,33 @@ EOF
 $revise_specs
 EOF
   if [ -n "$card" ]; then
+    # What the captain answered before on this work: the answers the card names are
+    # filled in, and an answered question is not asked again without a reason.
+    local tasks family answers since epoch_now result
+    tasks=$(printf '%s' "$gates" | jq -r '[.[] | .task, (.also[]?.task)] | unique | .[]')
+    family='[]'
+    if [ -n "$tasks$origin_task${FM_TASK_ID:-}" ]; then
+      [ -n "$rows" ] || rows=$(ask_rows) || die "could not read the backlog"
+      # shellcheck disable=SC2086 # one task slug per word
+      family=$(work_family "$rows" $tasks "$origin_task" "${FM_TASK_ID:-}") || die "could not read the backlog"
+    fi
+    answers=$(printf '%s' "$existing" | jq -c --arg mode answers --argjson family "$family" -f "$JQ_PROG") \
+      || die "could not read the earlier answers"
+    epoch_now=$(fm_ask_iso_epoch "$now") || die "cannot read the current time"
+    since=$(fm_ask_epoch_iso $((epoch_now - 30 * 86400))) || die "cannot read the current time"
+    result=$(jq -n -c --slurpfile views <(printf '%s' "$existing") --slurpfile answers <(printf '%s' "$answers") \
+        --argjson card "$card" --argjson cards "$cards" \
+        '{views: $views[0], answers: $answers[0], card: $card, cards: $cards}' \
+      | jq -c --arg mode earlier --arg since "$since" --argjson again "$again" -f "$JQ_PROG") \
+      || die "could not read the earlier answers"
+    err=$(printf '%s' "$result" | jq -r '.error // empty')
+    [ -z "$err" ] || die_card "$err."
+    card=$(printf '%s' "$card" | jq -c --argjson r "$result" \
+      'if ($r.earlier | length) > 0 then .earlier = $r.earlier else . end')
+    printf '%s' "$result" | jq -r '
+      (.unused[] | "fm-captain-ask: warning: --again \(.) changes nothing: no answered question has those words"),
+      (.others[] | "fm-captain-ask: also answered on this work: \(.)")' >&2
+
     # A gate this record asks about again, on which an older record has an answer
     # waiting or a question the call no longer asks, is replaced with all its
     # questions, so no half of the old card is left. Its talk goes on.
@@ -620,10 +823,13 @@ EOF
            | if $day then .since = $day else . end
          end)
       | ([$gates[] | .task, (.also[]?.task)] | reduce .[] as $t ([]; if index([$t]) then . else . + [$t] end)) as $covers
-      | if ($covers | length) > 0 then .covers = $covers else . end')
+      | if ($covers | length) > 0 then .covers = $covers else . end') || die "could not check the card"
   fi
 
-  # 5. Expiry, assemble, size.
+  [ -z "$card" ] || check_pictures "$card"
+
+  # 5. Expiry, assemble, size. A dry run stops after the size check.
+  [ "$dry_run" = 1 ] || [ "$form" != words ] || die_card "a words card needs the steps of a message, F12."
   local expires_at=null epoch days
   if [ -n "$expires" ]; then
     case "$expires" in
@@ -646,13 +852,28 @@ EOF
   [ -n "$harness" ] || { [ -z "${CLAUDE_CODE_SESSION_ID:-}" ] || harness=claude; }
   pane=${HERDR_PANE_ID:-}
   writer=$(jq -n -c --arg s "$session" --arg h "$harness" --arg p "$pane" --arg t "${FM_TASK_ID:-}" \
-    --arg r "$role" --argjson d "$captain_driven" \
+    --arg r "${role:-leader}" --argjson d "${captain_driven:-false}" \
     '{session_id: $s, harness: $h, role: $r, captain_driven: $d}
      + (if $p == "" then {} else {pane: $p} end) + (if $t == "" then {} else {task_id: $t} end)')
   origin=$(jq -n -c --arg t "$origin_task" --arg r "$origin_report" \
     '(if $t == "" then {} else {task: $t} end) + (if $r == "" then {} else {report: $r} end)')
 
-  local attempt=0 hex file created=0
+  local attempt=0 hex file created=0 folder='' pictures='' limit=16384
+  [ -z "$card" ] || { limit=32768; pictures=$(card_pictures "$card"); }
+  CARD=$card
+  if [ "$dry_run" = 1 ]; then
+    # Sized as `open` would write it, with the pictures at their copied paths.
+    id="ask-$(printf '%s' "$now" | tr -d ':-')-0000"
+    [ -z "$pictures" ] || keep_pictures "$card" "$ASK_DIR/$id.files" plan || die "could not read the pictures of the card"
+    record=$(assemble_record) || die "could not build the record"
+    record_fits "$record" "$limit" "$card"
+    jq -n -c --arg title "$title" --argjson cards "$cards" --argjson card "$card" \
+      '{title: $title, cards: $cards, card: $card}' \
+      | jq -r --arg mode render -f "$JQ_PROG" || die "could not draw the card"
+    [ "$form" != words ] \
+      || printf 'fm-captain-ask: a words card cannot be opened yet: it needs the steps of a message, F12\n' >&2
+    return 0
+  fi
   umask 077
   mkdir -p "$ASK_DIR" || die "cannot create $ASK_DIR"
   chmod 0700 "$ASK_DIR" 2>/dev/null || true
@@ -660,20 +881,20 @@ EOF
     attempt=$((attempt + 1))
     hex=$(printf '%02x%02x' $((RANDOM % 256)) $((RANDOM % 256)))
     id="ask-$(printf '%s' "$now" | tr -d ':-')-$hex"
-    record=$(jq -n -c --arg schema "$FM_ASK_SCHEMA" --arg id "$id" --arg at "$now" \
-      --argjson home "$home_json" --argjson writer "$writer" --arg title "$title" --arg kind "$kind" \
-      --argjson cards "$cards" --argjson revises "$revises" --argjson expires "$expires_at" \
-      --argjson origin "$origin" --argjson card "${card:-null}" \
-      '{schema: $schema, id: $id, created_at: $at, home: $home, writer: $writer, title: $title,
-        kind: $kind, cards: $cards, revises: $revises, expires_at: $expires}
-       + (if $card != null then {card: $card} else {} end)
-       + (if ($origin | length) > 0 then {origin: $origin} else {} end)') || die "could not build the record"
-    [ "$(printf '%s\n' "$record" | wc -c | tr -d ' ')" -le 16384 ] || die "the record is larger than 16 KB"
+    if [ -n "$pictures" ]; then
+      [ ! -e "$(record_file "$id")" ] || continue
+      folder="$ASK_DIR/$id.files"
+      mkdir "$folder" 2>/dev/null || continue
+      keep_pictures "$card" "$folder" || { drop_pictures "$folder"; die "could not keep the pictures of the card"; }
+    fi
+    record=$(assemble_record) || { [ -z "$folder" ] || drop_pictures "$folder"; die "could not build the record"; }
+    record_fits "$record" "$limit" "$card" "$folder"
     file=$(record_file "$id")
     if ( set -o noclobber; printf '%s\n' "$record" > "$file" ) 2>/dev/null; then
       created=1
       break
     fi
+    [ -z "$folder" ] || drop_pictures "$folder"
   done
   [ "$created" = 1 ] || die "could not create a record in $ASK_DIR"
 
@@ -841,7 +1062,13 @@ cmd_answered() {
   derived=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
   matches=$(printf '%s' "$derived" | jq -c --argjson p "$pairs" --arg only "$only" '
     [.[] | select($only == "" or .id == $only)] as $recs
-    | $p.pairs | map(. as $pair | $pair + {hits: [$recs[] | . as $r | $r.cards[]? | select(.key == $pair.key and .matchable) | $r.id]})')
+    | $p.pairs | map(. as $pair
+      | [$recs[] | . as $r | $r.cards[]? | select(.key == $pair.key and .matchable) | . + {ask: $r.id}] as $hit
+      | ($pair.value | sub("[.!]+$"; "") | ascii_downcase) as $low
+      | $pair + {hits: [$hit[].ask]}
+      + (if ($hit | length) == 1 and $hit[0].spelled == true
+         then {value: ([$hit[0].options[].value | select(ascii_downcase == $low)] | .[0] // $pair.value)}
+         else {} end))')
   local ambiguous
   ambiguous=$(printf '%s' "$matches" | jq -r '[.[] | select(.hits | length > 1) | "\(.key) in \(.hits | join(" and "))"] | join(", ")')
   [ -z "$ambiguous" ] || die "key matches cards in two records ($ambiguous); name the record: fm-captain-ask.sh answered <ask-id>"
@@ -941,6 +1168,9 @@ cmd_close() {
   gate_of "$id" "$ARG_TASK"
   rows=$(ask_rows) || die "could not read the backlog"
   gate=$(gate_view "$GATE_VIEW" "$GATE_TASK" "$rows" false) || die "could not read gate $GATE_TASK of $id"
+  ! printf '%s' "$GATE_VIEW" | jq -e --arg t "$GATE_TASK" \
+    '.card.form == "you" and any(.cards[]; .gate != null and .gate.task == $t and .value == "I am stuck")' >/dev/null \
+    || die "the captain is stuck on gate $GATE_TASK: help, then open the next version of the card"
   [ "$(printf '%s' "$gate" | jq '.missing | length')" -eq 0 ] \
     || die "gate $GATE_TASK still waits for an answer on $(printf '%s' "$gate" | jq -r '.missing | join(",")')"
   [ "$(printf '%s' "$gate" | jq '.unsettled | length')" -eq 0 ] \
@@ -1156,6 +1386,66 @@ cmd_withdraw() {
   printf 'fm-captain-ask: withdrew %s\n' "$id"
 }
 
+# --- guide, template, before --------------------------------------------------
+cmd_guide() {
+  [ "$#" -eq 0 ] || usage
+  local file="$SCRIPT_DIR/../.agents/skills/card-guide/SKILL.md"
+  [ -f "$file" ] || die "the card guide is missing: $file"
+  awk 'NR == 1 && $0 == "---" { front = 1; next } front { if ($0 == "---") front = 0; next }
+       !started && $0 == "" { next } { started = 1; print }' "$file"
+}
+
+cmd_template() {
+  [ "$#" -eq 1 ] || usage
+  case "$1" in
+    decision|compare|work|settled|words|live|you) ;;
+    *) die "template takes decision, compare, work, settled, words, live or you" ;;
+  esac
+  jq -r -n --arg mode template --arg form "$1" -f "$JQ_PROG"
+}
+
+# The captain's earlier answers on the work of one task, then the calls on it that
+# were answered without a card.
+cmd_before() {
+  local task=${1:-} json=0 rows family views answers id words plain='[]'
+  [ -n "$task" ] || usage
+  case "${2:-}" in
+    '') [ "$#" -eq 1 ] || usage ;;
+    --json) [ "$#" -eq 2 ] || usage; json=1 ;;
+    *) usage ;;
+  esac
+  require_task_slug "$task" before
+  rows=$(ask_rows) || die "could not read the backlog"
+  family=$(work_family "$rows" "$task") || die "could not read the backlog"
+  views=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
+  answers=$(printf '%s' "$views" | jq -c --arg mode answers --argjson family "$family" -f "$JQ_PROG") \
+    || die "could not read the earlier answers"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    words=$(hold_in_home resolution "$id" </dev/null 2>/dev/null) || continue
+    words=$(printf '%s\n' "$words" | sed '/^Resolution recorded by fm-captain-hold\./,$d' \
+      | jq -R -s -r 'gsub("\\s+"; " ") | sub(" $"; "") | if length > 200 then .[0:200] + "..." else . end')
+    plain=$(printf '%s' "$plain" | jq -c --arg t "$id" --arg w "$words" '. + [{task: $t, words: $w}]')
+    [ "$(printf '%s' "$plain" | jq 'length')" -lt 5 ] || break
+  done <<EOF
+$(printf '%s' "$rows" | jq -r --argjson family "$family" --slurpfile views <(printf '%s' "$views") '
+    ([$views[0][] | .cards[]? | select(.value != null and .value != "later")
+      | .gate | select(. != null) | .task, (.also[]?.task)]) as $carded
+    | .[] | .id as $id
+    | select(any($family[]; . == $id) and (any($carded[]; . == $id) | not)
+             and (.cut or ((.body // "") | contains("Resolution recorded by fm-captain-hold."))))
+    | $id')
+EOF
+  if [ "$json" = 1 ]; then
+    printf '%s' "$answers" | jq -c --argjson plain "$plain" '{answers: .[0:10], resolutions: $plain}'
+  else
+    printf '%s' "$answers" | jq -r --arg mode before -f "$JQ_PROG"
+    printf '%s' "$plain" | jq -r '.[] | "no card \(.task): \(.words)"'
+    [ "$(printf '%s' "$answers" | jq 'length')$(printf '%s' "$plain" | jq 'length')" != 00 ] \
+      || printf 'fm-captain-ask: nothing answered yet on the work of %s\n' "$task" >&2
+  fi
+}
+
 # --- show --------------------------------------------------------------------
 cmd_show() {
   local id=${1:-} fmt=text view
@@ -1165,6 +1455,7 @@ cmd_show() {
     case "$1" in
       --json) fmt=json ;;
       --markdown) fmt=markdown ;;
+      --card) fmt=card ;;
       *) usage ;;
     esac
     shift
@@ -1174,6 +1465,11 @@ cmd_show() {
   [ -n "$view" ] || die "no record $id in this home"
   case "$fmt" in
     json) printf '%s\n' "$view" ;;
+    card)
+      [ "$(printf '%s' "$view" | jq '.card != null')" = true ] || die "$id has no card"
+      printf '%s' "$view" | jq -r --arg mode render -f "$JQ_PROG" 2>/dev/null \
+        || die "$id holds card fields in another shape; read it with --json"
+      ;;
     markdown)
       printf '| Key | Decision | Choices | Recommended | Why |\n| --- | --- | --- | --- | --- |\n'
       printf '%s' "$view" | jq -r '
@@ -1281,5 +1577,8 @@ case "$CMD" in
   show) cmd_show "$@" ;;
   list) cmd_list "$@" ;;
   check) cmd_check "$@" ;;
+  guide) cmd_guide "$@" ;;
+  template) cmd_template "$@" ;;
+  before) cmd_before "$@" ;;
   *) usage ;;
 esac

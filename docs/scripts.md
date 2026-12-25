@@ -49,7 +49,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-captain-hold.sh`     | Hold tasks for the captain, record the captain's answers, gate investigation completion, settle declared holds from forge PR evidence, and report record divergence between the status log and the backlog |
 | `fm-reply-mark.sh`       | Append one reply mark (in, out or clear, never reply text) to a task's own `data/<task-id>/reply-marks.jsonl` ([contract](configuration.md#reply-marks)) |
 | `fm-task-created-lib.sh` | Single owner of a new backlog task's UTC `Created:` body line and its reader ([contract](configuration.md#task-creation-time)) |
-| `fm-captain-ask.sh`      | Write typed records for keyed asks to the captain, record the keyed reply, close or release each gate, and list the held calls with no card ([overview](captain-asks.md)) |
+| `fm-captain-ask.sh`      | Write typed records for keyed asks to the captain, record the keyed reply, close or release each gate, list the held calls with no card, and hold each card to what its kind needs ([overview](captain-asks.md)) |
 | `fm-captain-ask-lib.sh`  | Storage and derived-state primitives shared by the typed-ask commands, with `fm-captain-ask.jq` holding the card, reply and state programs |
 | `fm-call-cards.sh`       | Say how many held calls to prepare cards for today, and gather what a leader needs to write each one, read only, with `fm-call-cards.jq` holding the counting, ordering and wording ([overview](captain-asks.md#old-calls)) |
 | `fm-captain-calls-lib.sh` | Read every row of a home's backlog, marking the calls held for the captain, and name the calls that may belong to a task, with `fm-captain-calls.jq` holding the row and matching programs |
