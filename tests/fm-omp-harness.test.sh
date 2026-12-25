@@ -754,7 +754,7 @@ const marker = readFileSync(`${process.env.FM_HOME}/state/.omp-watch-extension-l
 if (marker[1] !== String(process.pid)) throw new Error("loaded marker must record the session pid");
 const again = await tool.execute();
 if (!/^watcher: unchanged - omp extension already owns an arm child/.test(again.content[0].text)) throw new Error(`redundant arm was not an ownership no-op: ${again.content[0].text}`);
-// The wake is pushed from the arm child's own stdout/close handlers, never on a
+// The wake is pushed from the stdout/close handlers of the arm child, never on a
 // timer, so poll for it and stop as soon as it lands instead of paying a flat
 // settle. The 2.5s cap is the old fixed wait, kept as the slow-machine bound;
 // the short settle after it still proves a SECOND wake does not follow.
@@ -844,7 +844,7 @@ if (hosts.length !== 2) throw new Error(`expected the host and one successor hos
 if (!hosts.every((row) => / args=park --restart primary=omp /.test(row))) throw new Error(`the host must run as 'park --restart' with the omp pin: ${hosts.join(" | ")}`);
 if (!/predecessor=[0-9]+$/.test(hosts[1])) throw new Error(`the successor host did not receive the closed host as its predecessor: ${hosts[1]}`);
 if (!rows.includes(`confirmed generation=gen-2 watcher=${hosts[1].replace(/^host=([0-9]+).*/, "$1")}`)) {
-  throw new Error(`the handling handoff was not confirmed against the successor host's cycle: ${rows.join(" | ")}`);
+  throw new Error(`the handling handoff was not confirmed against the cycle of the successor host: ${rows.join(" | ")}`);
 }
 if (sent.length !== 1) throw new Error(`expected one follow-up wake, saw ${sent.length}: ${JSON.stringify(sent)}`);
 for (const needle of [

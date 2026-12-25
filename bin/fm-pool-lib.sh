@@ -261,7 +261,7 @@ fm_pool_recordless_verdict() {  # <slot> <path> <status> <task> <processes>
       ;;
   esac
   if ! dirty=$(git -C "$path" status --porcelain --untracked-files=all 2>/dev/null) \
-    || ! unpushed=$(git -C "$path" log --oneline HEAD --not --remotes -- 2>/dev/null); then
+    || ! unpushed=$(git -C "$path" log --oneline HEAD --not --exclude='no-mistakes/*' --remotes -- 2>/dev/null); then
     fm_pool_emit "$slot" held "$task" "the task has no record here and the copy cannot be inspected"
   elif [ -n "$dirty" ]; then
     fm_pool_emit "$slot" held "$task" "the task has no record here and the copy has uncommitted changes"

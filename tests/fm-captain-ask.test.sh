@@ -95,9 +95,9 @@ test_open_writes_a_record_and_prints_the_linkage_line() {
   id=$(id_of "$out")
   assert_present "$(record_of "$home" "$id")" "the record file exists"
   assert_present "$home/state/ask-records/$id.events" "the events file exists"
-  mode=$(stat -f '%Lp' "$home/state/ask-records" 2>/dev/null || stat -c '%a' "$home/state/ask-records")
+  mode=$(stat -c '%a' "$home/state/ask-records" 2>/dev/null || stat -f '%Lp' "$home/state/ask-records")
   assert_equals 700 "$mode" "the records directory is private"
-  mode=$(stat -f '%Lp' "$(record_of "$home" "$id")" 2>/dev/null || stat -c '%a' "$(record_of "$home" "$id")")
+  mode=$(stat -c '%a' "$(record_of "$home" "$id")" 2>/dev/null || stat -f '%Lp' "$(record_of "$home" "$id")")
   assert_equals 600 "$mode" "the record file is private"
   jq -e --arg id "$id" '.schema == "fm-ask.v1" and .id == $id and .kind == "decision" and (.cards | length) == 3
     and .cards[0].key == "Z1" and .cards[0].recommended == "record-owns-cards"
