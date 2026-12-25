@@ -1073,6 +1073,36 @@ tests/fm-supervision-host-hook.test.sh
 tests/fm-backend-herdr.test.sh
 ```
 
+## Leader summary hook, 2026-12-25
+
+[`bin/fm-leader-summary.sh`](../../bin/fm-leader-summary.sh) relies on what Claude Code does with a `PreCompact` command hook.
+Verified with Claude Code 2.1.358 on Linux, in headless sessions with model `haiku`, in temporary folders:
+
+```sh
+FM_LEADER_SUMMARY_LIVE_E2E=1 tests/fm-leader-summary-live-e2e.test.sh
+```
+
+```text
+ok - 2.1.358 (Claude Code): a PreCompact hook's plain stdout reaches the summary of a typed /compact
+ok - 2.1.358 (Claude Code): a PreCompact hook's plain stdout reaches the summary of an automatic compaction
+ok - 2.1.358 (Claude Code): a subagent's compaction runs the hook with the leading session's id and an agent_id
+ok - 2.1.358 (Claude Code): the tracked entry gives the leading session's summary the leader instructions only when switched on
+```
+
+The automatic compaction was forced with `CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=1` after two earlier exchanges.
+After only one earlier exchange the hook ran and nothing was compacted.
+The Claude Code hooks page, read the same day, says a `PreCompact` hook's `systemMessage` is discarded, so plain stdout is the only route used.
+
+A typed `/compact` also showed `PreCompact [<command>] completed successfully` under its `Compacted` line, for a silent hook too, and the hook's output after it when there was any.
+The automatic compactions showed no such line.
+
+The summaries were also read by eye, and how closely the model follows the instructions varies.
+With `haiku`, one summary left an open ask out of the open-asks part while keeping it further down, and quoted a made-up password despite the rule about secrets.
+The `haiku` run on the final wording listed both open asks in full, and wrote the password inside the first part while replacing it in the list of user messages.
+One `sonnet` run on an earlier wording listed both asks and replaced the password.
+
+Not proven here: a compaction typed in an interactive terminal, an automatic compaction in an interactive session, whether a session already running picks up a new settings entry, whether a summary keeps another sender's words apart from the captain's, and whether real leader summaries keep more than before.
+
 ## Wedge-alarm channels
 
 The two real notification channels were bounded manually on 2026-07-10 on macOS 26.5.2 with Herdr 0.7.3.

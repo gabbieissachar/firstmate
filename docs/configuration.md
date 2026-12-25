@@ -11,7 +11,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Task windows and worker tools | [Runtime backend](#runtime-backend-configbackend--fm_backend) and [harness support](#harness-support) |
 | Worker permissions, accounts, or environment | [Codex approval review](#codex-automatic-approval-review), [Claude permission mode](#claude-permission-mode-configclaude-permission-mode), [Codex permission mode](#codex-permission-mode-configcodex-permission-mode), [persistent managed-policy failover](#persistent-managed-policy-failover), [worker account pin](#worker-account-pin-configclaude-account-configpi-account), [several Claude accounts](#several-claude-accounts-configclaude-accounts), [several Codex accounts](#several-codex-accounts-configcodex-accounts), [worker name prefix](#worker-name-prefix-configworker-name-prefix), [worker tool exclusions](#worker-tool-exclusions-configcrew-exclude-tools), [worker launch environment](#worker-launch-environment-configlaunch-env-allowlist), and its [Orca environment source](#orca-environment-source-configlaunch-env-tmux-session) |
 | Launching a primary session or using a built-in skill | [Requirements](#requirements) and [built-in skills](#built-in-skills) |
-| Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), [startup memory budget](#startup-memory-budget-configstartup-memory-budget), and [stow guard](#stow-guard-configstow-guard) |
+| Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), [startup memory budget](#startup-memory-budget-configstartup-memory-budget), [stow guard](#stow-guard-configstow-guard), and [leader summary](#leader-summary-configleader-summary) |
 | Crews the captain works with directly | [Captain-driven crews](#captain-driven-crews-driver-in-the-task-record) |
 | Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [review-only posture](#review-only-posture-configreview-only), [parked-wait wake gate](#parked-wait-wake-gate-configparked-wake-gate-off), [Codex native Stop park](#codex-native-stop-park-configcodex-stop-park), [away standing-order dispatch](#away-standing-order-dispatch-configaway-standing-dispatch), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), [freshness gate](#freshness-gate-configfm-ask-freshness), and [Calm preference](#calm-preference-configcalm) |
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) and [context rollover](#context-rollover-configrollover-live-configrollover-crew-live-configrollover-off-configrollover) |
@@ -595,6 +595,26 @@ A compacted primary still picks up pending wakes and decisions from disk, becaus
 
 This feature does not set `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` or any other autocompact setting.
 `bin/fm-warm-compact-lib.sh` owns the guards, with coverage in [`tests/fm-warm-compact.test.sh`](../tests/fm-warm-compact.test.sh) and the opt-in live guard [`tests/fm-warm-compact-herdr-live-e2e.test.sh`](../tests/fm-warm-compact-herdr-live-e2e.test.sh).
+
+## Leader summary (config/leader-summary)
+
+Create the home-local `config/leader-summary` file to give the session that leads a home extra instructions for the summary Claude Code writes when it compacts that session.
+Claude Code's own instructions are built for coding work, while a leader also holds open asks, promises and decisions that are in no file yet.
+
+The feature is off when the file is absent, and the file's content is not read.
+The file is local to each home and is not inherited.
+Remove it to turn the instructions off from the next compaction.
+Without the file the compaction and its summary are unchanged, but the hook is still registered: after a typed `/compact`, Claude Code shows one line naming it and keeps that line in the conversation, in every Claude session opened in a Firstmate checkout, task workers included.
+In the leading session of a home that switched it on, the whole instruction text follows that line, on screen and in the conversation.
+
+The tracked `PreCompact` hook in `.claude/settings.json` runs `bin/fm-leader-summary.sh` for a typed and for an automatic compaction.
+It acts only for the session that leads the home, so a task worker, a second session in the same home, a subagent of the leader, Cursor and Grok keep the summary they had.
+The instructions ask for the open asks of the captain, and of a parent leader, in their exact words, promises and waiting steps, decisions not yet written down, open tasks and unanswered questions, exact names and the next step, ahead of Claude's usual sections, which stay.
+They are a request to the model, not a filter: the line that keeps secrets out of a summary does not guarantee that none appears there.
+If you switch it on for a session that was already running when the hook arrived, check that its next summary carries the extra parts, and restart that session when it does not.
+
+The script header owns the exact conditions, and the instruction text lives in the script.
+Coverage is in [`tests/fm-leader-summary.test.sh`](../tests/fm-leader-summary.test.sh) and the opt-in live guard [`tests/fm-leader-summary-live-e2e.test.sh`](../tests/fm-leader-summary-live-e2e.test.sh).
 
 ## Freshness gate (config/fm-ask-freshness)
 

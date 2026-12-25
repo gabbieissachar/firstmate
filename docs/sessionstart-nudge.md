@@ -399,7 +399,7 @@ Delivering one needs its own design and is deliberately deferred to a follow-up.
 A Cursor primary does not re-emit its digest after a compaction.
 
 Cursor's compaction surface is uncovered in the same sense as compaction in [Codex's interactive TUI](#codex-interactive-tui).
-Firstmate registers nothing for `preCompact`.
+`.cursor/hooks.json` registers nothing for `preCompact`, and the one tracked Claude `PreCompact` entry stands down on a Cursor payload.
 So a compacted Cursor session keeps whatever context survived rather than receiving a fresh digest.
 
 ## Regression coverage
