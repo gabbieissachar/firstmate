@@ -336,7 +336,7 @@ read_answer() {  # <id> <held-stamp> <needs>
   ANSWER=$(printf '%s' "$view" | jq -c --slurpfile gate <(printf '%s' "$gate") --arg record "$record" \
     --arg task "$gate_task" --arg at "$(printf '%s' "$found" | jq -r '.at // ""')" '
     $gate[0] as $gate
-    | {record: $record, gate: $task, form: (.card.form // null), at: (if $at == "" then null else $at end),
+    | {record: $record, gate: $task, form: ((.card | objects | .form | strings) // null), at: (if $at == "" then null else $at end),
      work: any($gate.tasks[]; .now == "release"), go: $gate.go, go_missed: $gate.go_missed,
      reworded: $gate.reworded,
      cards: [.cards[] | select(.gate != null and .gate.task == $task) | . as $c

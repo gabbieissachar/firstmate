@@ -515,6 +515,28 @@ test_a_call_held_without_a_stamp_comes_back_once() {
   pass "a call held without a stamp is listed, carded once, answered and skipped like any other"
 }
 
+# A record whose card is not an object stops no fm-captain-ask.sh command, so it
+# must not stop the day's number either.
+test_a_card_of_the_wrong_shape_stops_neither_command() {
+  local home json record shape n=0
+  for shape in '.card = "text"' '.card = ["a"]'; do
+    n=$((n + 1))
+    home=$(make_home "shape$n")
+    question "$home" carded 'which store'
+    json=$(all_calls "$home")
+    open_printed "$home" "$json" carded
+    answer "$home" "$(key_for "$home" carded)=later"
+    record=$(find "$home/state/ask-records" -name '*.json')
+    jq -c "$shape" "$record" > "$home/bad.json" || fail "jq failed"
+    cp "$home/bad.json" "$record"
+    assert_equals 'prepare 1: 1 answered one waits on your next step' "$(cards "$home" due 2>&1)" \
+      "due stopped on $shape"
+    assert_contains "$(steps "$(all_calls "$home")" carded)" "bin/fm-captain-hold.sh hold carded" \
+      "next stopped on $shape"
+  done
+  pass "due and next: a card of the wrong shape stops neither"
+}
+
 fm_test_run \
   test_a_home_with_nothing_to_prepare_is_silent \
   test_the_batch_is_the_smallest_of_three_limits \
@@ -526,4 +548,5 @@ fm_test_run \
   test_the_printed_commands_clear_the_calls_one_by_one \
   test_an_answered_call_prints_the_step_that_fits \
   test_answered_rows_come_back_on_one_settled_card \
-  test_a_call_held_without_a_stamp_comes_back_once
+  test_a_call_held_without_a_stamp_comes_back_once \
+  test_a_card_of_the_wrong_shape_stops_neither_command

@@ -27,7 +27,7 @@ def fit($bytes):
 # call that is still held as it was asked.
 def old_waiting($rows):
   (reduce ($rows[] | select(.captain)) as $r ({}; .[$r.id] = ($r.hold_set | stamp))) as $held
-  | [.[] | select((.card.old // false) == true and (.state == "open" or .state == "partial"))
+  | [.[] | select((.card | objects | .old) == true and (.state == "open" or .state == "partial"))
      | select(any(.cards[]; .state == "open" and (.gate == null or $held[.gate.task] == (.gate.identity | stamp))))]
   | length;
 
