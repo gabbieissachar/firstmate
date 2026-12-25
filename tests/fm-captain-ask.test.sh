@@ -564,6 +564,21 @@ work-a	no-card" "$out" "missing lists what came back"
   pass "bring-back: a wrong close gives the question back as a held row"
 }
 
+test_a_held_call_without_a_stamp_is_listed_once() {
+  local home out
+  home=$(make_home unstamped)
+  env_of "$home" "$ROOT/bin/fm-tasks-axi.sh" add old-call "Old call" --kind ship --repo sample >/dev/null || fail "add failed"
+  env_of "$home" "$ROOT/bin/fm-tasks-axi.sh" hold old-call --kind captain --reason "keep it or not" >/dev/null \
+    || fail "hold failed"
+  out=$(ask "$home" missing 2>"$home/count" | cut -f1,2)
+  assert_equals "old-call	no-card" "$out" "a call with no hold stamp needs a card"
+  assert_equals "fm-captain-ask: 1 listed, 0 put off, 0 skipped" "$(cat "$home/count")" "and counts as listed"
+  out=$(printf 'U1 | Keep it? | yes* | no\n' | ask "$home" open --title "Old" --short s --gate U1=old-call --go U1=yes 2>&1) \
+    || fail "open failed: $out"
+  assert_not_contains "$(ask "$home" missing 2>/dev/null)" "old-call" "once carded it is not listed again"
+  pass "missing: a held call without a hold stamp is listed until a card shows it"
+}
+
 test_missing_says_why_each_held_call_needs_a_card() {
   local home out status
   home=$(make_home missing)
@@ -1027,6 +1042,7 @@ fm_test_run \
   test_a_new_card_replaces_the_answered_older_one \
   test_close_finishes_an_answer_that_waited \
   test_bring_back_undoes_a_wrong_close \
+  test_a_held_call_without_a_stamp_is_listed_once \
   test_missing_says_why_each_held_call_needs_a_card \
   test_free_keys_and_many_records \
   test_words_beside_the_go_choice_leave_work_held \
