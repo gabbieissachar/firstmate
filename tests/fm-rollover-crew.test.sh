@@ -1299,6 +1299,8 @@ test_the_request_names_the_headings_and_how_the_note_is_asked_for() {
   assert_contains "$req" "done: <what> | evidence: <path or commit>" "a finished item is one line with its evidence"
   assert_contains "$req" "Do not write the branch head, the ahead and behind counts, task status, or steering inbox state" \
     "the request must leave the facts to code"
+  assert_contains "$req" "It also lists there the last 30 files this session used, so name a file in your note only to say why it matters." \
+    "the request must say that code lists the files used last"
   assert_contains "$req" "This is the first rollover note for this task" "with no previous note the request asks for a first one"
   assert_not_contains "$req" "keep one note current" "a first note is not an update"
   assert_not_contains "$req" "from scratch" "a first note is not the from-scratch variant"
@@ -1503,6 +1505,8 @@ test_the_successor_reads_the_wrapper_the_facts_and_the_note() {
   assert_contains "$facts" "    paused [corr=" "the facts must carry the roll's own answer as the newest line"
   assert_contains "$facts" "- steering messages not yet handled: 0. Background tasks: 2 when asked, 0 still running when it answered (they ended with the restart" \
     "the facts must carry the inbox count and the background tasks"
+  assert_contains "$facts" "- files the replaced session used last: not known (its log could not be read)." \
+    "a log path that does not exist must say the files are not known"
   # Wrapper, then facts, then the writer's note, which is carried unchanged to the end.
   want=$(cat "$note")
   [ "${facts%"$want"}" != "$facts" ] || fail "the final note does not end with the writer's note"$'\n'"$facts"
@@ -1522,6 +1526,283 @@ test_the_successor_reads_the_wrapper_the_facts_and_the_note() {
   assert_equals first "$(audit_field "$dir" note)" "the audit must say how the note was asked for"
   assert_equals - "$(audit_field "$dir" score)" "a successor with no named log has no score"
   pass "the successor's instructions get the wrapper line, the facts read at restart time, and the writer's note unchanged"
+}
+
+# A made-up Claude log, written record by record: one tool call of <tool> with
+# <input> by a session working in <cwd>.
+log_call() {  # <cwd> <tool> <input-json>
+  jq -nc --arg cwd "$1" --arg tool "$2" --argjson input "$3" \
+    '{type: "assistant", cwd: $cwd, message: {role: "assistant", content: [{type: "tool_use", id: "t", name: $tool, input: $input}]}}'
+}
+log_file() { log_call "$1" "$2" "$(jq -nc --arg p "$3" '{file_path: $p}')"; }  # <cwd> <tool> <path>
+log_bash() { log_call "$1" Bash "$(jq -nc --arg c "$2" '{command: $c}')"; }   # <cwd> <command>
+log_compaction() { printf '%s\n' '{"type":"system","subtype":"compact_boundary"}'; }
+
+# Name <log> as the worker's session log in its gauge record, roll the worker,
+# and set FINAL to its final note and BULLET to that note's "files used last"
+# line with the names under it.
+FINAL='' BULLET=''
+roll_with_log() {  # <case-dir> <log>
+  local dir=$1 id rec="$1/home/state/ctx/old-w-1.json"
+  id=$(cat "$dir/id")
+  jq -c --arg p "$2" '. + {transcript_path: $p}' "$rec" > "$dir/rec.tmp" && mv "$dir/rec.tmp" "$rec"
+  printf '%s\n' "$id" > "$dir/home/config/rollover-crew-live"
+  rollover "$dir" roll "$id" >/dev/null
+  assert_grep "outcome=restarted verify=pass" "$dir/home/state/rollover/audit.log" "the roll must restart the worker"
+  FINAL=$(find "$dir/home/data/$id/handoffs" -maxdepth 1 -name '*.final.md' | head -1)
+  [ -n "$FINAL" ] || fail "the roll wrote no final note"
+  BULLET=$(awk '/^- files the replaced session used last/ { on = 1; print; next } on && /^    / { print; next } { on = 0 }' "$FINAL")
+}
+
+test_the_facts_list_the_files_the_replaced_session_used_last() {
+  local dir id wt log out deep long wide pad f want brief
+  dir=$(new_case files-used)
+  id=$(cat "$dir/id")
+  wt="$dir/wt"
+  log="$dir/old-w-1.jsonl"
+  out="$dir/outside"
+  # Two names past 240 bytes (the second is under 240 characters), one with a
+  # line break, one with a carriage return, one with a Unicode line separator, two
+  # with invisible format characters, two with variation selectors, two that spell
+  # what the spawn's Herdr check refuses, and one that reads as the marker.
+  deep=$(printf '%0100d/%0100d' 1 2)
+  long="$deep/a-file-name-that-goes-past-the-limit-of-240-bytes.txt"
+  wide="$deep/$(printf '%020d' 0 | sed "s/0/$(printf '\303\251')/g").md"
+  mkdir -p "$wt/bin" "$wt/sub" "$wt/op" "$wt/Toy.app" "$wt/$deep" "$wt/x:" "$wt/docs" "$out/handoffs" "$out/w.inbox" "$out/operational-inbox"
+  for f in bin/before.sh bin/twice.sh bin/read.sh bin/edit.sh notes.ipynb bin/bash.sh bin/redirect.log bin/body.sh \
+    bin/side.sh sub/rel.md AGENTS.md CLAUDE.md brief.md launch-brief.md .env .env.local secrets.yml key.pem server.key \
+    task.status '<!-- fm-rollover-note:end -->.md' "$long" "$wide" $'two\n## Heading.md' $'cr\rname.md' $'ls\342\200\250name.md' $'rtl\342\200\256name.md' $'tag\363\240\201\201name.md' \
+    bin/padded.sh bin/fm-roll-facts.sh $'vs\363\240\204\200name.md' $'emoji\357\270\217name.md' bin/fm-herdr-lab.sh 'docs/herdr server restart.md' \
+    op/first.sh op/newline.sh op/tab.sh op/semi.sh op/amp.sh op/pipe.sh op/out.sh op/in.sh op/open.sh op/close.sh op/tick.sh op/tock.sh \
+    bin/between.sh bin/quoted.py bin/no-extension top.sh "bin/var\$x.sh" 'bin/st*r.sh' x:/y.sh bin/other-tool.sh; do
+    : > "$wt/$f"
+  done
+  : > "$out/kept.txt"
+  # A second code root, as FM_ROOT names it in the instructions: this tree, with
+  # its own copies of the scripts left out, so the request's paths are under the
+  # running tree only and the status command's under this root only. And a second
+  # name for the running tree's scripts.
+  mkdir -p "$dir/brief-root/bin"
+  for f in "$ROOT/.git" "$ROOT/.agents" "$ROOT"/*; do [ "${f##*/}" = bin ] || ln -s "$f" "$dir/brief-root/"; done
+  for f in "$ROOT"/bin/*; do
+    case "${f##*/}" in
+      fm-roll-facts.sh|fm-roll-finish.sh|fm-fleet-ledger.sh|fm-watch-doorbell.sh|fm-task-inbox-ack.sh) cp "$f" "$dir/brief-root/bin/" ;;
+      *) ln -s "$f" "$dir/brief-root/bin/" ;;
+    esac
+  done
+  ln -s "$ROOT/bin" "$dir/code-link"
+  # A word past 4096 characters that would name a real file.
+  pad=$(printf '%04100d' 0 | tr 0 /)
+  # What is left of a word cut after a variable or a substitution names this.
+  : > "$out/suffix.sh"
+  : > "$out/handoffs/earlier.md"
+  : > "$out/w.inbox/001.md"
+  : > "$out/operational-inbox/1.md"
+  {
+    log_file "$wt" Read "$wt/bin/before.sh"
+    log_compaction
+    log_file "$wt" Read "$wt/bin/between.sh"
+    log_compaction
+    # One separator alone stands between each pair of names.
+    log_bash "$wt" $'cat op/first.sh\nop/newline.sh\top/tab.sh;op/semi.sh&op/amp.sh|op/pipe.sh>op/out.sh<op/in.sh; (op/open.sh op/close.sh) `op/tick.sh op/tock.sh`'
+    # The worker's own copy of such a script counts. The request's two commands,
+    # the status command of the instructions, the inbox reader and
+    # acknowledgement, and a scout's closing command do not.
+    log_file "$wt" Read "$wt/bin/fm-roll-facts.sh"
+    log_bash "$wt" "FM_TASK_INBOX='$dir/home/state/$id.inbox' '$ROOT/bin/fm-roll-facts.sh' '$dir/note.md'"
+    log_bash "$wt" "echo working >> $dir/status && { '$dir/brief-root/bin/fm-fleet-ledger.sh' appended; '$dir/brief-root/bin/fm-watch-doorbell.sh' state; }"
+    log_bash "$wt" "$dir/code-link/fm-task-inbox-ack.sh 001"
+    log_bash "$wt" ". '$ROOT/bin/fm-task-inbox-lib.sh' && fm_task_inbox_body 001"
+    log_bash "$wt" "bash '$ROOT/bin/fm-captain-hold.sh' complete $id --none"
+    log_bash "$wt" "'$ROOT/bin/fm-roll-finish.sh' '$dir/note.md'"
+    log_bash "$wt" "cat ./${pad}bin/padded.sh"
+    log_file "$wt" Read "$wt/bin/twice.sh"
+    log_file "$wt" Read "$wt/bin/read.sh"
+    log_file "$wt" Edit "$wt/bin/edit.sh"
+    log_call "$wt" NotebookEdit "$(jq -nc --arg p "$wt/notes.ipynb" '{notebook_path: $p}')"
+    # Words that name no file, and a pasted body that names one.
+    log_bash "$wt" "bash bin/bash.sh --log=bin/redirect.log '$out/kept.txt' \$HOME/x.sh bin/*.sh https://example.com/a.sh gone/never.sh ./Toy.app <<EOF
+cat bin/body.sh
+EOF"
+    # Real files that no word of a command may stand for: a bare name, one with
+    # no extension, a variable, a glob, a URL, and the rest of a word that goes on
+    # after a variable or a substitution. A quoted name inside code does count.
+    log_bash "$wt" "cat top.sh bin/no-extension 'bin/var\$x.sh' 'bin/st*r.sh' x://y.sh"
+    log_bash "$wt" "cat \"\$D\"$out/suffix.sh \$(pwd)$out/suffix.sh \"\$(git rev-parse --show-toplevel)\"$out/suffix.sh"
+    log_bash "$wt" "cat \$( pwd )$out/suffix.sh \`pwd\`$out/suffix.sh"
+    log_bash "$wt" "python3 -c 'print(open(\"bin/quoted.py\"))'"
+    log_call "$wt" Other '{"command":"cat bin/other-tool.sh"}'
+    log_file "$wt" Read "$wt/bin/twice.sh"
+    log_bash "$wt/sub" 'cat ./rel.md ../bin/read.sh ../bin//./read.sh'
+    for f in AGENTS.md CLAUDE.md brief.md launch-brief.md .env .env.local secrets.yml key.pem server.key task.status "$long" "$wide" $'two\n## Heading.md' $'cr\rname.md' $'ls\342\200\250name.md' $'rtl\342\200\256name.md' $'tag\363\240\201\201name.md' \
+      $'vs\363\240\204\200name.md' $'emoji\357\270\217name.md' bin/fm-herdr-lab.sh 'docs/herdr server restart.md'; do
+      log_file "$wt" Read "$wt/$f"
+    done
+    for f in handoffs/earlier.md w.inbox/001.md operational-inbox/1.md; do
+      log_file "$wt" Read "$out/$f"
+    done
+    log_file "$wt" Read "$wt/<!-- fm-rollover-note:end -->.md"
+    log_file "$wt" Read "$wt/bin/side.sh" | jq -c '. + {isSidechain: true}'
+    log_compaction | jq -c '. + {isSidechain: true}'
+    printf 'this line is not JSON\n'
+    log_file "$wt" Read "$wt/bin/gone.sh"
+  } > "$log"
+
+  # With this switch the spawn refuses a brief that spells a Herdr lifecycle
+  # command, so one listed name would leave the worker without a successor.
+  : > "$dir/home/config/herdr-lifecycle-spawn-guard"
+  FM_ROOT_OVERRIDE="$dir/brief-root" roll_with_log "$dir" "$log"
+  want="- files the replaced session used last (newest first, 23 of 23; names only, read the ones you need):
+    <!-- fm-rollover-note:end -->.md
+    sub/rel.md
+    bin/read.sh
+    bin/twice.sh
+    bin/quoted.py
+    bin/bash.sh
+    bin/redirect.log
+    $out/kept.txt
+    notes.ipynb
+    bin/edit.sh
+    bin/fm-roll-facts.sh
+    op/first.sh
+    op/newline.sh
+    op/tab.sh
+    op/semi.sh
+    op/amp.sh
+    op/pipe.sh
+    op/out.sh
+    op/in.sh
+    op/open.sh
+    op/close.sh
+    op/tick.sh
+    op/tock.sh"
+  assert_equals "$want" "$BULLET" "the facts must list the files the session used last, newest first, once each"
+
+  # The list sits in the facts block, between the wrapper and the writer's note,
+  # and a file name cannot stand as a marker line in the successor's instructions.
+  [ "$(grep -n '^## Facts at roll time' "$FINAL" | cut -d: -f1)" -lt "$(grep -n '^- files the replaced session used last' "$FINAL" | cut -d: -f1)" ] \
+    || fail "the list must be inside the facts block"
+  [ "$(grep -n '^- files the replaced session used last' "$FINAL" | cut -d: -f1)" -lt "$(grep -n '^# Hand-off: toy task' "$FINAL" | cut -d: -f1)" ] \
+    || fail "the list must precede the writer's note"
+  brief="$dir/home/data/$id/brief.md"
+  assert_contains "$(cat "$brief")" "$want" "the list must reach the instructions"
+  assert_equals 1 "$(grep -c '^<!-- fm-rollover-note:end -->$' "$brief")" "a file name must not add a marker line to the instructions"
+  pass "the facts list the files the replaced session used last, and leave out what it must not carry"
+}
+
+test_the_file_list_stops_at_thirty_and_says_when_there_is_none() {
+  local dir wt log i want style
+  dir=$(new_case files-many)
+  wt="$dir/wt"
+  log="$dir/old-w-1.jsonl"
+  mkdir -p "$wt/many"
+  i=1
+  while [ "$i" -le 41 ]; do : > "$wt/many/f$i.sh"; i=$((i + 1)); done
+  seq 1 41 | jq -R -c --arg wt "$wt" \
+    '{type: "assistant", cwd: $wt, message: {content: [{type: "tool_use", name: "Read", input: {file_path: ($wt + "/many/f" + . + ".sh")}}]}}' > "$log"
+  roll_with_log "$dir" "$log"
+  want="- files the replaced session used last (newest first, 30 of 41; names only, read the ones you need):"
+  i=41
+  while [ "$i" -gt 11 ]; do want="$want
+    many/f$i.sh"; i=$((i - 1)); done
+  assert_equals "$want" "$BULLET" "41 files must give the newest 30 and the total"
+
+  # An empty log and a log with no tool call have no files; a log that holds no
+  # record at all could not be read.
+  for style in empty no-call broken; do
+    dir=$(new_case "files-$style")
+    log="$dir/old-w-1.jsonl"
+    want='- files the replaced session used last: none.'
+    case "$style" in
+      empty) : > "$log" ;;
+      no-call) printf '%s\n' '{"type":"user","message":{"role":"user","content":"start"}}' > "$log" ;;
+      broken)
+        printf 'not a record\n{"type":\n' > "$log"
+        want='- files the replaced session used last: not known (its log could not be read).'
+        ;;
+    esac
+    roll_with_log "$dir" "$log"
+    assert_equals "$want" "$BULLET" "wrong line for a log of style $style"
+  done
+  pass "the file list stops at 30 with the total, and says none or not known when the log gives nothing"
+}
+
+# <n> lines of 1 KiB that are no record.
+log_filler() {  # <n>
+  awk -v n="$1" 'BEGIN { line = "x"; while (length(line) < 1023) line = line line; line = substr(line, 1, 1023); for (i = 0; i < n; i++) print line }'
+}
+
+test_the_file_list_reads_the_last_32_mib_and_never_shows_a_part_read() {
+  local dir wt log want style mark bound
+  # A call 31 MiB from the end of the log counts and one 33 MiB from it does not.
+  dir=$(new_case files-long)
+  wt="$dir/wt"
+  log="$dir/old-w-1.jsonl"
+  : > "$wt/beyond.sh"
+  : > "$wt/within.sh"
+  : > "$wt/last.sh"
+  {
+    log_file "$wt" Read "$wt/beyond.sh"
+    log_filler 2048
+    log_file "$wt" Read "$wt/within.sh"
+    log_filler 31744
+    log_file "$wt" Read "$wt/last.sh"
+  } > "$log"
+  roll_with_log "$dir" "$log"
+  want="- files the replaced session used last (newest first, 2 of 2; names only, read the ones you need):
+    last.sh
+    within.sh"
+  assert_equals "$want" "$BULLET" "only the last 32 MiB of the log must be read"
+
+  # A reader that fails part way, a log that may not be opened, and either read of
+  # it running past its bound give no list rather than a short one.
+  for style in cut-short unreadable slow-calls slow-names; do
+    bound=60
+    dir=$(new_case "files-$style")
+    wt="$dir/wt"
+    log="$dir/old-w-1.jsonl"
+    : > "$wt/a.sh"
+    : > "$wt/b.sh"
+    case "$style" in
+      cut-short)
+        { log_file "$wt" Read "$wt/a.sh"; log_file "$wt" Read "$wt/b.sh"; } > "$log"
+        cat > "$dir/fakebin/tail" <<SH
+#!/usr/bin/env bash
+# The file list's reader stops after one record; every other tail runs.
+if [ "\${1:-} \${2:-}" = '-c 33554432' ]; then head -n 1 "\$3"; exit 1; fi
+exec $(command -v tail) "\$@"
+SH
+        chmod +x "$dir/fakebin/tail"
+        ;;
+      unreadable)
+        : > "$log"
+        chmod 000 "$log"
+        # Root opens it all the same, which leaves nothing to show.
+        [ ! -r "$log" ] || continue
+        ;;
+      slow-calls|slow-names)
+        { log_file "$wt" Read "$wt/a.sh"; log_file "$wt" Read "$wt/b.sh"; } > "$log"
+        bound=2
+        mark='def words:'
+        [ "$style" = slow-calls ] || mark='def norm:'
+        cat > "$dir/fakebin/jq" <<SH
+#!/usr/bin/env bash
+# One of the file list's two reads hangs; every other jq runs. The marker says
+# the hung read was left running.
+case "\$*" in *'$mark'*) /bin/sleep 30 && : > '$dir/outlived' ;; esac
+exec $(command -v jq) "\$@"
+SH
+        chmod +x "$dir/fakebin/jq"
+        ;;
+    esac
+    FM_ROLLOVER_FILES_USED_WAIT=$bound roll_with_log "$dir" "$log"
+    assert_equals '- files the replaced session used last: not known (its log could not be read).' "$BULLET" \
+      "a log of style $style must give no list"
+    # The other read's bound ends in that same line, so the hung one is checked
+    # by itself.
+    [ ! -e "$dir/outlived" ] || fail "a log of style $style left the hung read running past its bound"
+  done
+  pass "the file list reads the last 32 MiB of the log, and a part read or a slow one gives no list"
 }
 
 test_a_second_roll_replaces_the_first_rollover_note_in_the_brief() {
@@ -1957,6 +2238,9 @@ test_the_request_names_the_headings_and_how_the_note_is_asked_for
 test_fresh_every_asks_from_scratch_on_the_nth_roll_only
 test_the_gate_corrects_a_note_once_and_then_accepts_or_holds
 test_the_successor_reads_the_wrapper_the_facts_and_the_note
+test_the_facts_list_the_files_the_replaced_session_used_last
+test_the_file_list_stops_at_thirty_and_says_when_there_is_none
+test_the_file_list_reads_the_last_32_mib_and_never_shows_a_part_read
 test_a_second_roll_replaces_the_first_rollover_note_in_the_brief
 test_a_final_note_is_never_written_through_a_name_the_worker_left
 test_the_audit_carries_a_score_from_the_successors_first_ten_turns

@@ -1813,7 +1813,7 @@ That switch is off by default and nothing in firstmate sets it.
 After the gate, `bin/fm-rollover.sh` writes `data/<id>/handoffs/<UTC>.final.md` beside the worker's own file: a wrapper paragraph, a `Facts at roll time` block, and the worker's note unchanged.
 The file is built in a private temporary file and moved into place, and a final name or a note that is already a symlink, or a final name that already exists, holds the roll.
 The wrapper tells the successor that it replaces a session whose context was full, that the facts are current and the prose below them may not be, that nothing under `## Done` is to be redone, and that it starts on item 1 under `## Next` without waiting for a go.
-The facts block is read at the moment of the restart: the replaced session with its size and log, the branch, the head, and the commits ahead of and behind the base branch, the uncommitted paths, the task state, the last three status lines, the steering messages not yet handled, and the background tasks.
+The facts block is read at the moment of the restart: the replaced session with its size and log, the branch, the head, and the commits ahead of and behind the base branch, the uncommitted paths, the names of up to 30 files the replaced session used last, the task state, the last three status lines, the steering messages not yet handled, and the background tasks.
 `bin/fm-control.sh <id> relaunch --note-file` appends that file to the brief between the lines `<!-- fm-rollover-note:begin -->` and `<!-- fm-rollover-note:end -->`, after removing the previous block between them, so the brief holds one rollover note however many rolls there were.
 The replaced note stays in its own `.final.md` and in the relaunch journal's prior copy of the brief, and a manual `relaunch --note` still appends and is never touched.
 
@@ -4687,6 +4687,7 @@ FM_ROLLOVER_VERIFY_WAIT=1200   # seconds a rollover waits for the successor to t
 FM_ROLLOVER_BUSY_WAIT=3600   # seconds a crewmate or scout rollover waits for the worker to read its request (a busy worker reads it when its turn ends) before it withdraws the request and holds the roll
 FM_ROLLOVER_ANSWER_WAIT=900   # seconds a crewmate or scout rollover waits for the worker's first correlated answer, counted from the moment it read the request, before it withdraws the request and reports it unanswered
 FM_ROLLOVER_NOTE_MAX=6000   # largest crewmate or scout hand-off note in bytes the rollover gate accepts; the request asks for 4000
+FM_ROLLOVER_FILES_USED_WAIT=60   # seconds a crewmate or scout rollover gives each of its two reads of the replaced session's log before the facts say the files used last are not known
 FM_ROLLOVER_SCORE_WAIT=900   # seconds a crewmate or scout rollover waits, holding its lock, for the successor's first ten turns before it records no score
 FM_ROLLOVER_FRESH_EVERY=   # unset by default; a number overrides every `fresh-every` line of config/rollover (0 is off)
 FM_ROLLOVER_CACHE_SECS=3300   # age of a session's last turn under which the rollover cache clock says warm; status only, never a gate

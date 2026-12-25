@@ -197,11 +197,14 @@
 # Firstmate then writes <UTC>.final.md beside the note: a wrapper line (what the
 # successor is, which part to trust, and not to wait for a go), the block
 # "Facts at roll time" (read after the gate, so it is current: the replaced
-# session and its log, branch, head, ahead and behind, uncommitted paths, task
-# state, the last status lines, unhandled steering messages, background tasks),
-# and the writer's note unchanged. It is built in a private temporary file and
-# moved into place; a symlink at either name, or a final name that already
-# exists, holds the roll. That file is what relaunch appends, and
+# session and its log, branch, head, ahead and behind, uncommitted paths, the
+# files that session used last, task state, the last status lines, unhandled
+# steering messages, background tasks), and the writer's note unchanged. Those
+# files are names only, at most 30, newest first, taken by code from the old
+# session's log (session_files_used owns which count), and a log that cannot be
+# read, or not in time, never holds a roll. The file is built in a private
+# temporary file and moved into place; a symlink at either name, or a final name
+# that already exists, holds the roll. That file is what relaunch appends, and
 # bin/fm-control.sh replaces the brief's previous rollover block with it (the
 # replaced text stays in the earlier <UTC>.final.md and the relaunch journal's
 # prior copy of the brief), so the brief holds one rollover note however many
@@ -439,6 +442,8 @@
 #                            the moment it read the request (900); also the wait
 #                            for its corrected note
 #   FM_ROLLOVER_NOTE_MAX     largest worker note in bytes the gate accepts (6000)
+#   FM_ROLLOVER_FILES_USED_WAIT  bound on each of the two reads of a session's log
+#                            for the files it used last (60)
 #   FM_ROLLOVER_FRESH_EVERY  overrides `fresh-every` for every session (see above)
 #   FM_ROLLOVER_SCORE_WAIT   wait for the successor's first ten turns, to score the
 #                            hand-off, while the roll still holds its lock (900)
@@ -520,6 +525,11 @@ NOTE_TARGET=4000
 # The smaller size the request aims a lean-case note at.
 NOTE_LEAN_TARGET=1500
 [ "$NOTE_LEAN_TARGET" -le "$NOTE_TARGET" ] || NOTE_LEAN_TARGET=$NOTE_TARGET
+# How many of the files a worker's session used last the facts block lists, and
+# how long each read of its log for them may take.
+FILES_USED_MAX=30
+FILES_USED_WAIT=${FM_ROLLOVER_FILES_USED_WAIT:-60}
+case "$FILES_USED_WAIT" in ''|*[!0-9]*|0*) FILES_USED_WAIT=60 ;; esac
 # The headings of the writer's part of a worker's note, in order. The gate needs
 # each one, and the request names and explains each.
 NOTE_HEADINGS=("Pending asks" "Done" "In progress" "Next" "Constraints" "Exact ids" "Unverified")
@@ -2127,7 +2137,7 @@ worker_request() {  # <kind> <corr> <note> <report> [<dirty-paths>] [<bg>] [<mod
   printf '%s\n' "3. Write the note for your successor at $note, at most $NOTE_MAX bytes (aim for $NOTE_TARGET). One title line, \"# Hand-off: <task id>, <short title>\", then exactly these headings in this order, each with at least one line (write none under a heading that has nothing): $heads. After them come \"## Restart list\" and \"## Uncommitted changes\", only where the lines below ask for them."
   printf '%s\n' "   Lean case: nothing is uncommitted, running or open, so leave out only what git, your status log or your report already shows. Everything that exists only in this conversation stays: asks and instructions, your reasoning, what you tried that failed, exact ids, what you did not check, the next step, and anything surprising. Keep every heading, write none under each that then has nothing, and aim for under $NOTE_LEAN_TARGET bytes. Full case: fill every heading as described next."
   printf '%s\n' "   \"## Pending asks\": every ask, decision, or instruction still open, one line each - what it is, who gave it, and the captain's exact words when they are his - including everything firstmate or the captain told you only in this conversation. \"## Done\": each finished item as one line, done: <what> | evidence: <path or commit>. \"## In progress\": the step you are on, each half-done item and what it needs, and what you tried that failed and why. \"## Next\": numbered, at most 6, item 1 runnable now, commands copied exactly. \"## Constraints\": the rules and decisions that still bind you, one line each, citing the entry in data/learnings.md or data/captain.md when there is one and stating the rule in full when there is not. \"## Exact ids\": the ids, paths, hashes, commands, and URLs your successor needs verbatim that the facts block does not hold. \"## Unverified\": what you believe but did not check, each with the one command that checks it, or none."
-  printf '%s\n' "   Do not write the branch head, the ahead and behind counts, task status, or steering inbox state: firstmate reads those from the repository and your status log at restart time and puts them above your note. Never write a line that is only $NOTE_BEGIN or $NOTE_END, and never copy the \"Facts at roll time\" block or the paragraph above it: firstmate writes those at every restart. Nothing sensitive - no secrets, credentials, tokens, or personal data."
+  printf '%s\n' "   Do not write the branch head, the ahead and behind counts, task status, or steering inbox state: firstmate reads those from the repository and your status log at restart time and puts them above your note. It also lists there the last $FILES_USED_MAX files this session used, so name a file in your note only to say why it matters. Never write a line that is only $NOTE_BEGIN or $NOTE_END, and never copy the \"Facts at roll time\" block or the paragraph above it: firstmate writes those at every restart. Nothing sensitive - no secrets, credentials, tokens, or personal data."
   case "$mode" in
     update)
       printf '%s\n' "   This task has rolled over before, so keep one note current instead of starting over. Your instructions end with your previous rollover note, between the lines $NOTE_BEGIN and $NOTE_END${brief:+ (also the last such block in $brief)}.${brief:+ If it is no longer in this conversation, read it there in the same turn as the facts.} Copy its own text, from its \"# Hand-off\" title line to the end of that block, to $note and edit it in place: keep every open ask and every constraint that still holds; move each item that has finished since into \"## Done\" as one line with its evidence; bring \"## In progress\", \"## Next\", and \"## Exact ids\" to where you are now; delete what no longer holds. Once the note passes $NOTE_TARGET bytes, drop the oldest \"## Done\" lines first. Build \"## Restart list\" and \"## Uncommitted changes\" from the present, never from the previous note."
@@ -2273,7 +2283,7 @@ fix_note() {  # <id> <corr> <note> <fault>
 
 # The paragraph every successor reads first, written once by code.
 handoff_wrapper() {
-  printf '%s\n' "**You are the successor of this task's previous session.** Firstmate restarted it because its context was full. Your instructions above still bind you. The block \"Facts at roll time\" was read by firstmate from the repository and the status log at the moment of the restart: trust it over the prose below it. The prose is your predecessor's account: it is right about what that session saw, and may be out of date about anything outside this local copy, so check only what is under \"Unverified\" or what the facts contradict. Do not redo anything listed under \"Done\": its evidence is named. Do not wait for anyone to say go: begin with item 1 under \"Next\" now. Your tools and permissions are exactly what they were."
+  printf '%s\n' "**You are the successor of this task's previous session.** Firstmate restarted it because its context was full. Your instructions above still bind you. The block \"Facts at roll time\" was read by firstmate from the repository, the status log and the replaced session's log at the moment of the restart: trust it over the prose below it. The prose is your predecessor's account: it is right about what that session saw, and may be out of date about anything outside this local copy, so check only what is under \"Unverified\" or what the facts contradict. Do not redo anything listed under \"Done\": its evidence is named. Do not wait for anyone to say go: begin with item 1 under \"Next\" now. Your tools and permissions are exactly what they were."
 }
 
 # The Claude log of session <id>, as its gauge record names it; fails when no
@@ -2287,11 +2297,130 @@ session_log_path() {  # <session-id>
   return 1
 }
 
+# The two jq programs of session_files_used. The first reads the log line by
+# line and keeps, of the main conversation, each compaction and the paths each
+# tool call names, so no file body is held. The second turns what follows the
+# last compaction into names, newest first and without repeats.
+files_used_calls_jq() {
+  cat <<'JQ'
+def words:
+  (split("<<")[0] // "")
+  # Blanks and shell operators become spaces, then one literal split: a regex
+  # split takes quadratic time on a long command.
+  | explode
+  | map(if . <= 32 or . == 38 or . == 59 or . == 60 or . == 61 or . == 62 or . == 124 then 32 else . end)
+  | implode
+  | split(" ")[]
+  # Judged before quotes and brackets cut it apart, since what is left of a word
+  # that goes on after a variable or a substitution names another file.
+  | select(contains("/") and ((contains("$") or contains("*") or contains("://")) | not))
+  | select((split("\"") | join("") | split("'") | join("")
+            | contains(")/") or (.[1:] | contains("`/"))) | not)
+  | split("\"")[] | split("'")[] | split("(")[] | split(")")[] | split("`")[]
+  | select(length <= 4096 and contains("/") and test("\\.[A-Za-z0-9]+$"));
+fromjson? | select(type == "object")
+| {},
+  (select(.isSidechain != true)
+   | if .type == "system" and .subtype == "compact_boundary" then {compact: true}
+     elif .type == "assistant" then
+       .cwd as $cwd
+       | .message.content? | arrays | .[] | select(type == "object" and .type == "tool_use")
+       | .name as $tool | .input | objects
+       | {cwd: $cwd, paths: [(.file_path, .notebook_path | strings),
+                             (select($tool == "Bash") | .command | strings | words)]}
+     else empty end)
+JQ
+}
+
+files_used_names_jq() {
+  cat <<'JQ'
+def norm:
+  reduce (split("/")[] | select(. != "" and . != ".")) as $s
+    ([]; if $s == ".." then .[:-1] else . + [$s] end)
+  | "/" + join("/");
+# What the successor reads anyway, and names shaped like credentials.
+def left_out:
+  test("/handoffs/|\\.inbox/|/operational-inbox/")
+  or (split("/") | last // ""
+      | test("^((brief|launch-brief|CLAUDE|AGENTS)\\.md$|\\.env|secrets\\.)|\\.(status|pem|key)$"));
+# The successor's brief holds these names, and the spawn's Herdr check refuses a
+# brief that holds one of these spellings anywhere (bin/fm-spawn.sh).
+def refused_at_spawn:
+  test("bin/fm-herdr-lab\\.sh|(^|[^0-9A-Za-z_])herdr\\s+(session|server)\\s+(start|stop|delete|restart|reload-config|live-handoff)($|[^0-9A-Za-z_-])");
+if length == 0 then error("no record in the log") else . end
+| . as $all
+| (([range(length) | select($all[.].compact)] | last) // -1) as $cut
+| [ $all[$cut + 1:] | reverse | .[]
+    | .cwd as $cwd | .paths[]?
+    | if startswith("/") then .
+      elif ($cwd | type) == "string" then $cwd + "/" + .
+      else empty end
+    | norm
+    | select(left_out | not)
+    | ltrimstr($wt + "/")
+    | select(refused_at_spawn | not)
+    | select((test("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\\x{FE00}-\\x{FE0F}\\x{E0000}-\\x{E0FFF}]") | not)
+             and utf8bytelength <= 240) ]
+| to_entries | group_by(.value) | map(min_by(.key)) | sort_by(.key) | .[].value
+JQ
+}
+
+# Whether <path> is one of the scripts that the roll request, the instructions
+# and the inbox notices have a worker run or source, which say nothing about its
+# task. The request names this tree's copy; the instructions and the notices name
+# the copy under the root that started the worker, FM_ROOT.
+own_script() {  # <path>
+  local base=${1##*/}
+  case "$base" in
+    fm-roll-facts.sh|fm-roll-finish.sh|fm-fleet-ledger.sh|fm-watch-doorbell.sh) ;;
+    fm-task-inbox-ack.sh|fm-task-inbox-lib.sh|fm-captain-hold.sh) ;;
+    *) return 1 ;;
+  esac
+  [ "$1" -ef "$SCRIPT_DIR/$base" ] || [ "$1" -ef "$FM_ROOT/bin/$base" ]
+}
+
+# Every file the session whose log is <log> used, one name per line, newest
+# first and without repeats; the caller caps the list. They are the paths the
+# tool calls of its main conversation named since its last compaction, read from
+# the last 32 MiB of the log: file_path or notebook_path, and, of a Bash command
+# up to its first "<<", each word that holds a "/" and ends in a file extension,
+# but nothing of a word that holds "$", "*" or "://" or goes on after a command
+# substitution. A path stays only while it is a file, and is printed relative to
+# <worktree> when under it. Since these lines go into the successor's
+# instructions, a name with a control, invisible format or variation selector
+# character or over 240 bytes is dropped, as is what the successor reads anyway,
+# what is shaped like a credential and what the spawn would refuse in its brief.
+# Outside <worktree>, firstmate's own scripts (own_script) are left out too, so a
+# worker whose task is firstmate still has its copies listed.
+# Fails when the log cannot be read, a read of it passes FILES_USED_WAIT
+# seconds, or it holds no record.
+session_files_used() {  # <log> <worktree>
+  local log=$1 wt=$2 names name file
+  [ -f "$log" ] && [ -r "$log" ] || return 1
+  [ -s "$log" ] || return 0
+  names=$(
+    set -o pipefail
+    tail -c 33554432 "$log" \
+      | fm_run_timed "$FILES_USED_WAIT" jq -R -c "$(files_used_calls_jq)" 2>/dev/null \
+      | fm_run_timed "$FILES_USED_WAIT" jq -s -r --arg wt "$wt" "$(files_used_names_jq)" 2>/dev/null
+  ) || return 1
+  while IFS= read -r name; do
+    case "$name" in
+      '') continue ;;
+      /*) file=$name; ! own_script "$file" || continue ;;
+      *) file="$wt/$name" ;;
+    esac
+    [ ! -f "$file" ] || printf '%s\n' "$name"
+  done <<EOF
+$names
+EOF
+}
+
 # What only code can know at the moment of the restart, read after the gate so
 # it is current: the writer's own typed copies of these go stale or wrong. Needs
 # the judge_* variables of the session just rolled.
 handoff_facts() {  # <id>
-  local id=$1 wt=$RV_DIR base cnt behind='?' ahead='?' dirty ndirty msgs log status
+  local id=$1 wt=$RV_DIR base cnt behind='?' ahead='?' dirty ndirty msgs log status used nused shown
   base=$(fm_roll_base_ref "$wt" "$STATE/$id.meta") || base=
   if [ -n "$base" ] && cnt=$(git -C "$wt" rev-list --left-right --count "$base...HEAD" 2>/dev/null); then
     behind=${cnt%%[[:space:]]*} ahead=${cnt##*[[:space:]]}
@@ -2313,6 +2442,21 @@ handoff_facts() {  # <id>
   else
     printf -- '- uncommitted paths (%s, git status --porcelain read now; the note says why they are uncommitted):\n' "$ndirty"
     printf '%s\n' "$dirty" | sed -n '1,60p; 61{s/.*/    ... and more/;p;q;}' | sed '/^    \.\.\. and more$/!s/^/    /'
+  fi
+  # The names the successor would otherwise search for again. The indent keeps
+  # any name from standing as a marker line or a heading.
+  if [ -n "$log" ] && used=$(session_files_used "$log" "$wt"); then
+    nused=$(printf '%s\n' "$used" | grep -c .)
+    if [ "$nused" -eq 0 ]; then
+      printf -- '- files the replaced session used last: none.\n'
+    else
+      shown=$nused
+      [ "$shown" -le "$FILES_USED_MAX" ] || shown=$FILES_USED_MAX
+      printf -- '- files the replaced session used last (newest first, %s of %s; names only, read the ones you need):\n' "$shown" "$nused"
+      printf '%s\n' "$used" | sed -n "1,${shown}s/^/    /p"
+    fi
+  else
+    printf -- '- files the replaced session used last: not known (its log could not be read).\n'
   fi
   printf -- '- task state: %s\n' "$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-crew-state.sh" "$id" 2>/dev/null | sed -n '1p' | cut -c1-240)"
   printf -- '- last status lines (the newest is this rollover'"'"'s own pause, not a task state):\n%s\n' "${status:-    none}"
