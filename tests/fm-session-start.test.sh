@@ -2337,6 +2337,49 @@ EOF
   pass "a captain date that passed keeps the row out of ready work and shows its question"
 }
 
+# config/call-cards asks for one line with the day's batch of held calls to
+# prepare cards for. Without the file the digest is as before.
+test_backlog_call_cards_line_is_opt_in() {
+  local rec root home fakebin out
+  rec=$(new_world backlog-call-cards)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  link_real_tasks_axi "$fakebin" || {
+    printf 'ok - skipped (tasks-axi is not installed)\n'
+    return 0
+  }
+  cat > "$home/data/backlog.md" <<'EOF'
+## In flight
+
+## Queued
+- [ ] past-call - Pick a colour (kind: captain) (since 2026-01-01) (hold: which colour) (hold-kind: captain) (hold-until: 2001-02-02)
+- [ ] open-call - Pick a size (kind: captain) (since 2026-01-01) (hold: which size) (hold-kind: captain)
+
+## Done
+EOF
+
+  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+  assert_not_contains "$out" "call cards:" "a home without config/call-cards got the line"
+
+  : > "$home/config/call-cards"
+  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+  assert_contains "$out" \
+    "call cards: prepare 2: 1 came back on its date, 1 has no card - bin/fm-call-cards.sh next" \
+    "the day's batch is not in the digest"
+
+  printf 'ten\n' > "$home/config/call-cards"
+  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+  assert_contains "$out" "call cards: today's batch could not be worked out" \
+    "a batch that cannot be worked out was silent"
+  assert_contains "$out" "ready queued (dispatchable now):" \
+    "a batch that cannot be worked out cost the rest of the digest"
+
+  pass "the digest carries the day's card batch only when config/call-cards asks for it"
+}
+
 test_backlog_returned_calls_are_bounded_and_counted() {
   local rec root home fakebin out came i
   rec=$(new_world backlog-returned-bound)
@@ -3585,6 +3628,7 @@ test_session_start_seeds_the_outcome_display_tail_while_away
 test_backlog_compact_tasks_axi_omits_bodies_and_keeps_metadata
 test_backlog_queued_bound_discloses_its_remainder
 test_backlog_passed_captain_date_is_not_ready_work
+test_backlog_call_cards_line_is_opt_in
 test_backlog_returned_calls_are_bounded_and_counted
 test_backlog_compact_manual_backend_skips_indented_bodies
 test_backlog_compact_tasks_axi_unavailable_uses_manual_fallback

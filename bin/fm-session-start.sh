@@ -169,6 +169,10 @@
 #     left out of the ready listing. They stay in their in-flight or blocked
 #     group too. When that read fails, or under the title-line rendering below,
 #     no such group is printed.
+#   - With config/call-cards present, one `call cards:` line carries the day's
+#     batch of held calls to prepare cards for (bin/fm-call-cards.sh due, bounded
+#     at 20 s). Nothing to prepare prints no line, a count that cannot be worked
+#     out says so, and the title-line rendering has no such line.
 # When compatible tasks-axi is selected and available, the shared tasks-axi
 # backend probe remains the compatibility owner and this script asks
 # `tasks-axi list` for the compact identity fields plus blocked_by, hold_kind,
@@ -480,6 +484,7 @@ BACKLOG_FIELDS=blocked_by,hold_kind,hold_reason
 # `held` is tasks-axi's own verdict on whether a hold date has been reached.
 RETURNED_FIELDS=held,hold_kind,hold_until,hold_reason
 RETURNED_LIMIT=10
+CALL_CARDS_TIMEOUT=20
 
 RULE='================================================================================'
 SUBRULE='--------------------------------------------------------------------------------'
@@ -646,6 +651,17 @@ read_returned_calls() {  # <backlog-path>
   ' "$RETURNED_LIMIT"
 }
 
+# The day's batch of held calls to prepare cards for, when the home asks for it.
+print_call_cards_due() {
+  local line
+  [ -e "$CONFIG/call-cards" ] || return 0
+  if line=$(FM_HOME="$FM_HOME" fm_run_timed "$CALL_CARDS_TIMEOUT" "$SCRIPT_DIR/fm-call-cards.sh" due 2>/dev/null); then
+    [ -z "$line" ] || printf '\ncall cards: %s - bin/fm-call-cards.sh next\n' "$line"
+  else
+    printf '\ncall cards: today'"'"'s batch could not be worked out - bin/fm-call-cards.sh due says why\n'
+  fi
+}
+
 # The `tasks-axi ready` output without the named ids, its own counts corrected.
 drop_ready_rows() {  # <ready-output> <space-separated-ids>
   printf '%s\n' "$1" | awk -v ids="$2" '
@@ -708,6 +724,7 @@ print_backlog_tasks_axi_compact() {
       # A filter that cannot run leaves the ready listing whole, never empty.
       kept_ready=$(drop_ready_rows "$ready" "${returned%%$'\n'*}") && ready=$kept_ready
     fi
+    print_call_cards_due
     printf '\nready queued (dispatchable now):\n'
     print_ready_queued_bounded "$ready"
     return 0

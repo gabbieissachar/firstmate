@@ -1090,6 +1090,8 @@ test_dispatch_refuses_a_queued_row_whose_captain_date_has_passed() {
       "the $kind refusal did not say how the captain's yes is recorded"
     assert_contains "$out" "hold it again with a new date" \
       "the $kind refusal did not name the other way out"
+    assert_contains "$out" "bin/fm-call-cards.sh next" \
+      "the $kind refusal did not say how the call comes back as a card"
     assert_not_contains "$out" "away mode" \
       "the $kind refusal called an attended home away"
     assert_absent "$(home_of "$case_dir")/state/$id.meta" \

@@ -33,6 +33,13 @@ This page records how the pieces fit and where each early design choice can be c
   A call's question, choices, recommended choice and report link are the card's fields and the ask's `origin.report`, and each call is closed as it is answered while the rest stay held.
   A board that shows calls reads these records and does not add its own intake.
 
+## Old calls
+
+Calls held before a home wrote cards come back as cards, a few a day, and the captain alone closes them.
+`bin/fm-call-cards.sh` only reads: `due` says how many cards to prepare today, and `next` gathers for each call what a leader needs to judge it and the command that fits its state.
+Nothing is prepared while 20 old cards wait for the captain.
+A home with [`config/call-cards`](configuration.md#old-calls-as-cards-configcall-cards) reads the day's number in its session-start digest.
+
 ## Delivery to leaders
 
 Leaders get the rule through the `captain-asks` skill, whose description loads it before cards are sent, after a call is held and when a keyed reply arrives, not through full text in an always-loaded file, because the startup memory budget has no room for it.
@@ -56,5 +63,6 @@ Each lives in one place.
 
 `tests/fm-captain-ask.test.sh` covers a two-card gate, a partial reply, `later`, tampering, a key collision, a key that matches no open card, a gate that is not an open captain call, the worker rule, the derived states and `list --all-homes`.
 It also covers the `card` object, duplicate rows, the go choice, `--choices-only`, `close`, `bring-back`, `missing`, `skip` and `free-keys`.
+`tests/fm-call-cards.test.sh` covers the day's number, the order, what `next` gathers, and running the commands it prints.
 `tests/fm-captain-hold-lifecycle.test.sh` runs the card command that `hold` prints, and `tests/fm-wake-drain-open-decisions.test.sh` covers the drain's line for calls with no card.
 `tests/fm-wake-drain-ack-marker.test.sh` covers the marker verdicts for the main and branch actors.

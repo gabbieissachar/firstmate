@@ -2536,7 +2536,7 @@ spawn_refuse_passed_captain_date() {
     [ "$(FM_STATE_OVERRIDE="$STATE" "$SCRIPT_DIR/fm-afk-contract.sh" mode 2>/dev/null)" = away ]; then
     away=" This home is in away mode: the yes is recorded after the captain's return."
   fi
-  echo "error: backlog item $ID is held for the captain; its date has passed. With the captain's yes: bin/fm-captain-hold.sh answer $ID --release --decision-file <file>. Otherwise hold it again with a new date.$away" >&2
+  echo "error: backlog item $ID is held for the captain; its date has passed. With the captain's yes: bin/fm-captain-hold.sh answer $ID --release --decision-file <file>. Otherwise hold it again with a new date, or: bin/fm-call-cards.sh next.$away" >&2
   exit 1
 }
 spawn_require_relocated_queued_work() {
