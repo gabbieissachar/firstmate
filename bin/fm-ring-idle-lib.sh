@@ -138,14 +138,45 @@ _fm_ring_idle_refuse() {  # <status> <reason>
   return 1
 }
 
-# The record that names where a leader runs: its secondmate record, else the
-# primary's own registration (bin/fm-primary-control.sh register) for the main
-# home, which has no task record. Prints nothing when there is none.
+# The Herdr session <record> names, or nothing.
+_fm_ring_idle_record_session() {  # <record>
+  local session
+  session=$(fm_meta_get "$1" herdr_session)
+  if [ -z "$session" ]; then
+    session=$(fm_backend_target_of_meta "$1")
+    session=${session%%:*}
+  fi
+  printf '%s' "$session"
+}
+
+# Whether <record> names a Herdr session of this host whose server is running now.
+_fm_ring_idle_record_running() {  # <record>
+  local session
+  [ -z "$(fm_meta_get "$1" remote_host)" ] && [ "$(fm_backend_of_meta "$1")" = herdr ] || return 1
+  session=$(_fm_ring_idle_record_session "$1")
+  [ -n "$session" ] && fm_backend_source herdr \
+    && [ "$(fm_backend_herdr_server_running_state "$session")" = running ]
+}
+
+# The record that names where a leader runs. The leader's own registration
+# (bin/fm-primary-control.sh register) wins while the Herdr session it names is
+# running, because the parent's record can still name one the leader has left;
+# else the parent's secondmate record. The main home has no such record, so its
+# registration is used as it is. The tab is still proven by session id, so an
+# old registration types nothing. Prints nothing when there is no record.
 fm_ring_idle_leader_record() {  # <secondmate-meta|-> <home>
+  local own=''
+  if [ -n "${2:-}" ] && [ -f "$2/state/.primary-control" ] && [ ! -L "$2/state/.primary-control" ]; then
+    own=$2/state/.primary-control
+  fi
   if [ -n "${1:-}" ] && [ "$1" != - ] && [ -f "$1" ]; then
-    printf '%s' "$1"
-  elif [ -n "${2:-}" ] && [ -f "$2/state/.primary-control" ] && [ ! -L "$2/state/.primary-control" ]; then
-    printf '%s' "$2/state/.primary-control"
+    if [ -n "$own" ] && _fm_ring_idle_record_running "$own"; then
+      printf '%s' "$own"
+    else
+      printf '%s' "$1"
+    fi
+  elif [ -n "$own" ]; then
+    printf '%s' "$own"
   fi
 }
 
@@ -223,11 +254,7 @@ fm_ring_idle_locate() {  # <leader|child|rollover> <fm-who-json> <record>
   command -v jq >/dev/null 2>&1 \
     || { _fm_ring_idle_refuse skipped-unproven "jq is not installed, so nothing could be proven"; return 1; }
 
-  session=$(fm_meta_get "$record" herdr_session)
-  if [ -z "$session" ]; then
-    session=$(fm_backend_target_of_meta "$record")
-    session=${session%%:*}
-  fi
+  session=$(_fm_ring_idle_record_session "$record")
   [ -n "$session" ] \
     || { _fm_ring_idle_refuse skipped-unproven "its record names no Herdr session"; return 1; }
   # A leader that is listening, or that no Claude process holds, is left alone:

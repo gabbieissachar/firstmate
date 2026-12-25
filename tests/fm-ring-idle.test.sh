@@ -40,6 +40,9 @@ set -u
 
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# make_herdr: the Herdr and Claude stand-ins.
+# shellcheck source=tests/herdr-claude-helpers.sh
+. "$(dirname "${BASH_SOURCE[0]}")/herdr-claude-helpers.sh"
 
 command -v jq >/dev/null 2>&1 || { echo "skip: jq not found (required by the Herdr adapter)"; exit 0; }
 command -v python3 >/dev/null 2>&1 || { echo "skip: python3 not found"; exit 0; }
@@ -59,99 +62,6 @@ stop_standins() {
   for pid in $STANDIN_PIDS; do kill "$pid" 2>/dev/null || true; done
 }
 trap 'stop_standins; fm_test_cleanup' EXIT
-
-# The stub Herdr. It models one pane holding a Claude agent, plus an optional
-# second pane. Everything it reports comes from files in FM_FAKE_DIR, typed text
-# lands in the input line and in `typed`, and Enter on a non-empty input line
-# records it in `submitted`, empties the line and flips the agent to working.
-# Any call that names another Herdr session is refused loudly.
-make_herdr() {  # <case-dir>
-  local fb="$1/fakebin"
-  mkdir -p "$fb"
-  cat > "$fb/herdr" <<'SH'
-#!/usr/bin/env bash
-set -u
-D=$FM_FAKE_DIR
-args=()
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --session)
-      [ "${2:-}" = "$FM_FAKE_SESSION" ] || { echo "stub herdr: foreign session ${2:-}" >&2; exit 97; }
-      shift 2 ;;
-    *) args+=("$1"); shift ;;
-  esac
-done
-set -- "${args[@]}"
-val() { cat "$D/$1" 2>/dev/null; }
-pane_json() {  # <pane> <agent> <status> <session-id>
-  printf '{"pane_id":"%s","tab_id":"w1:t1","workspace_id":"w1","agent":"%s","agent_status":"%s","agent_session":{"kind":"id","value":"%s"},"label":"","foreground_cwd":"/tmp"}' \
-    "$1" "$2" "$3" "$4"
-}
-screen() {
-  if [ -f "$D/dialog" ]; then
-    printf '  Background work is running\n  ❯ 1. Exit and stop tasks\n  2. Cancel\n\n  Enter to confirm · Esc to cancel\n'
-    return
-  fi
-  if [ -f "$D/busy-footer" ]; then printf '  ✻ Thinking… (12s · esc to interrupt)\n\n'; fi
-  printf '  ╭%s╮\n' '───────────────────────────────────────────────────────────────────────────────────────────────────'
-  printf '  │ ❯ %-96s│\n' "$(val composer)"
-  printf '  ╰%s╯\n' '───────────────────────────────────────────────────────────────────────────────────────────────────'
-}
-case "${1:-} ${2:-}" in
-  'status --json')
-    if [ -f "$D/server-stopped" ]; then printf '{"server":{"running":false}}\n'; else printf '{"server":{"running":true}}\n'; fi ;;
-  'pane list')
-    printf '{"result":{"panes":[%s' "$(pane_json "$(val pane-id)" "$(val agent)" "$(val agent-status)" "$(val agent-session)")"
-    if [ -f "$D/second-pane-session" ]; then printf ',%s' "$(pane_json w1:p2 claude idle "$(val second-pane-session)")"; fi
-    printf ']}}\n' ;;
-  'pane get')
-    printf '{"result":{"pane":{"pane_id":"%s","tab_id":"w1:t1","workspace_id":"w1"}}}\n' "$3" ;;
-  'agent get')
-    printf '{"result":{"agent":{"agent":"%s","agent_status":"%s","pane_id":"%s","agent_session":{"kind":"id","value":"%s"}}}}\n' \
-      "$(val agent)" "$(val agent-status)" "$3" "$(val agent-session)" ;;
-  'pane process-info')
-    printf '{"result":{"type":"pane_process_info","process_info":{"pane_id":"%s","shell_pid":%s,"foreground_processes":[{"pid":%s,"name":"claude","argv0":"claude","argv":["claude"],"cmdline":"claude"}]}}}\n' \
-      "$4" "$(val shell-pid)" "$(val agent-pid)" ;;
-  'pane layout')
-    printf '{"result":{"layout":{"panes":[{"pane_id":"%s","rect":{"width":%s,"height":40}}]}}}\n' "$(val pane-id)" "$(val width)" ;;
-  'pane read') screen ;;
-  'pane send-text')
-    printf '%s\n' "$4" >> "$D/typed"
-    printf '%s' "$4" > "$D/composer" ;;
-  'pane send-keys')
-    printf '%s\n' "$4" >> "$D/keys"
-    case "$4" in
-      enter)
-        if [ -n "$(val composer)" ]; then
-          val composer >> "$D/submitted"
-          printf '\n' >> "$D/submitted"
-          : > "$D/composer"
-          printf 'working' > "$D/agent-status"
-        fi ;;
-      ctrl+u) : > "$D/composer" ;;
-    esac ;;
-  *) printf '{"error":{"code":"unsupported"}}\n'; exit 1 ;;
-esac
-exit 0
-SH
-  chmod +x "$fb/herdr"
-  # The stub Claude CLI: only `agents --json`, read from the config dir's file.
-  cat > "$fb/claude" <<'SH'
-#!/usr/bin/env bash
-[ "${1:-} ${2:-}" = "agents --json" ] || exit 1
-cat "${CLAUDE_CONFIG_DIR:?}/agents.json"
-SH
-  chmod +x "$fb/claude"
-  cat > "$fb/sleep" <<'SH'
-#!/usr/bin/env bash
-case "${1:-}" in
-  ''|*[!0-9.]*) ;;
-  *) /bin/sleep 0.02 ;;
-esac
-exit 0
-SH
-  chmod +x "$fb/sleep"
-}
 
 # new_case <name> [agent-pid]: one pane that is idle by every reading.
 CASE_SEQ=0
@@ -522,6 +432,53 @@ ledger_value() {  # <home> <request-id> <key>
   sed -n "s/^$3=//p" "$1/state/fm-ask/$2.meta" | head -n 1
 }
 
+register_leader() {  # <home> <herdr-session>
+  fm_write_meta "$1/state/.primary-control" "backend=herdr" "harness=claude" \
+    "herdr_session=$2" "window=$2:w1:p1"
+}
+
+leader_record() {  # <secondmate-meta|-> <home>
+  env FM_FAKE_DIR="$D" FM_FAKE_SESSION="$HSESSION" PATH="$D/fakebin:$PATH" bash -c '
+    set -u
+    . "$1/fm-ring-idle-lib.sh"
+    fm_ring_idle_leader_record "$2" "$3"
+  ' _ "$ROOT_BIN" "$1" "$2" 2>/dev/null
+}
+
+test_leader_record_prefers_a_registration_whose_session_runs() {
+  local meta own
+  ask_fleet leader-record
+  meta="$ROOT_HOME/state/mate-a.meta"
+  own="$A_HOME/state/.primary-control"
+  assert_equals "$meta" "$(leader_record "$meta" "$A_HOME")" "no registration: the parent's record"
+  register_leader "$A_HOME" "$HSESSION"
+  assert_equals "$own" "$(leader_record "$meta" "$A_HOME")" "both sessions running: the registration"
+  register_leader "$A_HOME" gone
+  assert_equals "$meta" "$(leader_record "$meta" "$A_HOME")" "a registration of a session that does not run is passed over"
+  assert_equals "$own" "$(leader_record - "$A_HOME")" "with no parent record the registration is used as it is"
+  register_leader "$A_HOME" "$HSESSION"
+  mv "$own" "$D/elsewhere.control"
+  ln -s "$D/elsewhere.control" "$own"
+  assert_equals "$meta" "$(leader_record "$meta" "$A_HOME")" "a registration that is a link is never read"
+  assert_equals "" "$(leader_record - "$A_HOME")" "and names nothing on its own"
+  pass "a leader's own registration names its tab while that Herdr session runs"
+}
+
+test_ask_wakes_a_leader_whose_parent_record_names_a_left_session() {
+  local out
+  ask_fleet ask-leader-moved
+  fm_write_meta "$ROOT_HOME/state/mate-a.meta" \
+    "kind=secondmate" "home=$A_HOME" "leader_label=leader-a" "backend=herdr" "harness=claude" \
+    "herdr_session=gone" "window=gone:w1:p9" "herdr_pane_id=w1:p9"
+  register_leader "$A_HOME" "$HSESSION"
+  printf '4242' > "$D/agent-pid"
+  set_listing idle 4242
+  out=$(run_ask leader-a ask-moved-1)
+  assert_contains "$out" "leader-a was idle, so one wake-up line was typed into its tab" "the leader is found where it is now: $out"
+  assert_equals 1 "$(typed_count)" "one line was typed"
+  pass "a parent record that names a left Herdr session no longer hides an idle leader"
+}
+
 test_ask_wakes_an_idle_leader() {
   local out
   ask_fleet ask-leader-idle
@@ -741,4 +698,6 @@ fm_test_run \
   test_ask_says_a_reopened_busy_worker_runs_without_its_setup \
   test_worker_presence_listening_and_unknown \
   test_a_listing_that_misses_a_running_session_is_asked_again \
-  test_task_setup_reader_reads_names_only
+  test_task_setup_reader_reads_names_only \
+  test_leader_record_prefers_a_registration_whose_session_runs \
+  test_ask_wakes_a_leader_whose_parent_record_names_a_left_session

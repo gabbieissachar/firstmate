@@ -1929,7 +1929,7 @@ The text form of `bin/fm-rollover.sh report` lists the sessions that are over th
 Each row has the running session, the supervision loop, the records waiting in the wake queue, the rollover registration, the size reading and its source, the idle time and cache state, the live switch, the last roll, and whether a line could be typed into its tab.
 The verdict is `covered`, `deaf`, `unread`, `unreachable`, `unreadable`, `own-pass-idle`, or `not-a-session`, with what to do for each home that is not covered; the script's header owns the fields and which verdict wins.
 `deaf` means the home's supervision loop is off, so nothing would wake the session, and `unreachable` means no line can be typed into its tab, for example because the Herdr session in its record is not running.
-The tab is looked up in the home's own `state/.primary-control` when that names the running session, and otherwise in the record its parent holds.
+The tab is looked up in the home's own `state/.primary-control` while the Herdr session it names is running, and otherwise in the record its parent holds.
 `unread` means a Claude session that Claude's own session list calls idle has left a queued record waiting for over ten minutes, outside away and quiet mode.
 A fresh heartbeat alone never counts for a Claude session: its loop is on only while one of its own Stop hooks holds an open claim, and a session working right now reads `mid-turn` until it is idle.
 While a home's away or quiet daemon flag (`state/.afk`) is set, that daemon and a fresh heartbeat decide instead.

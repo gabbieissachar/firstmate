@@ -35,8 +35,7 @@
 #   live roll   whether a live switch covers this session (parent, own)
 #   last roll   newest entry for it in either home's state/rollover/audit.log
 #   typed line  whether a line could reach its tab, and why not, going by the
-#               home's own state/.primary-control when it names the running
-#               session, else by the record its parent holds
+#               record bin/fm-ring-idle-lib.sh picks for a leader
 #
 # One verdict per home, the first that applies; `problems` lists all of them:
 #   not-a-session  no running session in this home
@@ -300,18 +299,12 @@ last_roll_json() {  # <index>
 
 # Whether a line could be typed into the home's tab, read the way
 # bin/fm-ring-idle-lib.sh finds it and typing nothing. The one seam to replace
-# with that route's own reason once it exports one. A registration that names
-# the running session comes first: the parent's record can still name the Herdr
-# session the home has since left.
+# with that route's own reason once it exports one.
 TYPED_REASON=
-typed_line() {  # <meta|-> <home> <harness> <session-id> <registration>
+typed_line() {  # <meta|-> <home> <harness> <session-id>
   local record harness=$3 sid=$4 backend session state
   TYPED_REASON=
-  if [ "$5" = current ]; then
-    record="$2/state/.primary-control"
-  else
-    record=$(fm_ring_idle_leader_record "$1" "$2")
-  fi
+  record=$(fm_ring_idle_leader_record "$1" "$2")
   if [ -z "$record" ]; then
     TYPED_REASON="no record names its tab (it is not registered for rollover)"
     return 1
@@ -508,7 +501,7 @@ EOF
         unread=true
       fi
 
-      if typed_line "$meta" "$home" "$harness" "$sid" "$registration"; then typed=true; else typed_reason=$TYPED_REASON; fi
+      if typed_line "$meta" "$home" "$harness" "$sid"; then typed=true; else typed_reason=$TYPED_REASON; fi
 
       case "$sid" in
         ''|*[!A-Za-z0-9_-]*) ;;

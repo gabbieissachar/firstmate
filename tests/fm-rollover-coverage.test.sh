@@ -487,21 +487,27 @@ test_own_registration_first() {
   pane live w1:p2 sid-moved
   fm_write_meta "$LEADER_HOME/state/.primary-control" "backend=herdr" "harness=claude" \
     "herdr_session=live" "window=live:w1:p2" "session_id=sid-moved"
-  # A registration of an earlier session is not trusted over the parent's record.
+  # A registration of an earlier session still says which Herdr session to look
+  # in; the tab there is proven by the running session's id.
   leader earlier sid-earlier w1:p3 arming idle gone; watching "$LEADER_HOME"
   pane live w1:p4 sid-earlier
   fm_write_meta "$LEADER_HOME/state/.primary-control" "backend=herdr" "harness=claude" \
     "herdr_session=live" "window=live:w1:p4" "session_id=sid-before"
+  # A registration naming a stopped Herdr session leaves the parent's record.
+  leader left sid-left w1:p5 arming idle gone; watching "$LEADER_HOME"
+  fm_write_meta "$LEADER_HOME/state/.primary-control" "backend=herdr" "harness=claude" \
+    "herdr_session=older" "window=older:w1:p6" "session_id=sid-left"
   : > "$WORLD/herdr/gone.stopped"
+  : > "$WORLD/herdr/older.stopped"
 
   OUT=$(run_report --json) || fail "the report failed"
   assert_equals "covered current true" "$(row leader-moved '"\(.verdict) \(.registration) \(.typed_line.reachable)"')" \
-    "the registration that names the running session wins: $(row leader-moved .)"
-  assert_equals "unreachable other-session" "$(row leader-earlier '"\(.verdict) \(.registration)"')" \
-    "an earlier session's registration does not: $(row leader-earlier .)"
-  assert_equals "Herdr session gone is not running, so its tab cannot be read" "$(row leader-earlier .typed_line.reason)" \
-    "the parent's record is the one read then"
-  pass "a home's own registration is read first"
+    "the registration whose Herdr session runs wins: $(row leader-moved .)"
+  assert_equals "covered other-session true" "$(row leader-earlier '"\(.verdict) \(.registration) \(.typed_line.reachable)"')" \
+    "an earlier session's registration still finds the tab: $(row leader-earlier .)"
+  assert_equals "Herdr session gone is not running, so its tab cannot be read" "$(row leader-left .typed_line.reason)" \
+    "a stopped one leaves the parent's record: $(row leader-left .)"
+  pass "a home's own registration is read first while its Herdr session runs"
 }
 
 # With nothing to watch there is no loop, so a home's own roll pass never runs.
