@@ -97,7 +97,7 @@
 #
 # Sourced by bin/fm-send.sh, bin/fm-control.sh, bin/fm-teardown.sh,
 # bin/fm-pr-merge.sh, bin/fm-merge-local.sh, bin/fm-spawn.sh, bin/fm-lock.sh,
-# and bin/fm-lease.sh. Callers must have $STATE resolved before calling. No side
+# bin/fm-lease.sh, and bin/fm-answer-authority-lib.sh. Callers must have $STATE resolved before calling. No side
 # effects on source. set -u / set -e safe.
 
 # Distinct from usage errors (2), the gate refusal (3), and fm-send's

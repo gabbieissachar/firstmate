@@ -70,7 +70,7 @@
 # tests/fm-gate-refuse.test.sh strips the bypass so it still verifies real refusal.
 #
 # Sourced by the fleet lifecycle entrypoints, session-start hooks,
-# bin/fm-lab-home.sh, and the tests.
+# bin/fm-lab-home.sh, bin/fm-answer-authority-lib.sh, and the tests.
 # No side effects on source. set -u / set -e safe. The refusal is a hard exit,
 # not a return, because an unpermitted gate call cannot safely mutate the fleet.
 

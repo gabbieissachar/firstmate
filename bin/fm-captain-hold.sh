@@ -61,6 +61,10 @@
 # --until`, so a "revisit later" answer is stored as a date instead of a live
 # card.
 #
+# `answer`, `answers` and `bind` are not open to every caller: a task worker is
+# refused all three and the attended supervision branch the first two, before
+# anything is read or written. bin/fm-answer-authority-lib.sh owns the rule.
+#
 # `answer` records the captain's exact words and resolves the call in the same
 # act. It requires a non-empty captain decision file of at most 8192 bytes.
 # With config/hold-answer-words present, it also refuses a file holding only
@@ -300,6 +304,9 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 # shellcheck source=bin/fm-afk-contract.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-afk-contract.sh"
+# shellcheck source=bin/fm-answer-authority-lib.sh
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/fm-answer-authority-lib.sh"
 
 PARENT_HOLD_PUBLISHED=0
 publish_parent_hold() {  # <task-id> <occurrence> <verb> <note> [until-date]
@@ -1391,6 +1398,7 @@ remove_interrupted_answer_stamp() {  # <task-id>
 
 command_answer() {
   local id=${1:-} decision_file='' release=0 show state hold_kind body outcome recorded_mode occurrence
+  fm_answer_require_authority "fm-captain-hold.sh answer" || exit 1
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -1545,6 +1553,7 @@ read_binding() {  # <source-id>
 
 command_bind() {
   local source=${1:-} origin=${2:-} dest tmp
+  fm_answer_refuse_worker "fm-captain-hold.sh bind" || exit 1
   [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { usage >&2; exit 2; }
   validate_source_id "$source"
   if [ -z "$origin" ] || [ "$origin" = --any-origin ]; then
@@ -1610,6 +1619,7 @@ command_answers() {
   local origin='' source='' row rest key answer label mode id show state hold_kind body digest legacy_digest legacy_key
   local recorded_digest recorded_mode occurrence tmp err closed=0 skipped=0 reason release_flag tab=$'\t'
   local resolve_rc
+  fm_answer_require_authority "fm-captain-hold.sh answers" || exit 1
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --source) shift; source=${1:-} ;;

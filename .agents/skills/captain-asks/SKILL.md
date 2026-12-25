@@ -43,4 +43,5 @@ It is additive: write the prose cards exactly as before, including the `Reply wi
 - Replace a card with `open --revises <ask-id>#KEY`; the old card becomes superseded.
 - Retire an ask that no longer needs an answer with `withdraw <ask-id> --reason <text>`.
 - A worker never runs `open` unless the captain works with it directly in its window; its cards go through you, and you write the record when you relay them.
+- A worker never runs `answered`, captain-driven or not: it puts the captain's words in its report and you record them.
 - If you forget `answered`, nothing is lost: the reader shows the ask as answered in chat with the record not closed, and counts the lag per home.

@@ -65,6 +65,10 @@
 # and every reply the record received, verbatim, and is kept beside the record
 # as <id>.close-<task>.txt.
 #
+# Only the home's supervisor records a reply: `answered` is refused for a task
+# worker, captain-driven or not, and for the attended supervision branch, before
+# anything is written (bin/fm-answer-authority-lib.sh owns the rule).
+#
 # ANSWERED reads the reply with the reader's grammar (`\b(KEY)\s*=\s*([^;\n]*)`)
 # and finds the open cards in this home that carry those keys, so no id is
 # remembered; give <ask-id> to restrict it. A key that matches no open card makes
@@ -122,6 +126,9 @@ FM_ASK_SCRIPT_DIR=$SCRIPT_DIR
 . "$SCRIPT_DIR/fm-leader-label-lib.sh"
 # shellcheck source=bin/fm-captain-ask-lib.sh
 . "$SCRIPT_DIR/fm-captain-ask-lib.sh"
+# This script runs without errexit, so a missing authority rule must stop it here.
+# shellcheck source=bin/fm-answer-authority-lib.sh
+. "$SCRIPT_DIR/fm-answer-authority-lib.sh" || exit 1
 
 print_header() {
   sed -n '2,/^set -u$/{/^set -u$/d;s/^# \{0,1\}//;p;}' "${BASH_SOURCE[0]}"
@@ -383,6 +390,7 @@ gate_still_current() {  # <task> <gate-cards-json>
 # --- answered ----------------------------------------------------------------
 cmd_answered() {
   local only=''
+  fm_answer_require_authority "fm-captain-ask.sh answered" || exit 1
   case "${1:-}" in
     '') ;;
     *) only=$1; require_id "$only"; shift ;;

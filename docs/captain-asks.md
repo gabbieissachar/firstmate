@@ -41,10 +41,11 @@ Each lives in one place.
 | The leader's `answered` call closes a record, with no prompt hook | the skill and `cmd_answered`; a hook would call the same command |
 | Skill plus pointer instead of full text in an always-loaded file | the `captain-asks` skill |
 | The wake marker ships with the first slice | `print_ack_marker` and `drain_verdict_begin` in `bin/fm-wake-drain.sh` |
-| Only leaders and captain-driven workers write records | the role check in `cmd_open` |
+| Leaders and captain-driven workers open records; only the home's supervisor records a reply | the role check in `cmd_open`; `bin/fm-answer-authority-lib.sh` |
 | The Firstmate half ships before the reader | not a code choice |
 
 ## Verification
 
 `tests/fm-captain-ask.test.sh` covers a two-card gate, a partial reply, `later`, tampering, a key collision, a key that matches no open card, a gate that is not an open captain call, the worker rule, the derived states and `list --all-homes`.
+`tests/fm-answer-authority.test.sh` covers who may record a reply, through `answered` and through `fm-captain-hold.sh`.
 `tests/fm-wake-drain-ack-marker.test.sh` covers the marker verdicts for the main and branch actors.
