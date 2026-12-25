@@ -146,6 +146,10 @@
 #                          hold's --until date has arrived; fires once per task
 #                          and date, kept across watcher restarts, and never for
 #                          an undated or Done hold (captain_hold_due_tick)
+#   check: call cards due: <line> - load the call-cards skill
+#                          opt-in config/call-cards: held calls still need a
+#                          card; at most once a local day and none while away
+#                          (call_cards_tick)
 #   check: process-event result captured: <keys>
 #                          a durably captured process-to-event result is queued
 #                          and has not been surfaced yet; reported once per
@@ -3813,6 +3817,45 @@ EOF
   fi
 }
 
+# Opt-in wake, once a local day, while held calls still need a card
+# (config/call-cards; bin/fm-call-cards.sh owns what is due). The day is kept in
+# STATE/.call-cards-day, so a restart does not repeat the wake, and is stored
+# also when nothing was due. A `due` that fails stores no day and is tried again
+# after CALL_CARDS_RETRY_SECS. Nothing is read while an away record exists.
+CALL_CARDS_RETRY_SECS=300
+CALL_CARDS_DUE_TIMEOUT_SECS=${CALL_CARDS_DUE_TIMEOUT_SECS:-20}
+CALL_CARDS_REMINDER=
+
+call_cards_tick() {  # [now-epoch], for deterministic clock callers
+  local now=${1:-} today day checked last line tmp
+  CALL_CARDS_REMINDER=
+  [ -e "$CONFIG/call-cards" ] || return 0
+  ! away_record_present || return 0
+  [ -n "$now" ] || fm_epoch_seconds_to now
+  today=$(date -d "@$now" +%Y-%m-%d 2>/dev/null || date -r "$now" +%Y-%m-%d 2>/dev/null) || return 0
+  day="$STATE/.call-cards-day"
+  [ "$(cat "$day" 2>/dev/null)" != "$today" ] || return 0
+  checked="$STATE/.call-cards-checked"
+  last=$(cat "$checked" 2>/dev/null || true)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  [ "${#last}" -le 12 ] || last=0
+  if [ "$last" -ne 0 ] && [ "$now" -ge "$last" ] && [ "$((now - last))" -lt "$CALL_CARDS_RETRY_SECS" ]; then
+    return 0
+  fi
+  printf '%s\n' "$now" > "$checked" || return 1
+  line=$(fm_run_timed "$CALL_CARDS_DUE_TIMEOUT_SECS" env FM_HOME="$FM_HOME" \
+    "$SCRIPT_DIR/fm-call-cards.sh" due 2>/dev/null) || return 0
+  if [ -n "$line" ]; then
+    CALL_CARDS_REMINDER="check: call cards due: $line - load the call-cards skill"
+    fm_wake_append check "call-cards-due:$today" "$CALL_CARDS_REMINDER" || return 1
+  fi
+  tmp=$(mktemp "$STATE/.call-cards-day.XXXXXX") || return 1
+  if ! printf '%s\n' "$today" > "$tmp" || ! mv -f "$tmp" "$day"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
 # The identity a re-surface throttle is bound to: the task's whole status-log
 # signature. Any new status event - a replacement wait, a fresh delivery, a
 # blocker - changes it and so starts its own window instead of inheriting the
@@ -5676,6 +5719,12 @@ while :; do
     exit 1
   }
   [ -z "$CAPTAIN_HOLD_DUE_REMINDER" ] || wake "$CAPTAIN_HOLD_DUE_REMINDER"
+
+  call_cards_tick || {
+    echo 'watcher: call-cards check failed' >&2
+    exit 1
+  }
+  [ -z "$CALL_CARDS_REMINDER" ] || wake "$CALL_CARDS_REMINDER"
 
   # Endpoint liveness runs before queue observation: a positively dead or
   # missing secondmate endpoint is relaunched here on a bounded cadence, which

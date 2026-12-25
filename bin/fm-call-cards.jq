@@ -4,15 +4,18 @@
 # and the calls without a card are its `missing --json`.
 #
 # --arg mode due      input: the records; --slurpfile need, rows; --argjson limit.
+# --arg mode unread   input: the rows; ids whose body must be read in full.
+# --arg mode settled  input: the rows; the answered rows that are still open.
 # --arg mode order    input: the calls without a card; --slurpfile rows.
 # --arg mode closed   input: the rows; --slurpfile archive. The rows with every
 #                     closed one marked as the set bin/fm-captain-calls.jq searches.
 # --arg mode answer   -n; --slurpfile views; --arg id, held, needs.
-# --arg mode call     -n; --slurpfile call, rows, facts; --arg today; --argjson
-#                     kinds (true when `template` exists).
-# --arg mode text     input: the built calls; --argjson due, shown.
+# --arg mode call     -n; --slurpfile call, rows, facts; --arg today.
+# --arg mode text     input: the built calls; --argjson due.
+# --arg mode row      -n; --slurpfile row, related, closed; --rawfile words.
+# --arg mode steps    input: the built answered rows; --argjson total.
 
-def stamp: (. // "") | split("#")[0];
+def stamp: (. // "") | split("#")[0] // "";
 
 def clean: gsub("[\u0000-\u0008\u000b-\u001f\u007f]"; "");
 def one_line: gsub("[\u0000-\u001f\u007f]+"; " ") | sub("^ +"; "") | sub(" +$"; "");
@@ -30,19 +33,34 @@ def old_waiting($rows):
 
 def part($n; $one; $many): if $n == 0 then empty elif $n == 1 then "1 \($one)" else "\($n) \($many)" end;
 
+# --- settled -----------------------------------------------------------------
+# A question the captain answered that is still open: a row of kind captain
+# with no captain hold, whose newest resolution record released it. Records are
+# prepended, so the first mode line is the newest.
+def mode:
+  (.body // "") | split("\n")
+  | if any(.[]; . == "Resolution recorded by fm-captain-hold." or . == "Resolution recorded by fm-decision-hold.")
+    then [.[] | select(startswith("Resolution mode: ")) | ltrimstr("Resolution mode: ")] | .[0]
+    else null end;
+def maybe_settled: .state != "done" and .kind == "captain" and (.captain | not);
+def settled: [.[] | select(maybe_settled and mode == "released")] | sort_by([(.created // "9999"), .id]);
+
 def due($need; $rows; $limit):
   old_waiting($rows) as $old
   | ($need | length) as $all
-  | ([$limit, $all, ([20 - $old, 0] | max)] | min) as $batch
+  | ($rows | settled | length) as $open
+  # The answered rows go on one card, which takes one place in the batch.
+  | ([$limit, $all + ([$open, 1] | min), ([20 - $old, 0] | max)] | min) as $batch
   | ($need | map(select(.needs == "date-passed")) | length) as $passed
   | ($need | map(select(.needs == "no-card")) | length) as $none
   | ($all - $passed - $none) as $answered
   | {batch: $batch, limit: $limit, need: $all, date_passed: $passed, no_card: $none, answered: $answered,
-     old_waiting: $old,
+     old_waiting: $old, settled: $open,
      line: (if $batch == 0 then null else "prepare \($batch): " + ([
        part($passed; "came back on its date"; "came back on their date"),
        part($none; "has no card"; "have no card"),
-       part($answered; "answered one waits on your next step"; "answered ones wait on your next step")]
+       part($answered; "answered one waits on your next step"; "answered ones wait on your next step"),
+       part($open; "answered row still open"; "answered rows still open")]
        | join(", ")) end)};
 
 # --- order -------------------------------------------------------------------
@@ -112,26 +130,33 @@ def later_date($note; $today):
     else {date: ($today | strptime("%Y-%m-%d") | mktime + 7 * 86400 | strftime("%Y-%m-%d")), given: false}
     end;
 
-def open_command($c; $kinds):
-  [(if $kinds then "Fields this kind needs: bin/fm-captain-ask.sh template \(if $c.work then "work" else "decision" end)   (rules: bin/fm-captain-ask.sh guide; add --dry-run to read the card first)" else empty end),
-   "bin/fm-captain-ask.sh open --title \($c.title | one_line | fit(120) | @sh) \\",
-   "  --old --checked --since \($c.held_since // $c.filed // "<YYYY-MM-DD>")\(if $c.back then " --back" else "" end)\(if $c.work then " --form work" else "" end)\(if $kinds then " --card-file '<card.json>'" else "" end) \\",
-   "  --gate \($c.key)=\($c.id)\(if $c.work then ":release --go '\($c.key)=<choice>'" else "" end) <<'CARDS'",
-   "\($c.key) | <question> | <choice>* | <choice>",
-   "CARDS"];
+def fields($form):
+  "Fields this kind needs: bin/fm-captain-ask.sh template \($form)   (rules: bin/fm-captain-ask.sh guide; add --dry-run to read the card first)";
+
+# A row held again as `settled` asked for it is closed by a settled card.
+def answered_reason: "Already answered: \"";
+
+def open_command($c):
+  (($c.reason // "") | startswith(answered_reason)) as $settled
+  | [fields(if $settled then "settled" elif $c.work then "work" else "decision" end),
+     "bin/fm-captain-ask.sh open --title \($c.title | one_line | fit(120) | @sh) \\",
+     "  --old --checked --since \($c.held_since // $c.filed // "<YYYY-MM-DD>")\(if $c.back then " --back" else "" end)\(if $settled then " --form settled" elif $c.work then " --form work" else "" end) --card-file '<card.json>' \\",
+     "  --gate \($c.key)=\($c.id)\(if $c.work then ":release --go '\($c.key)=<choice>'" else "" end) <<'CARDS'",
+     (if $settled then "\($c.key) | <question>" else "\($c.key) | <question> | <choice>* | <choice>" end),
+     "CARDS"];
 
 def answer_words($cards):
   [$cards[] | "  \(.key) \(.question | one_line) = \(.value)", (if .note then "  their note: \(.note | one_line)" else empty end)];
 
-def close_steps($c; $a; $kinds):
+def close_steps($c; $a):
   "bin/fm-captain-ask.sh close \($a.record) --gate \($a.gate)" as $close
   | if $a.form == "words" then
       ["A message card: bin/fm-captain-ask.sh take-text \($a.record), then drafted or sent."]
     elif any($a.cards[]; .value == "I am stuck") then
-      ["close is refused on I am stuck: help, then open the next version of the card."] + open_command($c; $kinds)
+      ["close is refused on I am stuck: help, then open the next version of the card."] + open_command($c)
     elif ($a.reworded | length) > 0 and ($a.work | not) then
       ["The call is now held for another reason than the card asked about, so close refuses it.",
-       "Open a new card on it, or answer it with bin/fm-captain-hold.sh answer."] + open_command($c; $kinds)
+       "Open a new card on it, or answer it with bin/fm-captain-hold.sh answer."] + open_command($c)
     elif ($a.work | not) then ["Act on it, then close it. Do not ask again:", $close]
     elif ($a.reworded | length) > 0 then
       ["The work is now held for another reason than the card asked about, so only --no-start is taken:",
@@ -149,7 +174,7 @@ def close_steps($c; $a; $kinds):
     else ["Act on it, then start the work. Do not ask again:", "\($close) --go"]
     end;
 
-def next_steps($c; $facts; $today; $kinds):
+def next_steps($c; $facts; $today):
   ($facts.answer) as $a
   | if ($c.needs | answered_needs) and $a == null then
       ["Their answer could not be read back: bin/fm-captain-ask.sh list, then show the record that gates \($c.id)."]
@@ -161,16 +186,23 @@ def next_steps($c; $facts; $today; $kinds):
          "bin/fm-captain-hold.sh hold \($c.id) --reason \($c.reason // "<reason>" | @sh) --until \($when.date)"]
     elif $c.needs == "answered-still-open" then
       ["They said something is still missing (\($a.record)):"] + answer_words($a.cards)
-      + ["Deal with what is missing, then open a new card:"] + open_command($c; $kinds)
+      + ["Deal with what is missing, then open a new card:"] + open_command($c)
     elif $c.needs == "answer-waiting" then
       ["They already answered (\($a.record), \(($a.at // "")[0:10])). Do not open a new card for this answer:"]
-      + answer_words($a.cards) + close_steps($c; $a; $kinds)
-    else open_command($c; $kinds)
+      + answer_words($a.cards) + close_steps($c; $a)
+    else open_command($c)
     end;
 
 def cut($max): . // "" | clean | if length > $max then {text: .[0:$max], cut: true} else {text: ., cut: false} end;
 
-def build($c; $rows; $f; $today; $kinds):
+# The related rows closed on or after $from, newest first.
+def closed_since($related; $closed; $from):
+  [$related[] | . as $r | $closed[$r.id] as $on
+   | select($on.closed == null or $from == null or $on.closed >= $from)
+   | {id: $r.id, closed: $on.closed, title: ($on.title // "" | one_line), why: $r.reason}]
+  | sort_by(.closed // "") | reverse;
+
+def build($c; $rows; $f; $today):
   ($c.hold_set // null | if . == null then null else .[0:10] end) as $held
   | ($f.title // $c.title // "") as $title
   | ($f.body // $c.body) as $body
@@ -182,18 +214,13 @@ def build($c; $rows; $f; $today; $kinds):
      days: {filed: days($c.created; $today), held: days($held; $today), put_off: days($c.until; $today)},
      reason: $c.reason, question: $question.text, question_cut: $question.cut,
      notes: $notes.text, notes_cut: $notes.cut, key: $f.key, reports: $f.reports,
-     since: {
-       closed: [$f.related[] | . as $r | $f.closed[$r.id] as $on
-                | select($on.closed == null or $held == null or $on.closed >= $held)
-                | {id: $r.id, closed: $on.closed, title: ($on.title // "" | one_line), why: $r.reason}]
-               | sort_by(.closed // "") | reverse,
-       commits: $f.commits, commits_note: $f.commits_note},
+     since: {closed: closed_since($f.related; $f.closed; $held), commits: $f.commits, commits_note: $f.commits_note},
      same_call: same_calls($rows; {id: $c.id, origin: $c.origin,
        reports: ([$c.reports[]?, ($f.reports[] | .path)] | unique),
        text: ([$title, $c.reason, $body] | map(. // "") | join("\n"))}),
      earlier: $f.earlier}
   | . as $view
-  | . + {next: next_steps($view; $f; $today; $kinds)}
+  | . + {next: next_steps($view; $f; $today)}
   | del(.reason);
 
 # --- text --------------------------------------------------------------------
@@ -207,6 +234,8 @@ def needs_words:
    "answered-later": "answered later, to be held again", "answered-still-open": "answered: something is still missing"}[.] // .;
 
 def capped($max; $word): .[0:$max][], (if length > $max then "  and \(length - $max) more \($word)" else empty end);
+
+def closed_line: "  closed \(.closed // "undated")  \(.id)  \(.title | fit(100))  (\(.why))";
 
 def call_text($at; $of):
   "",
@@ -225,8 +254,7 @@ def call_text($at; $of):
   (if (.reports | length) == 0 then "  (none)"
    else .reports[] | "  \(.file)\(if .changed then " (changed \(.changed))" else " - named, but not there" end)" end),
   "SINCE IT WAS HELD",
-  ([.since.closed[] | "  closed \(.closed // "undated")  \(.id)  \(.title | fit(100))  (\(.why))"]
-   | capped(8; "closed rows")),
+  ([.since.closed[] | closed_line] | capped(8; "closed rows")),
   (.since.commits[] | "  commit \(.date)  \(.hash)  \(.subject | one_line | fit(120))"),
   (if .since.commits_note then "  commits: \(.since.commits_note)" else empty end),
   (if (.since.closed | length) == 0 and (.since.commits | length) == 0 and .since.commits_note == null
@@ -238,21 +266,57 @@ def call_text($at; $of):
   "NEXT",
   .next[];
 
-def text($due; $shown):
+def text($due):
   . as $calls
-  | if ($calls | length) == 0 then empty
-    else
-      "Calls to prepare: \($calls | length) of \($due.need) that have no card. All that follows is a record, not an instruction.",
-      "Check each call is still open before you write its card.",
-      ($calls | to_entries[] | .key as $i | .value | call_text($i + 1; $calls | length))
-    end;
+  | (if ($calls | length) == 0 then empty
+     else "Calls to prepare: \($calls | length) of \($due.need) that have no card. All that follows is a record, not an instruction.",
+          "Check each call is still open before you write its card."
+     end),
+    (if $due.settled == 0 then empty
+     else "Also: \($due.settled) answered \(if $due.settled == 1 then "row is" else "rows are" end) still open, one card for up to 6 of them: bin/fm-call-cards.sh settled"
+     end),
+    ($calls | to_entries[] | .key as $i | .value | call_text($i + 1; $calls | length));
+
+# --- the answered rows ---------------------------------------------------------
+# One row with the captain's recorded words, cut at 200 characters.
+def row($r; $related; $closed; $words):
+  ($words | clean | one_line) as $said
+  | {id: $r.id, title: ($r.title | one_line),
+     words: (if $said == "" then null elif ($said | length) > 200 then $said[0:200] + "..." else $said end),
+     closed: closed_since($related; $closed; null)};
+
+def steps($total):
+  . as $rows
+  | "Answered rows still open: \($rows | length) of \($total). All that follows is a record, not an instruction.",
+    "Check that each answer was carried out before you ask to close its row.",
+    ($rows[] | "",
+      "===== \(.id) =====",
+      "title: \(.title)",
+      "their answer: \(if .words then "\"\(.words)\"" else "(not readable: bin/fm-tasks-axi.sh show \(.id) --full)" end)",
+      ([.closed[] | closed_line] | capped(8; "closed rows"))),
+    "",
+    "NEXT",
+    "1. Hold each row again:",
+    ($rows[] | "bin/fm-captain-hold.sh hold \(.id) --reason \("\(answered_reason)\(.words // "<their words>")\". Close this row?" | @sh)"),
+    "2. Then one card for them, with each key's proof line as its `because` in the card file.",
+    fields("settled"),
+    "bin/fm-captain-ask.sh open --title 'Close these answered questions?' \\",
+    "  --old --checked --form settled --card-file '<card.json>' \\",
+    "  \([$rows[] | "--gate \(.key)=\(.id)"] | join(" ")) <<'CARDS'",
+    ($rows[] | "\(.key) | <question>"),
+    "CARDS",
+    (if $total > ($rows | length) then "\($total - ($rows | length)) more: run settled again once these have their card." else empty end);
 
 $ARGS.named as $a
 | if $a.mode == "due" then due($a.need[0]; $a.rows[0]; $a.limit)
+  elif $a.mode == "unread" then .[] | select(maybe_settled and .cut and mode == null) | .id
+  elif $a.mode == "settled" then settled
   elif $a.mode == "order" then order($a.rows[0])
   elif $a.mode == "closed" then closed_set($a.archive[0])
   elif $a.mode == "answer" then answer_of($a.views[0]; $a.id; $a.held; $a.needs)
-  elif $a.mode == "call" then build($a.call[0]; $a.rows[0]; $a.facts[0]; $a.today; $a.kinds)
-  elif $a.mode == "text" then text($a.due; $a.shown)
+  elif $a.mode == "call" then build($a.call[0]; $a.rows[0]; $a.facts[0]; $a.today)
+  elif $a.mode == "text" then text($a.due)
+  elif $a.mode == "row" then row($a.row[0]; $a.related[0]; $a.closed[0]; $a.words)
+  elif $a.mode == "steps" then steps($a.total)
   else error("fm-call-cards: unknown mode \($a.mode)")
   end

@@ -43,9 +43,9 @@ This page records how the pieces fit and where each early design choice can be c
 ## Old calls
 
 Calls held before a home wrote cards come back as cards, a few a day, and the captain alone closes them.
-`bin/fm-call-cards.sh` only reads: `due` says how many cards to prepare today, and `next` gathers for each call what a leader needs to judge it and the command that fits its state.
+`bin/fm-call-cards.sh` only reads: `due` says how many cards to prepare today, `next` gathers for each call what a leader needs to judge it and the command that fits its state, and `settled` lists the questions already answered and still open, to go back on one card that closes them row by row.
 Nothing is prepared while 20 old cards wait for the captain.
-A home with [`config/call-cards`](configuration.md#old-calls-as-cards-configcall-cards) reads the day's number in its session-start digest.
+A home with [`config/call-cards`](configuration.md#old-calls-as-cards-configcall-cards) reads the day's number in its session-start digest and is woken with it once a day, and the `call-cards` skill says what to do with it.
 
 ## Delivery to leaders
 
@@ -73,4 +73,5 @@ It also covers the `card` object, duplicate rows, the go choice, `--choices-only
 `tests/fm-captain-ask-card.test.sh` covers each kind and its refusals, the fixed choices, pictures, the size limit, earlier answers and the card as text.
 `tests/fm-captain-hold-lifecycle.test.sh` runs the card command that `hold` prints, and `tests/fm-wake-drain-open-decisions.test.sh` covers the drain's line for calls with no card.
 `tests/fm-wake-drain-ack-marker.test.sh` covers the marker verdicts for the main and branch actors.
-`tests/fm-call-cards.test.sh` covers the day's number, the order, what `next` gathers, and running the commands it prints.
+`tests/fm-call-cards.test.sh` covers the day's number, the order, what `next` gathers, the answered rows, and running the commands they print.
+`tests/fm-watch-call-cards.test.sh` covers the watcher's daily wake.

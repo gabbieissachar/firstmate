@@ -28,6 +28,7 @@ These skills are not captain-invocable; load them only at their precise triggers
 - `captain-hold-lifecycle` - load before treating an investigation or visual review as complete, before ending a visual review that exposed a captain decision, when recording or routing the captain's answer, and on any `RECORD DIVERGENCE` line from the wake drain.
 - `captain-asks` - load before sending the captain keyed decision cards (`Z1`, `Z2`), after holding a call for the captain, and when the captain's keyed reply arrives.
 - `card-guide` - load just before writing a card for the captain: any `fm-captain-ask.sh open` with a `--form`.
+- `call-cards` - load on a `check: call cards due` wake, and before preparing cards for calls that were already held.
 - `away-quiet-supervision` - load whenever /afk or /quiet is invoked, an away or quiet record exists, or a marked away-supervisor message arrives.
 - `process-event-sources` - load before arming a long-polling source, before registering a deterministic condition->action watch (do X as soon as Y is true), on any `procevent <adapter> <source-id> <sequence>` check wake, and on any `process-event source stranded` or `process-event source failed to start` check wake.
   Never run a registered source's blocking command yourself in a conversational turn.

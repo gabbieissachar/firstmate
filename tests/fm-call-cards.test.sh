@@ -87,14 +87,30 @@ steps() {  # <next-json> <task>: the NEXT lines
   of "$1" "$2" '.next[]'
 }
 
+# Write a card file that holds what its kind needs, and print its path.
+card_file() {  # <home> <decision|work> <key>
+  local file="$1/card-$3.json"
+  case "$2" in
+    work)
+      jq -n '{short: "Start it", why: "it is ready", work: {builds: "a shed"}, advice: "I recommend yes."}' ;;
+    *)
+      jq -n --arg k "$3" '{short: "Which one", why: "work waits", advice: "I recommend yes.",
+        serious: {level: "low", words: "nothing breaks"}, notice: "nothing",
+        q: {($k): {choices: {yes: {gets: "it", gives: "time"}, no: {gets: "time", gives: "it"}}}}}' ;;
+  esac > "$file"
+  printf '%s' "$file"
+}
+
 # Fill the blanks of the printed `open` command and run it.
 open_printed() {  # <home> <next-json> <task>
-  local home=$1 command
+  local home=$1 command key form=decision
   command=$(steps "$2" "$3" | sed -n '/^bin\/fm-captain-ask.sh open /,/^CARDS$/p')
   [ -n "$command" ] || fail "next printed no open command for $3"
+  key=$(key_of "$2" "$3")
+  case "$command" in *'--form work'*) form=work ;; esac
   command=$(printf '%s\n' "$command" \
-    | sed -e "1s|^bin/|$ROOT/bin/|" -e 's/<question>/Which one?/' -e 's/<choice>\*/yes*/' \
-      -e 's/| <choice>$/| no/' -e "s/=<choice>'/=yes'/")
+    | sed -e "1s|^bin/|$ROOT/bin/|" -e "s|'<card.json>'|'$(card_file "$home" "$form" "$key")'|" \
+      -e 's/<question>/Which one?/' -e 's/<choice>\*/yes*/' -e 's/| <choice>$/| no/' -e "s/=<choice>'/=yes'/")
   env_of "$home" bash -c "$command" >/dev/null 2>&1 || fail "the printed open command for $3 was refused: $command"
 }
 
@@ -102,6 +118,15 @@ answer() {  # <home> <reply> [answered args...]
   local home=$1 reply=$2
   shift 2
   printf '%s\n' "$reply" | ask "$home" answered "$@" >/dev/null 2>&1 || fail "fixture: could not answer $reply"
+}
+
+key_of() {  # <next-json> <task>: the free key next gave the call
+  of "$1" "$2" '.key'
+}
+
+# The key an opened card got, read back from the records.
+key_for() {  # <home> <task>
+  ask "$1" list --json | jq -r --arg t "$2" '.[] | .cards[] | select(.gate.task == $t) | .key'
 }
 
 task_state() {  # <home> <task>
@@ -144,24 +169,26 @@ test_the_batch_is_the_smallest_of_three_limits() {
   # 19 old cards wait, so there is room for one more; a card that is not old
   # takes no room.
   for i in $(seq 1 19); do
-    printf 'Z%s | Old question %s?\n' "$i" "$i" \
-      | ask "$home" open --title "Old $i" --old --checked >/dev/null 2>&1 || fail "fixture: old card $i"
+    printf 'Z%s | Old question %s? | yes* | no\n' "$i" "$i" \
+      | ask "$home" open --title "Old $i" --old --checked --card-file "$(card_file "$home" decision "Z$i")" \
+        >/dev/null 2>&1 || fail "fixture: old card $i"
   done
-  printf 'Y1 | New question?\n' | ask "$home" open --title New --checked >/dev/null 2>&1 || fail "fixture: new card"
+  printf 'Y1 | New question?\n' | ask "$home" open --title New >/dev/null 2>&1 || fail "fixture: new card"
   out=$(cards "$home" due --json)
   assert_equals '1,19' "$(printf '%s' "$out" | jq -r '[.batch, .old_waiting] | join(",")')" \
     "old cards that wait did not take the room"
 
   # The twentieth is gated: it takes the last place, and the batch stops.
-  printf 'X1 | Old and gated?\n' | ask "$home" open --title Gated --old --checked --gate X1=first >/dev/null 2>&1 \
-    || fail "fixture: gated old card"
+  printf 'X1 | Old and gated? | yes* | no\n' \
+    | ask "$home" open --title Gated --old --checked --card-file "$(card_file "$home" decision X1)" --gate X1=first \
+      >/dev/null 2>&1 || fail "fixture: gated old card"
   out=$(cards "$home" due) || fail "due failed with 20 waiting"
   assert_equals '' "$out" "more cards were asked for while 20 old ones wait"
   assert_contains "$(cards "$home" next 2>&1)" "20 old cards wait" "next did not say what stops it"
   assert_contains "$(cards "$home" next --limit 1 2>/dev/null)" "===== 1 of 1:" "--limit did not list a call anyway"
 
   # An answered old card waits for the captain no longer.
-  answer "$home" 'Z1=done with it'
+  answer "$home" 'Z1=yes'
   assert_equals 1 "$(cards "$home" due --json | jq -r '.batch')" "an answered old card still took room"
   pass "the batch is the smallest of the configured number, the calls, and the room 20 old cards leave"
 }
@@ -349,19 +376,15 @@ test_an_answered_call_prints_the_step_that_fits() {
     open_printed "$home" "$json" "$id"
     json=$(all_calls "$home")
   done
-  # The keys the open cards got, read back from the records.
-  key_for() {
-    ask "$home" list --json | jq -r --arg t "$1" '.[] | .cards[] | select(.gate.task == $t) | .key'
-  }
-  answer "$home" "$(key_for free-text)=neither, ask the roofer" --choices-only
-  answer "$home" "$(key_for missing-part)=still-open"
-  answer "$home" "$(key_for later-dated)=later
+  answer "$home" "$(key_for "$home" free-text)=neither, ask the roofer" --choices-only
+  answer "$home" "$(key_for "$home" missing-part)=still-open"
+  answer "$home" "$(key_for "$home" later-dated)=later
 Note: ask again on 2026-04-01"
-  answer "$home" "$(key_for later-bare)=later"
-  answer "$home" "$(key_for said-no)=no"
-  answer "$home" "$(key_for go-but)=yes
+  answer "$home" "$(key_for "$home" later-bare)=later"
+  answer "$home" "$(key_for "$home" said-no)=no"
+  answer "$home" "$(key_for "$home" go-but)=yes
 Note: not before Friday"
-  answer "$home" "$(key_for own-words)=after the audit" --choices-only
+  answer "$home" "$(key_for "$home" own-words)=after the audit" --choices-only
 
   json=$(all_calls "$home")
   lines=$(steps "$json" free-text)
@@ -406,6 +429,83 @@ Note: not before Friday"
   pass "an answered call prints the close, no-start, go or re-hold step its answer allows, and each runs"
 }
 
+# Answer a call as the captain did and leave the row open, as `answer
+# --release` does.
+released() {  # <home> <task> <words>
+  local home=$1 task=$2
+  printf '%s\n' "$3" > "$home/decision.txt"
+  env_of "$home" "$ROOT/bin/fm-captain-hold.sh" answer "$task" --release --decision-file "$home/decision.txt" \
+    >/dev/null 2>&1 || fail "fixture: could not release $task"
+}
+
+test_answered_rows_come_back_on_one_settled_card() {
+  local home i out lines
+  home=$(make_home settled)
+  out=$(cards "$home" settled 2>&1) || fail "settled failed with no rows"
+  assert_contains "$out" "no answered row is still open" "settled did not say why it printed nothing"
+
+  work "$home" released-work 'start it'
+  released "$home" released-work 'yes, start it'
+  for i in 1 2 3 4 5 6 7 8; do
+    question "$home" "asked-$i" "question $i"
+    released "$home" "asked-$i" $'Yes (the "first" one).\nThen say so.'
+  done
+  assert_equals 'prepare 1: 8 answered rows still open' "$(cards "$home" due)" \
+    "the answered rows do not take one place in the batch"
+  assert_equals '[]' "$(cards "$home" next --json)" "next took the settled card's place"
+  assert_contains "$(cards "$home" next)" "bin/fm-call-cards.sh settled" "next did not point at the answered rows"
+
+  out=$(cards "$home" settled) || fail "settled failed"
+  assert_contains "$out" "Answered rows still open: 6 of 8" "the rows are not six with a count"
+  assert_contains "$out" "2 more: run settled again" "the rows left over are not named"
+  assert_not_contains "$out" released-work "a released piece of work was listed as a question"
+  assert_contains "$out" 'their answer: "Yes (the "first" one). Then say so."' "the recorded words are missing"
+  assert_equals 6 "$(printf '%s\n' "$out" | grep -c '^bin/fm-captain-hold.sh hold ')" "one re-hold per row"
+
+  # The two printed steps: hold each again, then the one card.
+  lines=$(printf '%s\n' "$out" | grep '^bin/fm-captain-hold.sh hold ' | sed "s|^bin/|$ROOT/bin/|")
+  env_of "$home" bash -c "$lines" >/dev/null 2>&1 || fail "the printed re-holds were refused: $lines"
+  printf '%s' '{"short":"Close answered rows","why":"they still show as open","q":{' > "$home/card.json"
+  for i in 1 2 3 4 5 6; do
+    printf '"A%s":{"because":"it is done"}%s' "$i" "$([ "$i" = 6 ] || printf ,)" >> "$home/card.json"
+  done
+  printf '}}' >> "$home/card.json"
+  lines=$(printf '%s\n' "$out" | sed -n '/^bin\/fm-captain-ask.sh open /,/^CARDS$/p' \
+    | sed -e "s|^bin/|$ROOT/bin/|" -e "s|'<card.json>'|'$home/card.json'|" -e 's/<question>/Close it?/')
+  env_of "$home" bash -c "$lines" >/dev/null 2>&1 || fail "the printed settled card was refused: $lines"
+  assert_equals 'prepare 1: 2 answered rows still open' "$(cards "$home" due)" \
+    "the rows on the card still count"
+
+  answer "$home" 'A1=close it
+A2=still-open'
+  assert_equals 'done' "$(task_state "$home" asked-1)" "close it left its row open"
+  assert_equals 'queued' "$(task_state "$home" asked-2)" "still-open closed its row"
+  lines=$(steps "$(all_calls "$home")" asked-2)
+  assert_contains "$lines" "--form settled" "a row still open did not get a settled card again"
+  pass "answered rows come back six to a card, and each is closed or kept by its own answer"
+}
+
+# A call held before the stamp existed, or by tasks-axi alone, has no
+# `Captain hold set:` line.
+test_a_call_held_without_a_stamp_comes_back_once() {
+  local home json
+  home=$(make_home unstamped)
+  axi "$home" add old-call 'Red or blue' --kind captain
+  axi "$home" hold old-call --reason 'red or blue' --kind captain
+  assert_equals 'prepare 1: 1 has no card' "$(cards "$home" due)" "a call with no stamp was not listed"
+  json=$(all_calls "$home")
+  open_printed "$home" "$json" old-call
+  assert_equals '' "$(cards "$home" due)" "a carded call with no stamp was listed again"
+  assert_equals 1 "$(cards "$home" due --json | jq -r '.old_waiting')" "its card does not wait"
+  answer "$home" "$(key_for "$home" old-call)=later"
+  assert_equals 'answered-later' "$(of "$(all_calls "$home")" old-call .needs)" "the answer was not found"
+  assert_contains "$(steps "$(all_calls "$home")" old-call)" "bin/fm-captain-hold.sh hold old-call" \
+    "the answer could not be read back"
+  ask "$home" skip old-call --reason 'not a question' >/dev/null || fail "fixture: skip failed"
+  assert_equals 0 "$(cards "$home" due --json | jq -r '.need')" "a skipped call with no stamp still counts"
+  pass "a call held without a stamp is listed, carded once, answered and skipped like any other"
+}
+
 fm_test_run \
   test_a_home_with_nothing_to_prepare_is_silent \
   test_the_batch_is_the_smallest_of_three_limits \
@@ -415,4 +515,6 @@ fm_test_run \
   test_next_orders_spoken_then_dated_then_blocking_then_the_oldest \
   test_next_hands_a_leader_what_it_needs_to_judge_a_call \
   test_the_printed_commands_clear_the_calls_one_by_one \
-  test_an_answered_call_prints_the_step_that_fits
+  test_an_answered_call_prints_the_step_that_fits \
+  test_answered_rows_come_back_on_one_settled_card \
+  test_a_call_held_without_a_stamp_comes_back_once
