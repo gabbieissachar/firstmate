@@ -573,7 +573,7 @@ test_a_held_call_without_a_stamp_is_listed_once() {
   out=$(ask "$home" missing 2>"$home/count" | cut -f1,2)
   assert_equals "old-call	no-card" "$out" "a call with no hold stamp needs a card"
   assert_equals "fm-captain-ask: 1 listed, 0 put off, 0 skipped" "$(cat "$home/count")" "and counts as listed"
-  out=$(printf 'U1 | Keep it? | yes* | no\n' | ask "$home" open --title "Old" --short s --gate U1=old-call --go U1=yes 2>&1) \
+  out=$(printf 'U1 | Keep it? | yes* | no\n' | work_open "$home" --title "Old" --short s --gate U1=old-call --go U1=yes 2>&1) \
     || fail "open failed: $out"
   assert_not_contains "$(ask "$home" missing 2>/dev/null)" "old-call" "once carded it is not listed again"
   pass "missing: a held call without a hold stamp is listed until a card shows it"
