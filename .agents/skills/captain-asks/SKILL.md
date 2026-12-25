@@ -21,7 +21,7 @@ It is additive: write the prose cards exactly as before, including the `Reply wi
 3. Write the cards on stdin, one per line, as `KEY | question | choice* | choice -- note`, where a trailing `*` marks the recommended choice, and run `bin/fm-captain-ask.sh open --title <text>` once for the whole ask, with one `--gate KEY=<task>` for each gated card.
    `open` works out from the row whether an answer closes a question or releases a piece of work, and `--also KEY=<task>` names a second row that asks the same thing.
    A card with no `--gate` is a chat-only ask: it has no backlog check and expires after 14 days.
-4. Give the card its display words with `--short`, `--why` and, when they help, `--fact` and `--proof`.
+4. Give the card its display words; just before writing them, load `card-guide` or run `bin/fm-captain-ask.sh guide`, because `open` refuses a card that lacks what its kind needs.
    Such a card that gates a piece of work needs `--go KEY=<choice>`, the one choice that starts it.
 5. Write the prose cards, and end the reply with `ask: <id>` copied from the command's last line.
 6. Run the command bare: no `>/dev/null`, and no filter that drops the last line, because the reader finds the link in that line.
