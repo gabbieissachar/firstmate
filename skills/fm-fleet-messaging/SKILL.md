@@ -8,6 +8,9 @@ description: Use fm-who and fm-ask for durable messages to big-boss, leader-*, f
 Use `fm-who <role>` to resolve a Firstmate role or a registered session and inspect its durable home and live identity.
 
 Use `fm-ask <role> -- "<request>"` to send a durable request. Use `fm-ask status <request-id>` or `fm-ask wait <request-id>` to follow it.
+Send a question with `--answer` and a notice with `--no-answer`: the receiver is told which, and a question handled without an answer, or cleaned up with its receiver, comes back to you once as a notice.
+`fm-ask wait` on a question returns only when it is answered.
+A worker answers a request with `fm-ask answer <request-id> -- "<answer>"`, which also acknowledges it.
 
 Do not use Claude `SendMessage` for Firstmate roles. SendMessage addresses harness peers and does not provide the durable Firstmate inbox and recovery semantics. If a fleet role appears as a SendMessage recipient, redirect it to `fm-ask`.
 
