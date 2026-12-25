@@ -150,6 +150,10 @@
       "audience": "agent-runtime"
     },
     {
+      "path": ".agents/skills/idle-work/SKILL.md",
+      "audience": "agent-runtime"
+    },
+    {
       "path": ".agents/skills/captain-asks/SKILL.md",
       "audience": "agent-runtime"
     },

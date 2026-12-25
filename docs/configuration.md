@@ -4525,12 +4525,24 @@ The flag is a home-local preference and is not inherited by secondmate homes.
 
 The optional local, gitignored `config/progress-sweep` presence flag opts this home into the watcher heartbeat's orphan sweep.
 It is off by default: with the file absent, `bin/fm-watch.sh` never runs the sweep and its heartbeat behaves exactly as before.
-With it present, each heartbeat runs `bin/fm-progress-sweep.sh`, the single owner of which backlog items are orphaned: every In-flight item, and every Queued item `tasks-axi ready` lists, must carry exactly one typed reason it is not progressing (such as a blocker, a hold, a declared wait, a live working or paused worker, the grace window, or full capacity; the script header owns the full list), and an item with none is an orphan.
+With it present, each heartbeat runs `bin/fm-progress-sweep.sh`, the single owner of which backlog items are orphaned: every In-flight item, and every Queued item `tasks-axi ready` lists, must carry exactly one typed reason it is not progressing (such as a blocker, a hold, a declared wait that someone will still end, a live working or paused worker, the grace window, or full capacity; the script header owns the full list), and an item with none is an orphan.
+A ship or scout record with no In-flight item is named too.
 The heartbeat queues each orphan once as `check: progress-orphan <id> <reason>` and re-queues it after firstmate acknowledged it without giving the item a reason; an orphan is never absorbed and resets the heartbeat backoff.
 A sweep that cannot read its structured sources, or that exceeds `FM_PROGRESS_SWEEP_TIMEOUT_SECS` (default 20), is itself queued once as `check: progress-sweep failed`.
 The sweep is a read-only pure read of structured state (backlog rows, task records, status-log folds, crew state, and the capacity declarations) and never parses prose.
 Rows owned by secondmate homes and remote task records are out of scope.
 The flag is a home-local preference and is not inherited by secondmate homes.
+
+## Idle work wake (config/idle-work)
+
+This is opt-in and off by default.
+`config/idle-work` is a home-local, gitignored presence flag opting this home into one wake a day while open work has no next step.
+While it exists and no away record stands, the watcher runs `bin/fm-progress-sweep.sh` once a local day, bounded by `FM_PROGRESS_SWEEP_TIMEOUT_SECS`, and counts its orphans except `queued-ready`.
+One or more queue a single `check: idle work: <count> open items have no next step - load the idle-work skill` wake, and none queue nothing.
+A sweep that fails or outlasts the bound queues one wake saying it could not count, and is not retried that day.
+The leader handles the wake with the `idle-work` skill; no work is closed and no session is stopped by the wake.
+It does not need `config/progress-sweep`, which wakes once for each orphan on the heartbeat.
+The flag is not inherited by secondmate homes, and `FM_CONFIG_OVERRIDE` overrides where it is read, as for every other `config/` choice.
 
 ## Environment variables
 
@@ -4600,8 +4612,8 @@ FM_SNAPSHOT_UNDATED_HOLD_AGE_DAYS=14  # floored elapsed-day threshold at which a
 FM_RECONCILE_REQUEST_MAX_BYTES=1048576   # maximum captured Bearings or fleet snapshot accepted for durable reconcile-notify request publication
 FM_HEARTBEAT=600        # base seconds between heartbeat scans; no-change heartbeats are absorbed while idle
 FM_HEARTBEAT_MAX=7200   # heartbeat backoff cap
-FM_PROGRESS_SWEEP_TIMEOUT_SECS=20   # seconds bounding the whole heartbeat progress sweep in a home with config/progress-sweep; a cut sweep queues `check: progress-sweep failed`; invalid or zero values use 20
-FM_PROGRESS_GRACE_SECS=600   # seconds after the newest status-log, task-record, or steering-inbox write during which an In-flight item counts as progressing (grace) to bin/fm-progress-sweep.sh
+FM_PROGRESS_SWEEP_TIMEOUT_SECS=20   # seconds bounding the whole progress sweep from the watcher (config/progress-sweep heartbeat, config/idle-work daily count); a cut heartbeat sweep queues `check: progress-sweep failed`; invalid or zero values use 20
+FM_PROGRESS_GRACE_SECS=600   # seconds after the newest status-log, task-record, or steering-inbox write during which an In-flight item, or a record with no In-flight item, counts as progressing (grace) to bin/fm-progress-sweep.sh
 FM_INACTIVE_RECONCILE_SECS=900  # 60..1800-second watcher cadence and inactivity threshold; locked session start also requests an immediate scan in the deferred worker
 FM_INACTIVE_RECONCILE_BUDGET_SECS=10  # 1..30-second scan deadline; wedged-scan kill backstop follows one second later
 FM_CHECK_INTERVAL=300   # seconds between slow checks (authenticated merge polls, custom checks, or Relay dispatch)
