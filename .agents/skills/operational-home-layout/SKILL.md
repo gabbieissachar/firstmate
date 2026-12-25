@@ -83,6 +83,7 @@ config/contribution-review-bots  optional exact GitHub-login allowlist for revie
 config/contribution-issue-replies  optional presence flag opting this home into default-off wakes for other accounts' replies on GitHub issues the signed-in account opened; LOCAL, gitignored, and not inherited; see docs/configuration.md "Issue replies"
 config/pipeline-spend  optional presence flag opting this home in to default-off per-task no-mistakes spend recording in data/pipeline-spend.jsonl; LOCAL, gitignored, and not inherited; see docs/configuration.md "No-mistakes pipeline spend"
 config/nm-home-resolver  optional one-line absolute path of a site-provided executable that maps a task copy to its no-mistakes home for host-side reads when NM_HOME is unset; LOCAL, gitignored, and not inherited; see docs/configuration.md "No-mistakes home resolver"
+config/task-rules  optional presence flag turning on the default-off task rules: title and outcome warnings on backlog adds, and the captain calls offered after a landing; LOCAL, gitignored, and not inherited; see docs/configuration.md "Outcomes and task rules"
 config/ready-after-green  optional presence flag opting this home into default-off withholding of a secondmate's PR-ready parent line until the child reports checks green; LOCAL, gitignored, and not inherited; see docs/configuration.md "PR-ready line after green"
 config/record-export-root  optional one-line absolute dedicated root for default-off allowlisted live sync and teardown archives; LOCAL, gitignored, one canonical home per disjoint owned root, and not inherited; load this skill before interpreting export paths, then see docs/configuration.md "Record export"
 config/status-archive  optional presence flag opting this home into default-off task status archival; LOCAL, gitignored, and not inherited; see docs/configuration.md "Task status archive"
@@ -105,6 +106,7 @@ config/usage-warner  optional Claude usage-window thresholds for the opt-in macO
 config/x-mode.env    generated Relay watcher cadence; LOCAL, gitignored; source before arming watcher when present
 data/                personal fleet records; LOCAL, gitignored as a whole
   backlog.md         task queue, dependencies, history
+  outcomes.json      the home's outcomes, their next moves, and which open row belongs to which; private, written only by bin/fm-outcome.sh, which owns the format
   captain.md         this home's domain-local captain preferences and working style; LOCAL, gitignored, canonical even if harness memory mirrors it, and updated with inspect-then-update
   captain-shared.md  main-authoritative shared captain preferences propagated read-only to secondmate homes; LOCAL, gitignored, owned by secondmate-provisioning
   learnings.md       fleet-local operational facts and gotchas; LOCAL, gitignored; dated, evidence-backed, curated, and updated with inspect-then-update - rewrite and prune rather than append forever, the same contract as captain.md; created lazily, absent until this home has a learning to store

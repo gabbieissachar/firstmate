@@ -11,7 +11,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Task windows and worker tools | [Runtime backend](#runtime-backend-configbackend--fm_backend) and [harness support](#harness-support) |
 | Worker permissions, accounts, or environment | [Codex approval review](#codex-automatic-approval-review), [Claude permission mode](#claude-permission-mode-configclaude-permission-mode), [Codex permission mode](#codex-permission-mode-configcodex-permission-mode), [persistent managed-policy failover](#persistent-managed-policy-failover), [worker account pin](#worker-account-pin-configclaude-account-configpi-account), [several Claude accounts](#several-claude-accounts-configclaude-accounts), [several Codex accounts](#several-codex-accounts-configcodex-accounts), [worker name prefix](#worker-name-prefix-configworker-name-prefix), [worker tool exclusions](#worker-tool-exclusions-configcrew-exclude-tools), [worker launch environment](#worker-launch-environment-configlaunch-env-allowlist), and its [Orca environment source](#orca-environment-source-configlaunch-env-tmux-session) |
 | Launching a primary session or using a built-in skill | [Requirements](#requirements) and [built-in skills](#built-in-skills) |
-| Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), [startup memory budget](#startup-memory-budget-configstartup-memory-budget), and [stow guard](#stow-guard-configstow-guard) |
+| Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [outcomes and task rules](#outcomes-and-task-rules-configtask-rules-dataoutcomesjson), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), [startup memory budget](#startup-memory-budget-configstartup-memory-budget), and [stow guard](#stow-guard-configstow-guard) |
 | Crews the captain works with directly | [Captain-driven crews](#captain-driven-crews-driver-in-the-task-record) |
 | Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [review-only posture](#review-only-posture-configreview-only), [parked-wait wake gate](#parked-wait-wake-gate-configparked-wake-gate-off), [Codex native Stop park](#codex-native-stop-park-configcodex-stop-park), [away standing-order dispatch](#away-standing-order-dispatch-configaway-standing-dispatch), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), [freshness gate](#freshness-gate-configfm-ask-freshness), and [Calm preference](#calm-preference-configcalm) |
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) and [context rollover](#context-rollover-configrollover-live-configrollover-crew-live-configrollover-off-configrollover) |
@@ -115,6 +115,7 @@ Each effective `FM_HOME` contains private operational directories.
 - Captain preferences and optional shared captain preferences.
 - Learnings, backlog, briefs, scout reports, optional task status archives, and the optional per-task no-mistakes pipeline-spend ledger.
 - Explicitly installed content-addressed extension packages under `data/extensions/packages/`.
+- The home's outcomes in `data/outcomes.json` ([outcomes and task rules](#outcomes-and-task-rules-configtask-rules-dataoutcomesjson)).
 
 `state/` holds runtime records:
 
@@ -604,6 +605,25 @@ The file's presence turns the gate on; its content is not interpreted.
 `FM_CONFIG_OVERRIDE` overrides where the file is read, as for every other `config/` choice.
 While the gate is on, the AGENTS.md section 7 line applies and the script checks a triage report before a row from it becomes a captain ask.
 The script's own header and `--help` own its CLI, exit codes, and the checked table format.
+
+## Outcomes and task rules (config/task-rules, data/outcomes.json)
+
+An outcome is a goal the captain wants reached, with its next move and who has it.
+It is the level above backlog rows, not how a task ended.
+[`bin/fm-outcome.sh`](../bin/fm-outcome.sh) writes `data/outcomes.json`, and its header owns the file format, the commands, and the rule for who moves next on a row.
+That command, and `add --outcome <slug>` and `add --settles <call-id>` on [`bin/fm-tasks-axi.sh`](../bin/fm-tasks-axi.sh), work in every home.
+
+The task rules are off by default.
+Creating the empty, home-local, gitignored `config/task-rules` file turns them on for that home; the file's presence is what counts, secondmate homes do not inherit it, and `FM_CONFIG_OVERRIDE` moves it like every other `config/` choice.
+With the file present:
+
+- `fm-tasks-axi.sh add` and `update --title` warn about a title over 64 characters, and an `add` with no `--outcome` in a home that has outcomes names them.
+  Neither refuses.
+- `fm-merge-local.sh`, `fm-pr-merge.sh`, and `fm-teardown.sh` run `fm-outcome.sh landed <task-id>` after their own work is done.
+  It offers to ask the captain about the held calls the task may settle and closes nothing.
+  It gives up after 10 seconds and then says that the calls were not checked.
+  A failure there never changes the exit status of the command that ran it, and a forced teardown or a secondmate's retirement skips it.
+- `fm-outcome.sh check` also reports titles over 64 characters on rows filed since the flag file was written.
 
 ## Backlog backend (.tasks.toml / config/backlog-backend)
 

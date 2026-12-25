@@ -52,6 +52,7 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-captain-ask.sh`      | Write typed records for keyed asks to the captain and record the keyed reply, closing each gate once all its cards are answered ([overview](captain-asks.md)) |
 | `fm-captain-ask-lib.sh`  | Storage and derived-state primitives shared by the typed-ask commands, with `fm-captain-ask.jq` holding the card, reply and state programs |
 | `fm-captain-calls-lib.sh` | Read every row of a home's backlog, marking the calls held for the captain, and name the calls that may belong to a task, with `fm-captain-calls.jq` holding the row and matching programs |
+| `fm-outcome.sh`          | Keep a home's outcomes and who moves next on each open row, and offer the captain calls a landed task may settle, with `fm-outcome.jq` holding the checks and views |
 | `fm-decision-hold.sh`    | One-release compatibility shim mapping the retired decision commands onto fm-captain-hold.sh |
 | `fm-ask-freshness.sh`    | Check, when the opt-in freshness gate is enabled, that every triage-report row's timestamp is within the allowed age before the row becomes a captain ask |
 | `fm-driver.sh`           | Mark a crew as driven by the captain in its task record, clear the mark, and list marked crews or proposed ones ([contract](configuration.md#captain-driven-crews-driver-in-the-task-record)) |
