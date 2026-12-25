@@ -858,6 +858,23 @@ test_a_row_closed_with_an_earlier_answer_is_named() {
   cat "$home/events" > "$events"
   out=$(printf 'H1=b\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
   assert_contains "$out" "gate gate-a: it was closed with an earlier answer of this card" "the difference is said"
+
+  # A reply with a blank line that holds spaces cannot be cut from the row
+  # again, and the close is still this card's own.
+  hold "$home" gate-b
+  out=$(printf 'G1 | q | a* | b\n' | ask "$home" open --title "Blank" --gate G1=gate-b 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+  events="$home/state/ask-records/$id.events"
+  printf 'G1=a\n  \nand the rest\n' | ask "$home" answered >/dev/null 2>&1 || fail "answered failed"
+  grep -v '"event":"gate_closed"' "$events" > "$home/events"
+  cat "$home/events" > "$events"
+  out=$(printf 'G1=a\n' | ask "$home" answered 2>&1) || fail "the cut close was not known again: $out"
+  assert_contains "$out" "gate gate-b: closed" "its own close is recorded"
+  assert_not_contains "$out" "earlier answer" "and the same answer says nothing"
+  grep -v '"event":"gate_closed"' "$events" > "$home/events"
+  cat "$home/events" > "$events"
+  out=$(printf 'G1=b\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
+  assert_contains "$out" "gate gate-b: it was closed with an earlier answer of this card" "the difference is said here too"
   pass "answered: a row already closed with an earlier answer is named"
 }
 

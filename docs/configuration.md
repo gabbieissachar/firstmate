@@ -618,7 +618,7 @@ Every wake drain also names in one line the calls held on or after that date tha
 
 This is opt-in and off by default.
 `config/call-cards` is a home-local, gitignored file holding one number from 1 to 20, the most held calls to prepare cards for in a day; an empty file means 10, and anything else is refused by name.
-While it exists, the session-start digest carries one `call cards:` line with the day's batch when there is something to prepare, and the watcher queues one `check: call cards due:` wake a day with it, none while an away record exists.
+While it exists, the session-start digest carries one `call cards:` line with the day's batch when there is something to prepare, and the watcher queues one `check: call cards due:` wake a UTC day with it, none while an away record exists.
 The leader handles that wake with the `call-cards` skill.
 `bin/fm-call-cards.sh --help` owns how that number is worked out and what its commands print, and they run without the file.
 `FM_CONFIG_OVERRIDE` overrides where the file is read, as for every other `config/` choice.

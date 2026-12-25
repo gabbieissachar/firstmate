@@ -409,7 +409,8 @@ test_an_answered_question_is_not_asked_again_without_a_reason() {
   env_of "$home" "$ROOT/bin/fm-captain-hold.sh" answer store-new --decision-file "$home/words.txt" --release >/dev/null \
     || fail "release failed"
   hold "$home" store-new "ask again"
-  assert_contains "$(ask "$home" before store-new)" "no card store-new: Not yet." \
+  assert_contains "$(ask "$home" before store-new)" \
+    "no card store-new (the row is held now, so these words may answer an earlier question): Not yet." \
     "a call held again shows the answer its own row holds"
   assert_not_contains "$(ask "$home" before store-two)" "no card store-new" "another call that is held again is not read"
   assert_equals right "$(ask "$home" before store --json | jq -r '.answers[0].value')" "as JSON too"
@@ -554,6 +555,117 @@ test_before_shows_a_call_answered_by_hand_in_full() {
   pass "before: a call answered by hand is shown with all of the captain's words"
 }
 
+# The captain's own words on a held row, which stays open.
+release_with() {  # <home> <task> <words>
+  printf '%s\n' "$3" > "$1/words"
+  env_of "$1" "$ROOT/bin/fm-captain-hold.sh" answer "$2" --decision-file "$1/words" --release >/dev/null \
+    || fail "release of $2 failed"
+}
+
+add_row() {  # <home> <task> <kind> <notes>
+  env_of "$1" "$ROOT/bin/fm-tasks-axi.sh" add "$2" "Row $2" --kind "$3" --repo sample --body "$4" >/dev/null \
+    || fail "add of $2 failed"
+}
+
+# Hold a row that exists, keeping its title.
+hold_row() {  # <home> <task> <reason>
+  env_of "$1" "$ROOT/bin/fm-captain-hold.sh" hold "$2" --reason "$3" >/dev/null || fail "hold of $2 failed"
+}
+
+test_before_never_prints_a_rows_own_text_as_an_answer() {
+  local home out row status
+  home=$(make_home uncut)
+  # The store drops a carriage return and the spaces of a blank line, so the
+  # record's digest no longer says where the words end.
+  for row in pump tap; do
+    add_row "$home" "$row" captain 'Leader note: refuse, too dear.'
+    hold_row "$home" "$row" "yes or no"
+  done
+  release_with "$home" pump $'Yes.\n  \nAfter May.'
+  release_with "$home" tap $'Yes.\r\nAfter May.\r'
+  for row in pump tap; do
+    out=$(ask "$home" before "$row") || fail "before $row failed: $out"
+    assert_equals "no card $row: (not readable: bin/fm-tasks-axi.sh show $row --full)" "$out" \
+      "words that cannot be cut from the row are not printed"
+    out=$(env_of "$home" "$ROOT/bin/fm-captain-hold.sh" resolution "$row"); status=$?
+    expect_code 3 "$status" "resolution says it could not cut the words of $row"
+    assert_contains "$out" "After May." "and still prints what it read, for the check of an interrupted close"
+  done
+  out=$(env_of "$home" "$ROOT/bin/fm-call-cards.sh" settled) || fail "settled failed: $out"
+  assert_not_contains "$out" "Leader note" "settled puts no note in the captain's mouth"
+  assert_contains "$out" "their answer: (not readable: bin/fm-tasks-axi.sh show pump --full)" "and says so"
+
+  # A record with nothing after it is read back as it is.
+  home=$(make_home at-the-end)
+  printf '## In flight\n\n## Queued\n- [ ] typed - Red or blue (kind: captain) (since 2026-11-01) (hold: which) (hold-kind: captain)\n\n## Done\n' \
+    > "$home/data/backlog.md"
+  release_with "$home" typed 'Keep the red one.'
+  out=$(env_of "$home" "$ROOT/bin/fm-captain-hold.sh" resolution typed); status=$?
+  expect_code 0 "$status" "a record at the very end of a row is cut exactly"
+  assert_equals 'Keep the red one.' "$out" "to the captain's words"
+  pass "before and settled: a row's own notes are never printed as the captain's words"
+}
+
+test_before_shows_what_was_said_after_a_card_answered_the_row() {
+  local home out id
+  home=$(make_home newest)
+  # Notes long enough that the listing cuts the row.
+  add_row "$home" tank ship "$(printf 'A note. %.0s' $(seq 1 120))"
+  hold_row "$home" tank "start the tank or not"
+  out=$(printf 'S1 | Start the tank? | yes* | no\n' \
+    | work_open "$home" --title "Start the tank?" --short s --gate S1=tank:release --go S1=yes 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+  printf 'S1=yes\n' | ask "$home" answered >/dev/null 2>&1 || fail "answered failed"
+  out=$(ask "$home" before tank) || fail "before failed: $out"
+  assert_contains "$out" "$id S1 " "the card's answer is listed"
+  assert_not_contains "$out" "no card tank" "and the card's own text on the row is not listed again"
+
+  hold_row "$home" tank "and the paint"
+  release_with "$home" tank 'No, use the old tank and only paint it.'
+  hold_row "$home" tank "paint colour"
+  out=$(ask "$home" before tank) || fail "before failed: $out"
+  assert_contains "$out" "Start the tank? = yes" "the card's answer stays"
+  assert_contains "$out" "No, use the old tank and only paint it." "and the newer, opposite words are not hidden"
+  pass "before: a later answer on a row is shown beside the card that answered it once"
+}
+
+test_an_answer_from_before_a_new_hold_is_marked_as_such() {
+  local home held='(the row is held now, so these words may answer an earlier question)'
+  home=$(make_home held-again)
+  hold "$home" pump "May we test the pump on the bench?"
+  release_with "$home" pump 'Yes, go ahead.'
+  assert_equals "no card pump: Yes, go ahead." "$(ask "$home" before pump)" "an answer on a row that is not held"
+  assert_equals false "$(ask "$home" before pump --json | jq -r '.resolutions[0].held_now')" "as JSON too"
+  hold "$home" pump "May we delete the customer database before the pump test?"
+  assert_equals "no card pump $held: Yes, go ahead." "$(ask "$home" before pump)" \
+    "an old yes is not shown as the answer to the new question"
+  assert_equals true "$(ask "$home" before pump --json | jq -r '.resolutions[0].held_now')" "as JSON too"
+  pass "before: an answer on a row held again says it may be to an earlier question"
+}
+
+test_before_lists_the_asked_tasks_own_answer_first() {
+  local home row
+  home=$(make_home own-first)
+  for row in note-a note-b note-c note-d note-e job; do
+    add_row "$home" "$row" captain "After note-a note-b note-c note-d note-e."
+    hold_row "$home" "$row" "yes or no"
+    release_with "$home" "$row" "Answer of $row."
+  done
+  assert_equals "no card job: Answer of job." "$(ask "$home" before job | sed -n 1p)" \
+    "five other answered rows do not push out the task's own"
+  pass "before: the task's own answer comes first"
+}
+
+test_before_reads_an_answer_recorded_by_the_retired_script() {
+  local home digest words='Keep the red one.'
+  home=$(make_home retired)
+  digest=$(printf '%s' "$words" | { shasum -a 256 2>/dev/null || sha256sum; } | awk '{print $1}')
+  add_row "$home" keep-red captain "$(printf 'Resolution recorded by fm-decision-hold.\nDecision digest: %s\nRouted identities: none\nResolution mode: released\n\nCaptain decision:\n%s' \
+    "$digest" "$words")"
+  assert_equals "no card keep-red: $words" "$(ask "$home" before keep-red)" "the old record is read like the new one"
+  pass "before: an answer in the retired record format is shown"
+}
+
 test_the_card_reads_as_text_before_it_exists() {
   local home dry out id status
   home=$(card_home text)
@@ -590,6 +702,11 @@ fm_test_run \
   test_a_fixed_kind_waits_for_any_other_words \
   test_what_counts_as_answered \
   test_before_shows_a_call_answered_by_hand_in_full \
+  test_before_never_prints_a_rows_own_text_as_an_answer \
+  test_before_shows_what_was_said_after_a_card_answered_the_row \
+  test_an_answer_from_before_a_new_hold_is_marked_as_such \
+  test_before_lists_the_asked_tasks_own_answer_first \
+  test_before_reads_an_answer_recorded_by_the_retired_script \
   test_pictures_are_kept_beside_the_record \
   test_a_card_record_may_be_twice_as_large \
   test_an_answered_question_is_not_asked_again_without_a_reason \

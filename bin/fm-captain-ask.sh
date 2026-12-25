@@ -79,7 +79,9 @@
 #
 # EARLIER ANSWERS. `before <task>` prints what the captain answered on the same
 # work (the task, the ids its text names, its prefix parent and their origins),
-# newest first, then the calls there that were answered without a card. An
+# newest first, then the calls there that were answered without a card: at most
+# five, the task's own first and marked when it is held again, and "not readable"
+# where the words cannot be cut from the row. An
 # `earlier` entry names ask, key, fit (keeps|changes) and words. `open` refuses a
 # question whose words were answered on that work in the last 30 days, unless
 # --again KEY=<reason> says why, which it records in `earlier`; an answer taken
@@ -928,7 +930,8 @@ call_state() {  # <ask-id> <task> <identity>
   current=$(hold_in_home open "$2" --identity </dev/null 2>/dev/null) || rc=$?
   case "$rc" in 0|1) ;; *) return 2 ;; esac
   [ "$rc" -ne 0 ] || [ "$current" != "$3" ] || return 0
-  recorded=$(hold_in_home resolution "$2" </dev/null 2>/dev/null) || return 1
+  # 3 is a text that cannot be cut from the row; its start is still this card's.
+  recorded=$(hold_in_home resolution "$2" </dev/null 2>/dev/null) || [ "$?" = 3 ] || return 1
   case "$recorded" in "Typed ask $1: "*) ;; *) return 1 ;; esac
   [ "$rc" -eq 0 ] || return 3
   [ "${current%%#*}" = "${3%%#*}" ] || return 1
@@ -940,7 +943,7 @@ decision_head() { sed '/^Captain reply (verbatim):$/,$d'; }
 # Say so when a row this record closed holds other answers than it has now.
 earlier_answer() {  # <ask-id> <card-task> <task> <decision-file>
   local recorded
-  recorded=$(hold_in_home resolution "$3" </dev/null 2>/dev/null) || return 0
+  recorded=$(hold_in_home resolution "$3" </dev/null 2>/dev/null) || [ "$?" = 3 ] || return 0
   case "$recorded" in "Typed ask $1: "*) ;; *) return 0 ;; esac
   [ "$(printf '%s\n' "$recorded" | decision_head)" != "$(decision_head < "$4")" ] || return 0
   printf 'gate %s: it was closed with an earlier answer of this card, not the one recorded now; fm-captain-ask.sh bring-back %s --gate %s asks it again\n' \
@@ -1411,7 +1414,7 @@ cmd_template() {
 # The captain's earlier answers on the work of one task, then the calls on it that
 # were answered without a card.
 cmd_before() {
-  local task=${1:-} json=0 rows family views answers id words plain='[]'
+  local task=${1:-} json=0 rows family views answers id held words rc plain='[]'
   [ -n "$task" ] || usage
   case "${2:-}" in
     '') [ "$#" -eq 1 ] || usage ;;
@@ -1424,29 +1427,41 @@ cmd_before() {
   views=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
   answers=$(printf '%s' "$views" | jq -c --arg mode answers --argjson family "$family" -f "$JQ_PROG") \
     || die "could not read the earlier answers"
-  # Another call that is held is still open, so it is left out; the task asked
-  # about is read also when held, since its own row keeps its earlier answer.
-  while IFS= read -r id; do
+  # Another call that is held is still open, so it is left out. The task asked
+  # about is read also when held, comes first, and is marked: its row keeps the
+  # words said before it was held again.
+  while read -r id held; do
     [ -n "$id" ] || continue
-    words=$(hold_in_home resolution "$id" </dev/null 2>/dev/null) || continue
-    words=$(printf '%s\n' "$words" | sed '/^Resolution recorded by fm-captain-hold\./,$d' \
-      | jq -R -s -r 'gsub("\\s+"; " ") | sub(" $"; "") | if length > 200 then .[0:200] + "..." else . end')
-    plain=$(printf '%s' "$plain" | jq -c --arg t "$id" --arg w "$words" '. + [{task: $t, words: $w}]')
+    rc=0
+    words=$(hold_in_home resolution "$id" </dev/null 2>/dev/null) || rc=$?
+    case "$rc" in
+      0) words=$(printf '%s\n' "$words" \
+           | jq -R -s -r 'gsub("\\s+"; " ") | sub(" $"; "") | if length > 200 then .[0:200] + "..." else . end') ;;
+      3) words="(not readable: bin/fm-tasks-axi.sh show $id --full)" ;;
+      *) continue ;;
+    esac
+    plain=$(printf '%s' "$plain" | jq -c --arg t "$id" --arg w "$words" --argjson h "$held" \
+      '. + [{task: $t, words: $w, held_now: $h}]')
     [ "$(printf '%s' "$plain" | jq 'length')" -lt 5 ] || break
   done <<EOF
 $(printf '%s' "$rows" | jq -r --arg task "$task" --argjson family "$family" --slurpfile views <(printf '%s' "$views") '
-    ([$views[0][] | .cards[]? | select(.value != null and .value != "later")
-      | .gate | select(. != null) | .task, (.also[]?.task)]) as $carded
-    | .[] | select((.captain | not) or .id == $task) | .id as $id
-    | select(any($family[]; . == $id) and (any($carded[]; . == $id) | not)
-             and (.cut or ((.body // "") | contains("Resolution recorded by fm-captain-hold."))))
-    | $id')
+    [$views[0][].id] as $listed
+    | [.[] | select((.captain | not) or .id == $task) | .id as $id
+       | select(any($family[]; . == $id)
+                and (.cut or ((.body // "") | test("Resolution recorded by fm-(captain|decision)-hold\\."))))
+       # A newest record that is the text of a listed card is that card answer,
+       # which is printed from its record.
+       | ([(.body // "") | split("Resolution recorded by fm-")[1] // ""
+           | capture("\\A(captain|decision)-hold\\.\\n(?:[^\\n]+\\n)+\\nCaptain decision:\\nTyped ask (?<ask>ask-[A-Za-z0-9-]+):").ask]
+          | .[0]) as $card
+       | select($card == null or ($listed | index($card)) == null)]
+    | sort_by(.id != $task) | .[] | "\(.id) \(.captain)"')
 EOF
   if [ "$json" = 1 ]; then
     printf '%s' "$answers" | jq -c --argjson plain "$plain" '{answers: .[0:10], resolutions: $plain}'
   else
     printf '%s' "$answers" | jq -r --arg mode before -f "$JQ_PROG"
-    printf '%s' "$plain" | jq -r '.[] | "no card \(.task): \(.words)"'
+    printf '%s' "$plain" | jq -r '.[] | "no card \(.task)\(if .held_now then " (the row is held now, so these words may answer an earlier question)" else "" end): \(.words)"'
     [ "$(printf '%s' "$answers" | jq 'length')$(printf '%s' "$plain" | jq 'length')" != 00 ] \
       || printf 'fm-captain-ask: nothing answered yet on the work of %s\n' "$task" >&2
   fi

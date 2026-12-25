@@ -211,7 +211,10 @@
 # that bounds repeated work per call cannot use the task id alone.
 # `resolution` is read-only too: it prints the captain's words of the newest
 # resolution record on a task, and exits 1 when that record holds none, so bin/fm-captain-ask.sh can tell its own
-# interrupted close from a later answer by someone else.
+# interrupted close from a later answer by someone else. When the record's digest
+# no longer says where the words end (the store can change their blank space), it
+# prints the rest of the row, which may hold other text, and exits 3: that output
+# is for a prefix check only and is never shown as the captain's words.
 # bin/fm-teardown.sh asks it before its automatic
 # backlog close and, on 0, returns the row to Queued with its deliverable
 # recorded instead (bin/fm-backlog-transition-lib.sh owns that transition), so
@@ -2466,7 +2469,9 @@ command_resolution() {  # <task-id>
 }
 
 # The newest record's words, ending where its digest says: an older record or the
-# task's own text may follow them. When no line matches, all of it is printed.
+# task's own text may follow them. When no line matches, all of it is printed and
+# the status is 3. The added blank line also checks the whole text, for a record
+# that ends the row.
 recorded_words() {  # <body> <text from the words on>
   local digest line head=''
   digest=$(recorded_decision_digest "$1") || digest=
@@ -2482,8 +2487,10 @@ recorded_words() {  # <body> <text from the words on>
     head="$head$line"$'\n'
   done <<EOF
 $2
+
 EOF
   printf '%s\n' "$2"
+  return 3
 }
 
 command_open() {  # <task-id> [--identity] [--distinguish-absent]

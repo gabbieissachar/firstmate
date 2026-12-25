@@ -20,17 +20,22 @@
 #       put off to a later date never count, plus one when `settled` has rows,
 #   (c) 20 minus the old cards (`card.old`) of this home that still wait for the
 #       captain: with 20 unanswered, nothing more is prepared.
+# The one card for the rows `settled` lists takes one of those places, except
+# that a batch of one goes to a call without a card while there is one.
 # --json prints {batch, limit, need, date_passed, no_card, answered, old_waiting,
-# settled, line}, also when the batch is 0. config/call-cards also puts the line
+# settled, settled_place, line}, also when the batch is 0; settled_place is 1
+# when that card has a place. config/call-cards also puts the line
 # in the session-start digest and has the watcher wake the leader with it once a
-# day; every command works without the file.
+# UTC day; every command works without the file.
 #
 # SETTLED prints the questions the captain has answered that are still open: rows
-# of kind captain with no captain hold whose newest resolution record released
-# them. Six at most, oldest first, with the recorded answer (cut at 200
-# characters) and the related closed rows, then the two steps: hold each again,
-# then one `settled` card with one key and one gate per row, on which the captain
-# closes each row or says it is still open.
+# of kind captain with no hold whose newest resolution record released them; a
+# row held for another reason waits on that and is left alone. Six at most,
+# oldest first, with the recorded answer (cut at 200 characters) and the related
+# closed rows, then the two steps: hold each again, then one `settled` card with
+# one key and one gate per row, on which the captain closes each row or says it
+# is still open. Each question carries the recorded answer, so it stays on record
+# once the card's own answer is the newest one.
 #
 # NEXT prints the calls of that batch, less the place the settled card takes, or
 # the first N with --limit. First those
@@ -50,7 +55,8 @@
 #   - the captain's earlier answers on the same work
 #     (`fm-captain-ask.sh before`);
 #   - the next step, with a free key: the `open` command to fill in, or for an
-#     answered call the `close` or re-hold command that fits the answer.
+#     answered call the `close` or re-hold command that fits the answer, or that
+#     the answer could not be read back.
 # --json prints the same as one array.
 #
 # This is the leader's command; a worker is refused. A backlog, a record store or
@@ -325,14 +331,15 @@ read_answer() {  # <id> <held-stamp> <needs>
   local found record gate_task view gate
   ANSWER=null
   case "$3" in answered-later|answered-still-open|answer-waiting) ;; *) return 0 ;; esac
+  # A record of the wrong shape leaves this one answer unread; `next` says so.
   found=$(jq -n -c --arg mode answer --slurpfile views <(printf '%s' "$VIEWS") \
-    --arg id "$1" --arg held "$2" --arg needs "$3" -f "$JQ_PROG") || die "could not read the answer on $1"
+    --arg id "$1" --arg held "$2" --arg needs "$3" -f "$JQ_PROG" 2>/dev/null) || return 0
   [ "$found" != null ] || return 0
   record=$(printf '%s' "$found" | jq -r '.record')
   gate_task=$(printf '%s' "$found" | jq -r '.gate')
   view=$(printf '%s' "$found" | jq -c '.view')
   gate=$(printf '%s' "$view" | jq -c --arg mode gate --arg task "$gate_task" --slurpfile rows <(printf '%s' "$ROWS") \
-    --argjson choices_only false -f "$ASK_JQ") || die "could not read gate $gate_task of $record"
+    --argjson choices_only false -f "$ASK_JQ" 2>/dev/null) || return 0
   ANSWER=$(printf '%s' "$view" | jq -c --slurpfile gate <(printf '%s' "$gate") --arg record "$record" \
     --arg task "$gate_task" --arg at "$(printf '%s' "$found" | jq -r '.at // ""')" '
     $gate[0] as $gate
@@ -341,7 +348,7 @@ read_answer() {  # <id> <held-stamp> <needs>
      reworded: $gate.reworded,
      cards: [.cards[] | select(.gate != null and .gate.task == $task) | . as $c
        | {key, question, value, note, go_question: any($c.options[]?; .go == true),
-          listed: any($c.options[]?; .value == $c.value)}]}') || die "could not read the answer on $1"
+          listed: any($c.options[]?; .value == $c.value)}]}' 2>/dev/null) || ANSWER=null
 }
 
 cmd_due() {
@@ -413,7 +420,7 @@ cmd_next() {
       [ "$json" = 0 ] || printf '[]\n'
       return 0
     fi
-    limit=$(printf '%s' "$DUE" | jq -r '.batch - ([.settled, 1] | min)')
+    limit=$(printf '%s' "$DUE" | jq -r '.batch - .settled_place')
   fi
 
   ordered=$(printf '%s' "$NEED" | jq -c --arg mode order --slurpfile rows <(printf '%s' "$ROWS") -f "$JQ_PROG" \
@@ -472,13 +479,8 @@ cmd_next() {
     printf '%s\n' "$calls"
   else
     printf '%s' "$calls" | jq -r --arg mode text --argjson due "$DUE" -f "$JQ_PROG"
-    if [ "$count" -eq 0 ]; then
-      if [ "$(printf '%s' "$DUE" | jq -r '.need')" = 0 ]; then
-        printf 'fm-call-cards: no call needs a card\n' >&2
-      else
-        printf "fm-call-cards: the card for the answered rows takes the day's one place; --limit N lists the other calls\n" >&2
-      fi
-    fi
+    # A batch keeps a place for a call that has no card, so none listed means none.
+    [ "$count" -ne 0 ] || printf 'fm-call-cards: no call needs a card\n' >&2
   fi
 }
 

@@ -148,7 +148,7 @@
 #                          an undated or Done hold (captain_hold_due_tick)
 #   check: call cards due: <line> - load the call-cards skill
 #                          opt-in config/call-cards: held calls still need a
-#                          card; at most once a local day and none while away
+#                          card; at most once a UTC day and none while away
 #                          (call_cards_tick)
 #   check: process-event result captured: <keys>
 #                          a durably captured process-to-event result is queued
@@ -3817,8 +3817,9 @@ EOF
   fi
 }
 
-# Opt-in wake, once a local day, while held calls still need a card
-# (config/call-cards; bin/fm-call-cards.sh owns what is due). The day is kept in
+# Opt-in wake, once a UTC day, while held calls still need a card
+# (config/call-cards; bin/fm-call-cards.sh owns what is due, and counts by the
+# UTC day, so the mark here does too). The day is kept in
 # STATE/.call-cards-day, so a restart does not repeat the wake, and is stored
 # also when nothing was due. A `due` that fails stores no day and is tried again
 # after CALL_CARDS_RETRY_SECS. Nothing is read while an away record exists.
@@ -3832,7 +3833,7 @@ call_cards_tick() {  # [now-epoch], for deterministic clock callers
   [ -e "$CONFIG/call-cards" ] || return 0
   ! away_record_present || return 0
   [ -n "$now" ] || fm_epoch_seconds_to now
-  today=$(date -d "@$now" +%Y-%m-%d 2>/dev/null || date -r "$now" +%Y-%m-%d 2>/dev/null) || return 0
+  today=$(date -u -d "@$now" +%Y-%m-%d 2>/dev/null || date -u -r "$now" +%Y-%m-%d 2>/dev/null) || return 0
   day="$STATE/.call-cards-day"
   [ "$(cat "$day" 2>/dev/null)" != "$today" ] || return 0
   checked="$STATE/.call-cards-checked"

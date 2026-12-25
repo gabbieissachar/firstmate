@@ -456,14 +456,6 @@ test_answered_rows_come_back_on_one_settled_card() {
   out=$(cards "$home" next 2>&1) || fail "next failed with only answered rows"
   assert_contains "$out" "bin/fm-call-cards.sh settled" "next did not point at the answered rows"
   assert_contains "$out" "no call needs a card" "next did not say that no call waits"
-  printf '1\n' > "$home/config/call-cards"
-  question "$home" waiting 'still without a card'
-  out=$(cards "$home" next 2>&1) || fail "next failed with the day's place taken"
-  assert_contains "$out" "takes the day's one place" "next did not say what took the day's place"
-  assert_not_contains "$out" "no call needs a card" "next denied a call that has no card"
-  axi "$home" rm waiting
-  rm -f -- "$home/config/call-cards"
-
   out=$(cards "$home" settled) || fail "settled failed"
   assert_contains "$out" "Answered rows still open: 6 of 8" "the rows are not six with a count"
   assert_contains "$out" "2 more: run settled again" "the rows left over are not named"
@@ -537,6 +529,92 @@ test_a_card_of_the_wrong_shape_stops_neither_command() {
   pass "due and next: a card of the wrong shape stops neither"
 }
 
+# The settled card for the rows `settled` listed, opened the way it prints it.
+open_settled() {  # <home> <settled-output>
+  local home=$1 out=$2 lines key q=''
+  lines=$(printf '%s\n' "$out" | grep '^bin/fm-captain-hold.sh hold ' | sed "s|^bin/|$ROOT/bin/|")
+  env_of "$home" bash -c "$lines" >/dev/null 2>&1 || fail "the printed re-holds were refused: $lines"
+  for key in $(printf '%s\n' "$out" | sed -n '/^bin\/fm-captain-ask.sh open /,/^CARDS$/s/^\([A-Z][0-9]*\) | .*/\1/p'); do
+    q="$q${q:+,}\"$key\":{\"because\":\"it is done\"}"
+  done
+  printf '{"short":"Close answered rows","why":"they still show as open","q":{%s}}' "$q" > "$home/card.json"
+  lines=$(printf '%s\n' "$out" | sed -n '/^bin\/fm-captain-ask.sh open /,/^CARDS$/p' \
+    | sed -e "s|^bin/|$ROOT/bin/|" -e "s|'<card.json>'|'$home/card.json'|" -e 's/<question>/Close it?/')
+  env_of "$home" bash -c "$lines" >/dev/null 2>&1 || fail "the printed settled card was refused: $lines"
+}
+
+test_a_closed_settled_card_keeps_the_captains_words_in_before() {
+  local home out words='Buy pump "A" | but only after the audit.' shown='Buy pump "A" / but only after the audit.'
+  local asked
+  asked="You answered \"$shown\". Close this question?"
+  home=$(make_home kept)
+  question "$home" pump 'which pump'
+  released "$home" pump "$words"
+  question "$home" pump-two 'and the second pump'
+  out=$(cards "$home" settled) || fail "settled failed"
+  assert_contains "$out" "| $asked" "the card does not ask with the captain's words"
+
+  # Held again but not carded yet: next's own command asks with them too.
+  env_of "$home" "$ROOT/bin/fm-captain-hold.sh" hold pump --reason "Already answered: \"$words\". Close this row?" \
+    >/dev/null || fail "fixture: re-hold failed"
+  assert_contains "$(steps "$(all_calls "$home")" pump)" "| $asked" "next's command does not carry the words"
+
+  released "$home" pump "$words"
+  out=$(cards "$home" settled) || fail "settled failed"
+  open_settled "$home" "$out"
+  answer "$home" "$(key_for "$home" pump)=close it"
+  assert_equals 'done' "$(task_state "$home" pump)" "close it left the row open"
+  assert_contains "$(ask "$home" before pump-two)" "$shown" "closing the row lost the captain's answer"
+  pass "a settled card carries the captain's words, so closing the row keeps them in before"
+}
+
+test_an_answered_row_that_waits_takes_no_place() {
+  local home out
+  home=$(make_home waits)
+  question "$home" ordered 'order it or not'
+  released "$home" ordered 'Order it once the funds arrive.'
+  axi "$home" hold ordered --kind external --reason 'waiting for funds' --until 2999-01-01
+  assert_equals '' "$(cards "$home" due)" "a row held for another reason was counted"
+  assert_contains "$(cards "$home" settled 2>&1)" "no answered row is still open" "settled offered to ask about it"
+
+  # At one a day a call without a card gets the place before the settled card.
+  question "$home" paid 'which way'
+  released "$home" paid 'Yes.'
+  question "$home" waiting 'still without a card'
+  printf '1\n' > "$home/config/call-cards"
+  out=$(cards "$home" next 2>&1) || fail "next failed"
+  assert_contains "$out" "===== 1 of 1: waiting" "the settled card took the day's one place"
+  assert_not_contains "$out" "Also:" "a second card was asked for"
+  assert_contains "$out" "1 answered row is still open; today's one place goes to a call" \
+    "next did not say what became of the answered row"
+  axi "$home" rm waiting
+  out=$(cards "$home" next 2>&1) || fail "next failed"
+  assert_contains "$out" "bin/fm-call-cards.sh settled" "the settled card did not get the free place"
+  pass "a row that waits is not counted, and at one a day a call comes before the settled card"
+}
+
+# A choice list or a second gate of the wrong shape stops one answer from being
+# read back, never the whole of next.
+test_an_answer_that_cannot_be_read_back_stops_neither_command() {
+  local home json record shape n=0
+  for shape in '.cards[0].options = ["a"]' '.cards[0].gate.also = "a"'; do
+    n=$((n + 1))
+    home=$(make_home "choices$n")
+    question "$home" carded 'which store'
+    json=$(all_calls "$home")
+    open_printed "$home" "$json" carded
+    answer "$home" "$(key_for "$home" carded)=later"
+    question "$home" bare 'another call'
+    record=$(find "$home/state/ask-records" -name '*.json')
+    jq -c "$shape" "$record" > "$home/bad.json" || fail "jq failed"
+    cp "$home/bad.json" "$record"
+    json=$(all_calls "$home")
+    assert_contains "$(steps "$json" carded)" "Their answer could not be read back" "next stopped on $shape"
+    assert_equals 'bare' "$(of "$json" bare .id)" "the other call was lost on $shape"
+  done
+  pass "next: an answer that cannot be read back is said, and the other calls are still printed"
+}
+
 fm_test_run \
   test_a_home_with_nothing_to_prepare_is_silent \
   test_the_batch_is_the_smallest_of_three_limits \
@@ -549,4 +627,7 @@ fm_test_run \
   test_an_answered_call_prints_the_step_that_fits \
   test_answered_rows_come_back_on_one_settled_card \
   test_a_call_held_without_a_stamp_comes_back_once \
-  test_a_card_of_the_wrong_shape_stops_neither_command
+  test_a_card_of_the_wrong_shape_stops_neither_command \
+  test_a_closed_settled_card_keeps_the_captains_words_in_before \
+  test_an_answered_row_that_waits_takes_no_place \
+  test_an_answer_that_cannot_be_read_back_stops_neither_command

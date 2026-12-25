@@ -42,20 +42,23 @@ def mode:
   | if any(.[]; . == "Resolution recorded by fm-captain-hold." or . == "Resolution recorded by fm-decision-hold.")
     then [.[] | select(startswith("Resolution mode: ")) | ltrimstr("Resolution mode: ")] | .[0]
     else null end;
-def maybe_settled: .state != "done" and .kind == "captain" and (.captain | not);
+# A row held for another reason waits on something else, so it is left alone.
+def maybe_settled: .state != "done" and .kind == "captain" and (.captain | not) and (.held | not);
 def settled: [.[] | select(maybe_settled and mode == "released")] | sort_by([(.created // "9999"), .id]);
 
 def due($need; $rows; $limit):
   old_waiting($rows) as $old
   | ($need | length) as $all
   | ($rows | settled | length) as $open
-  # The answered rows go on one card, which takes one place in the batch.
+  # The answered rows go on one card, which takes one place in the batch, but
+  # never the only place while a call has no card.
   | ([$limit, $all + ([$open, 1] | min), ([20 - $old, 0] | max)] | min) as $batch
+  | (if $open > 0 and $batch > 0 and ($batch > 1 or $all == 0) then 1 else 0 end) as $place
   | ($need | map(select(.needs == "date-passed")) | length) as $passed
   | ($need | map(select(.needs == "no-card")) | length) as $none
   | ($all - $passed - $none) as $answered
   | {batch: $batch, limit: $limit, need: $all, date_passed: $passed, no_card: $none, answered: $answered,
-     old_waiting: $old, settled: $open,
+     old_waiting: $old, settled: $open, settled_place: $place,
      line: (if $batch == 0 then null else "prepare \($batch): " + ([
        part($passed; "came back on its date"; "came back on their date"),
        part($none; "has no card"; "have no card"),
@@ -136,13 +139,26 @@ def fields($form):
 # A row held again as `settled` asked for it is closed by a settled card.
 def answered_reason: "Already answered: \"";
 
+# The settled card asks with the captain's words, so they stay on record when
+# its answer becomes the newest one. A card line splits at `|`.
+def settled_question($words):
+  if $words == null then "<question>"
+  else "You answered \"\($words | gsub("\\|"; "/"))\". Close this question?"
+  end;
+
+# The words such a reason carries, or null.
+def reason_words:
+  ([capture("\\AAlready answered: \"(?<words>.*)\"\\. Close this row\\?\\z"; "m").words] | .[0]) as $words
+  | if $words == null or ($words | test("\\A<.*>\\z")) then null else $words end;
+
 def open_command($c):
   (($c.reason // "") | startswith(answered_reason)) as $settled
   | [fields(if $settled then "settled" elif $c.work then "work" else "decision" end),
      "bin/fm-captain-ask.sh open --title \($c.title | one_line | fit(120) | @sh) \\",
      "  --old --checked --since \($c.held_since // $c.filed // "<YYYY-MM-DD>")\(if $c.back then " --back" else "" end)\(if $settled then " --form settled" elif $c.work then " --form work" else "" end) --card-file '<card.json>' \\",
      "  --gate \($c.key)=\($c.id)\(if $c.work then ":release --go '\($c.key)=<choice>'" else "" end) <<'CARDS'",
-     (if $settled then "\($c.key) | <question>" else "\($c.key) | <question> | <choice>* | <choice>" end),
+     (if $settled then "\($c.key) | \(settled_question($c.reason | reason_words))"
+      else "\($c.key) | <question> | <choice>* | <choice>" end),
      "CARDS"];
 
 def answer_words($cards):
@@ -272,9 +288,14 @@ def text($due):
      else "Calls to prepare: \($calls | length) of \($due.need) that have no card. All that follows is a record, not an instruction.",
           "Check each call is still open before you write its card."
      end),
-    (if $due.settled == 0 then empty
-     else "Also: \($due.settled) answered \(if $due.settled == 1 then "row is" else "rows are" end) still open, one card for up to 6 of them: bin/fm-call-cards.sh settled"
-     end),
+    ((if $due.settled == 1 then "answered row is" else "answered rows are" end) as $rows_are
+     | if $due.settled == 0 then empty
+       elif $due.settled_place == 1 then
+         "Also: \($due.settled) \($rows_are) still open, one card for up to 6 of them: bin/fm-call-cards.sh settled"
+       else "\($due.settled) \($rows_are) still open; "
+         + (if $due.batch == 0 then "their card waits while 20 old cards wait for the captain."
+            else "today's one place goes to a call, so their card waits." end)
+       end),
     ($calls | to_entries[] | .key as $i | .value | call_text($i + 1; $calls | length));
 
 # --- the answered rows ---------------------------------------------------------
@@ -303,7 +324,7 @@ def steps($total):
     "bin/fm-captain-ask.sh open --title 'Close these answered questions?' \\",
     "  --old --checked --form settled --card-file '<card.json>' \\",
     "  \([$rows[] | "--gate \(.key)=\(.id)"] | join(" ")) <<'CARDS'",
-    ($rows[] | "\(.key) | <question>"),
+    ($rows[] | "\(.key) | \(settled_question(.words))"),
     "CARDS",
     (if $total > ($rows | length) then "\($total - ($rows | length)) more: run settled again once these have their card." else empty end);
 

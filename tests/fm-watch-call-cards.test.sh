@@ -18,7 +18,7 @@ fm_test_tasks_toml "$TMP_ROOT/.tasks.toml"
 # shellcheck source=bin/fm-watch.sh
 . "$ROOT/bin/fm-watch.sh"
 
-# Noon UTC, so the local day is the same one for any offset under 12 hours.
+# Noon UTC.
 DAY_ONE=1794657600   # 2026-11-14
 DAY_TWO=$((DAY_ONE + 86400))
 WAKE='check: call cards due: prepare 1: 1 has no card - load the call-cards skill'
@@ -86,6 +86,20 @@ test_a_failed_due_is_tried_again_and_stores_no_day() {
   pass "a day's number that cannot be worked out is tried again after 5 minutes, without a wake loop"
 }
 
+# The count of due calls runs on the UTC day, so the once-a-day mark must too.
+test_the_day_is_the_utc_day_east_of_utc() {
+  reset_case
+  : > "$CONFIG/call-cards"
+  backlog '- [ ] later-call - Ask later (kind: captain) (since 2026-11-01) (hold: later) (hold-kind: captain) (hold-until: 2026-11-15)'
+  # Seven hours east: 00:05 on the 15th there is still the 14th in UTC, and the
+  # call is not due yet.
+  TZ='<+07>-7' FM_CAPTAIN_ASK_NOW=2026-11-14T17:05:00Z call_cards_tick "$((DAY_ONE + 18300))" || fail "the tick failed"
+  [ "$(count_wakes)" = 0 ] || fail "a call not yet due woke"
+  TZ='<+07>-7' FM_CAPTAIN_ASK_NOW=2026-11-15T01:00:00Z call_cards_tick "$((DAY_ONE + 46800))" || fail "the tick failed"
+  [ "$(count_wakes)" = 1 ] || fail "the call did not wake on the day it came back"
+  pass "the day's wake follows the UTC day, so a call that comes back wakes that day"
+}
+
 test_no_wake_while_away() {
   reset_case
   : > "$CONFIG/call-cards"
@@ -127,5 +141,6 @@ fm_test_run \
   test_one_wake_a_day_that_a_restart_does_not_repeat \
   test_nothing_due_is_silent_and_ends_the_day \
   test_a_failed_due_is_tried_again_and_stores_no_day \
+  test_the_day_is_the_utc_day_east_of_utc \
   test_no_wake_while_away \
   test_the_real_watcher_wakes_and_exits
