@@ -760,7 +760,7 @@ fm_lock_points_to_owner() {
   local lockdir=$1 ownerdir=$2 actual
   if [ -L "$lockdir" ] && [ -e "$ownerdir" ]; then
     [ "$lockdir" -ef "$ownerdir" ]
-    return
+    return $?
   fi
   actual=$(readlink "$lockdir" 2>/dev/null) || return 1
   [ "$actual" = "$ownerdir" ]
