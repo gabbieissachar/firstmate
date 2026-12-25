@@ -280,6 +280,98 @@ test_wrapper_single_home() {
   pass "fm-tasks-axi.sh keeps the single-home layout addressing its own code-root backlog"
 }
 
+outcome_in() {  # <case-dir> <fm-outcome args...>
+  local dir=$1
+  shift
+  FM_HOME="$dir/home" FM_ROOT_OVERRIDE="$dir/code" "$ROOT/bin/fm-outcome.sh" "$@"
+}
+
+test_wrapper_outcome_and_settles() {
+  local dir out rc backlog
+  dir=$(make_split outcomes)
+  backlog="$dir/home/data/backlog.md"
+  outcome_in "$dir" add goal --name Goal >/dev/null || fail "fixture: no outcome"
+
+  rc=0
+  out=$(wrapper_from_code "$dir" add t-1 'First' --outcome nowhere 2>&1) || rc=$?
+  assert_equals 2 "$rc" "an unknown outcome was accepted"
+  assert_contains "$out" 'there is no such outcome' "the refusal did not say why"
+  assert_no_grep 't-1' "$backlog" "a refused add wrote the row"
+
+  rc=0
+  wrapper_from_code "$dir" add 'Minted' --mint --outcome goal >/dev/null 2>&1 || rc=$?
+  assert_equals 2 "$rc" "--outcome was accepted with --mint"
+
+  wrapper_from_code "$dir" add t-1 'First' --outcome goal >/dev/null || fail "add --outcome failed"
+  assert_equals goal "$(jq -r '.items["t-1"].outcome' "$dir/home/data/outcomes.json")" \
+    "the row was not assigned"
+
+  rc=0
+  out=$(wrapper_from_code "$dir" add t-2 'Second' --settles t-1 2>&1) || rc=$?
+  assert_equals 2 "$rc" "--settles accepted a row that is no captain call"
+  assert_no_grep 't-2' "$backlog" "a refused add wrote the row"
+
+  wrapper_from_code "$dir" add call-1 'Pick one' --kind captain >/dev/null || fail "fixture: no call"
+  FM_HOME="$dir/home" FM_ROOT_OVERRIDE="$dir/code" "$ROOT/bin/fm-captain-hold.sh" hold call-1 \
+    --reason 'pick' >/dev/null || fail "fixture: could not hold the call"
+  printf 'first line\nsecond line\n' > "$dir/code/body.md"
+  wrapper_from_code "$dir" add t-2 'Second' --body-file body.md --settles=call-1 >/dev/null \
+    || fail "add with --body-file and --settles failed"
+  out=$(wrapper_from_code "$dir" show t-2 --full) || fail "show failed"
+  assert_contains "$out" 'Settles call: call-1' "the settles line is missing"
+  assert_contains "$out" 'second line' "the body file was lost"
+  assert_contains "$out" 'Created: ' "the creation line was lost"
+  pass "fm-tasks-axi.sh add assigns an outcome and records the call a row settles"
+}
+
+test_wrapper_task_rules_warnings() {
+  local dir err long
+  dir=$(make_split rules)
+  err="$dir/err"
+  long=$(jq -rn '"é" * 65')
+
+  outcome_in "$dir" add goal --name Goal >/dev/null || fail "fixture: no outcome"
+  wrapper_from_code "$dir" add quiet-1 "$long" >/dev/null 2>"$err" || fail "add failed"
+  assert_equals '' "$(cat "$err")" "a warning was printed without the flag"
+
+  : > "$dir/home/config/task-rules"
+  LC_ALL=C wrapper_from_code "$dir" add long-1 "$long" >/dev/null 2>"$err" || fail "a warning refused the add"
+  assert_grep 'the title is 65 characters' "$err" "the long title was not measured in characters"
+  assert_grep 'no outcome named (one of: goal)' "$err" "the outcomes were not named"
+
+  wrapper_from_code "$dir" add fine-1 "${long%é}" --outcome goal >/dev/null 2>"$err" || fail "add failed"
+  assert_equals '' "$(cat "$err")" "a row within the rules was warned about"
+
+  wrapper_from_code "$dir" update fine-1 --title "$long" >/dev/null 2>"$err" || fail "update failed"
+  assert_grep 'the title is 65 characters' "$err" "update --title was not measured"
+
+  wrapper_from_code "$dir" add "$long" --mint --json >/dev/null 2>"$err" || fail "add --mint failed"
+  assert_equals '' "$(cat "$err")" "a minted row was warned about on stderr"
+  pass "fm-tasks-axi.sh warns about long titles and missing outcomes only with config/task-rules"
+}
+
+# The row is written first: when the assignment then fails, it stays and the
+# command says so. The stand-in damages the outcomes file between the two.
+test_wrapper_reports_a_row_left_unassigned() {
+  local dir out rc=0 real
+  dir=$(make_split unassigned)
+  outcome_in "$dir" add goal --name Goal >/dev/null || fail "fixture: no outcome"
+  real=$(command -v tasks-axi)
+  mkdir -p "$dir/shim"
+  cat > "$dir/shim/tasks-axi" <<'SH'
+#!/usr/bin/env bash
+"$REAL_AXI" "$@" || exit $?
+case "${1:-}" in add) printf 'not json' > "$DAMAGE" ;; esac
+SH
+  chmod +x "$dir/shim/tasks-axi"
+  out=$(PATH="$dir/shim:$PATH" REAL_AXI="$real" DAMAGE="$dir/home/data/outcomes.json" \
+    wrapper_from_code "$dir" add t-1 'First' --outcome goal 2>&1) || rc=$?
+  assert_equals 1 "$rc" "an unassigned row was reported as success"
+  assert_contains "$out" 'row t-1 was written but not assigned' "the command did not say what happened"
+  assert_grep 't-1' "$dir/home/data/backlog.md" "the written row was lost"
+  pass "fm-tasks-axi.sh reports a row written but not assigned and keeps it"
+}
+
 test_guard_reports_regular_code_root_backlog
 test_guard_reports_foreign_link_and_archive
 test_guard_silent_for_single_home
@@ -291,6 +383,9 @@ if [ "$HAVE_TASKS_AXI" = 1 ]; then
   test_wrapper_refusals
   test_wrapper_refuses_add_start
   test_wrapper_single_home
+  test_wrapper_outcome_and_settles
+  test_wrapper_task_rules_warnings
+  test_wrapper_reports_a_row_left_unassigned
 else
   echo "skip: tasks-axi not found; home-addressing cases not run"
 fi

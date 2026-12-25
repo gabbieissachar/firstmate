@@ -3556,7 +3556,43 @@ test_github_zero_exit_queue_required_refuses_with_exact_retry
 test_github_closed_unqueued_outcome_omits_retry_flags
 test_github_agreeing_queue_rules_keep_retry_guidance
 test_github_conflicting_queue_rules_report_ambiguity
+# With config/task-rules a merge names the captain calls the work may settle.
+# The merge has landed by then, so a failure there never changes the outcome.
+test_merge_names_the_calls_the_work_may_settle() {
+  local name case_dir rc
+  command -v tasks-axi >/dev/null 2>&1 || { echo "skip: tasks-axi not found"; return 0; }
+  for name in calls-off calls-on calls-broken; do
+    case_dir=$(make_case "merge-$name")
+    mkdir -p "$case_dir/wt"
+    add_gh_mocks "$case_dir" 5151515151515151515151515151515151515151
+    : > "$case_dir/gh-axi.log"
+    (cd "$case_dir/home" && tasks-axi add task-x1 'The work' --kind ship >/dev/null \
+      && tasks-axi add ask-about-it 'Is task-x1 enough?' --kind captain >/dev/null) \
+      || fail "fixture: could not file the rows"
+    FM_HOME="$case_dir/home" FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$case_dir/state" \
+      "$ROOT/bin/fm-captain-hold.sh" hold ask-about-it --reason 'say yes or no' >/dev/null \
+      || fail "fixture: could not hold the call"
+    [ "$name" = calls-off ] || : > "$case_dir/home/config/task-rules"
+    [ "$name" != calls-broken ] || printf 'not json' > "$case_dir/home/data/outcomes.json"
+
+    set +e
+    run_pr_merge "$case_dir" task-x1 https://github.com/example/repo/pull/9 \
+      > "$case_dir/stdout" 2> "$case_dir/stderr"
+    rc=$?
+    set -e
+
+    expect_code 0 "$rc" "$name: the merge should succeed: $(cat "$case_dir/stderr")"
+    case "$name" in
+      calls-off) assert_no_grep 'may settle' "$case_dir/stdout" 'a home without the flag was offered calls' ;;
+      calls-on) assert_grep 'ask-about-it (' "$case_dir/stdout" 'the merge named no call' ;;
+      calls-broken) assert_grep 'left as it is' "$case_dir/stderr" 'the failure was not reported' ;;
+    esac
+  done
+  pass "fm-pr-merge offers related calls only with the flag, and a failure there does not fail it"
+}
+
 test_verified_merge_records_pr_and_head
+test_merge_names_the_calls_the_work_may_settle
 test_pr_metadata_is_recorded_before_the_forge_call
 test_merge_failure_propagates_after_recording
 test_github_open_unqueued_outcome_refuses

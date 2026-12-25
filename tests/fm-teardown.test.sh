@@ -764,6 +764,39 @@ test_teardown_closes_the_backlog_item_itself() {
   pass "teardown closes its own backlog item before reporting success"
 }
 
+# With config/task-rules a cleanup names the captain calls the work may settle.
+# It comes after everything else and never changes the outcome; a forced
+# cleanup discards work, so it offers nothing.
+test_teardown_names_the_calls_the_work_may_settle() {
+  local name case_dir out
+  for name in calls-on calls-broken calls-forced; do
+    case_dir=$(make_case "teardown-$name")
+    write_meta "$case_dir" no-mistakes ship
+    printf '%s\n' 'pr=https://github.com/example/repo/pull/7' >> "$case_dir/state/task-x1.meta"
+    seed_backlog_in_flight "$case_dir"
+    fm_test_tasks_toml "$case_dir/.tasks.toml"
+    tasks-axi add ask-about-it 'Is task-x1 enough?' --kind captain \
+      --file "$case_dir/data/backlog.md" >/dev/null || fail "fixture: could not file the call"
+    tasks-axi hold ask-about-it --reason 'say yes or no' --kind captain \
+      --file "$case_dir/data/backlog.md" >/dev/null || fail "fixture: could not hold the call"
+    : > "$case_dir/config/task-rules"
+    [ "$name" != calls-broken ] || printf 'not json' > "$case_dir/data/outcomes.json"
+
+    if [ "$name" = calls-forced ]; then
+      out=$(FM_HOME="$case_dir" run_teardown "$case_dir" --force 2>&1) || fail "$name: teardown failed: $out"
+    else
+      out=$(FM_HOME="$case_dir" run_teardown "$case_dir" 2>&1) || fail "$name: teardown failed: $out"
+    fi
+    assert_contains "$out" 'teardown task-x1 complete' "$name: teardown did not complete"
+    case "$name" in
+      calls-on) assert_contains "$out" 'ask-about-it (' 'the cleanup named no call' ;;
+      calls-broken) assert_contains "$out" 'left as it is' 'the failure was not reported' ;;
+      calls-forced) assert_not_contains "$out" 'may settle' 'a forced cleanup offered calls' ;;
+    esac
+  done
+  pass "teardown offers related calls only with the flag, and a failure there does not fail it"
+}
+
 test_teardown_closes_a_gerrit_task_with_its_change_url_as_a_note() {
   local case_dir out real_tasks_axi gerrit_url=https://gerrit.example.com/c/project/+/12345
   case_dir=$(make_case tasks-axi-close-gerrit)
@@ -6965,6 +6998,7 @@ test_forced_secondmate_own_missing_adapter_sibling_refuses_before_child_cleanup
 test_retained_sources_still_reach_the_ordinary_refusal
 test_local_only_fork_remote_allows
 test_teardown_closes_the_backlog_item_itself
+test_teardown_names_the_calls_the_work_may_settle
 test_teardown_closes_a_gerrit_task_with_its_change_url_as_a_note
 test_teardown_closes_a_gitlab_task_with_its_merge_request_url_as_a_note
 test_teardown_manual_backend_leaves_the_backlog_to_the_operator
