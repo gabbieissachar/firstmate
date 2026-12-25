@@ -69,7 +69,7 @@ test_rows_have_the_whole_shape() {
   got=$(printf '%s' "$rows" | jq -c '.[] | select(.id == "gate-question") | del(.created, .body)')
   assert_equals "$(jq -n -c --arg reason "$reason" '{
     id: "gate-question", state: "queued", kind: "captain", repo: "sample", title: "Which way, then?",
-    captain: true, held: true, until: null, blocked_by: [], priority: null, reason: $reason,
+    captain: true, held: true, hold_kind: "captain", until: null, blocked_by: [], priority: null, reason: $reason,
     hold_set: "2026-02-03T04:05:06Z", origin: "scout-a", reports: ["data/scout-a/report.md"],
     cut: false}')" "$got" "a held question has every field"
   assert_equals true "$(row "$rows" gate-question '.created | test("^\\d{4}-\\d\\d-\\d\\d$")')" "created is a date"
@@ -85,6 +85,9 @@ test_rows_have_the_whole_shape() {
     "a call put off is still a call"
   assert_equals 'false,true' "$(row "$rows" outside '[.captain, .held] | join(",")')" \
     "another hold kind is not a call"
+  assert_equals 'external,captain,captain' \
+    "$(printf '%s' "$rows" | jq -r '[.[] | select(.id == "outside" or .id == "came-back" or .id == "put-off") | .hold_kind] | sort | reverse | join(",")')" \
+    "the hold kind is listed, also on a hold whose date has come"
   assert_equals '{"blocked_by":["build-thing"],"repo":null,"reason":null,"hold_set":null,"origin":null,"reports":[],"body":true}' \
     "$(printf '%s' "$rows" | jq -c '.[] | select(.id == "behind")
       | {blocked_by, repo, reason, hold_set, origin, reports, body: (.body | type == "string" or . == null)}')" \
@@ -115,7 +118,11 @@ test_a_shortened_field_is_marked_and_cleaned() {
     "a short row is not marked"
   assert_equals 'true,null' "$(row "$rows" half-line '[.cut, (.origin | tostring)] | join(",")')" \
     "a line the cut left unfinished is not read as a whole value"
-  pass "a shortened title or body is marked, and its notice removed"
+
+  rows=$(fm_calls_rows_json "$home" half-line no-such-row) || fail "the named rows could not be read"
+  assert_equals 'scout-with-a-long-name' "$(row "$rows" half-line .origin)" "a named row is read in full"
+  assert_equals 500 "$(row "$rows" long-one '.body | length')" "a row not named is still cut"
+  pass "a shortened title or body is marked, its notice removed, and a named row read in full"
 }
 
 test_body_lines_give_the_stamp_origin_and_reports() {

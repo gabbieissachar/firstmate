@@ -27,6 +27,21 @@
 # a bare tasks-axi carry no line and read as unknown. On a Beads backend the
 # line is a harmless extra body line beside the adapter's own creation time.
 #
+# `add` takes two flags of its own, neither of which reaches tasks-axi:
+#   --outcome <slug>    the row belongs to this outcome (bin/fm-outcome.sh). The
+#                       outcome must exist, which is checked before the row is
+#                       written; the row is assigned to it after. A row that was
+#                       written but could not be assigned stays, and the exit is
+#                       1. Refused with --mint.
+#   --settles <call-id> the work settles this captain call. It must be a row held
+#                       for the captain; the body gets the line
+#                       `Settles call: <call-id>` below the creation line, which
+#                       `fm-outcome.sh landed` reads.
+# With config/task-rules in the home, `add`, and `update` with --title, print one
+# warning on stderr for a title over 64 characters, and `add` with no --outcome,
+# in a home that has outcomes, prints one naming them. Neither refuses. Rows that
+# scripts file with --mint get no warning: their callers read stderr.
+#
 # Why it exists: a bare `tasks-axi` resolves the tracked `.tasks.toml` paths
 # against its working directory, so from the code root it forks the queue
 # whenever the home lives elsewhere; docs/configuration.md ("Backlog backend")
@@ -47,6 +62,8 @@
 #
 # Refusals (exit 2, nothing run):
 #   - tasks-axi missing from PATH;
+#   - `add` with an --outcome that does not exist or is given with --mint, a
+#     --settles that is not a captain call, or either flag without a value;
 #   - a caller-supplied --file, because this command owns the addressing and
 #     tasks-axi would silently let the last --file win;
 #   - `add` (or its `create` alias) with --start, so neither spelling places a
@@ -138,8 +155,108 @@ for arg in "$@"; do
   esac
 done
 
+CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
+
+warn() {
+  printf 'fm-tasks-axi: warning: %s\n' "$*" >&2
+}
+
+# Warn about a title over 64 characters. jq counts characters in any locale.
+warn_long_title() {  # <title>
+  local length
+  length=$(jq -rn --arg title "$1" '$title | length' 2>/dev/null) || return 0
+  [ "$length" -le 64 ] || warn "the title is $length characters; keep a title to 64 or fewer"
+}
+
+# `add`: take --outcome and --settles out of ARGS, and note the row's id and title.
+ADD_OUTCOME=''
+ADD_SETTLES=''
+ADD_ID=''
+read_add_args() {
+  local kept=() words=() arg value_of='' mint=0 help=0 index=0
+  for arg in "${ARGS[@]}"; do
+    index=$((index + 1))
+    case "$value_of" in
+      outcome) ADD_OUTCOME=$arg; value_of=''; continue ;;
+      settles) ADD_SETTLES=$arg; value_of=''; continue ;;
+      other) kept+=("$arg"); value_of=''; continue ;;
+    esac
+    case "$arg" in
+      --outcome) value_of=outcome; continue ;;
+      --settles) value_of=settles; continue ;;
+      --outcome=*) ADD_OUTCOME=${arg#*=}; [ -n "$ADD_OUTCOME" ] || fail "--outcome needs a slug"; continue ;;
+      --settles=*) ADD_SETTLES=${arg#*=}; [ -n "$ADD_SETTLES" ] || fail "--settles needs a task id"; continue ;;
+      --kind|--repo|--body|--body-file|--blocked-by|--pr|--report|--priority|--prefix|--backend) value_of=other ;;
+      --mint) mint=1 ;;
+      -h|--help) help=1 ;;
+      -*) ;;
+      *) [ "$index" = 1 ] || words+=("$arg") ;;
+    esac
+    kept+=("$arg")
+  done
+  case "$value_of" in
+    outcome) fail "--outcome needs a slug" ;;
+    settles) fail "--settles needs a task id" ;;
+  esac
+  ARGS=("${kept[@]}")
+  if [ "$help" = 1 ]; then
+    ADD_OUTCOME=''
+    ADD_SETTLES=''
+    return 0
+  fi
+  [ -z "$ADD_OUTCOME" ] || [ "$mint" = 0 ] || fail "--outcome cannot be used with --mint; assign the row after it has its id"
+  [ -z "$ADD_SETTLES" ] \
+    || "$SCRIPT_DIR/fm-captain-hold.sh" open "$ADD_SETTLES" >/dev/null \
+    || fail "--settles $ADD_SETTLES: that is not a row held for the captain"
+  [ "$mint" = 0 ] || return 0
+  ADD_ID=${words[0]-}
+  local slugs=''
+  if [ -n "$ADD_OUTCOME" ]; then
+    slugs=$("$SCRIPT_DIR/fm-outcome.sh" slugs) || fail "--outcome $ADD_OUTCOME: the outcomes cannot be read"
+    printf '%s\n' "$slugs" | grep -Fxq -- "$ADD_OUTCOME" \
+      || fail "--outcome $ADD_OUTCOME: there is no such outcome (bin/fm-outcome.sh list)"
+  fi
+  [ -f "$CONFIG/task-rules" ] || return 0
+  warn_long_title "${words[1]-}"
+  [ -z "$ADD_OUTCOME" ] || return 0
+  if ! slugs=$("$SCRIPT_DIR/fm-outcome.sh" slugs 2>/dev/null); then
+    warn "the outcomes file cannot be read; run bin/fm-outcome.sh check"
+  elif [ -n "$slugs" ]; then
+    warn "no outcome named (one of: $(printf '%s' "$slugs" | tr '\n' ' ')); assign one with bin/fm-outcome.sh assign ${ADD_ID:-<id>} --to <slug>"
+  fi
+}
+
 case "${1:-}" in
-  add|create) fm_task_created_inject_add_args ;;
+  add|create)
+    read_add_args
+    fm_task_created_inject_add_args
+    if [ -n "$ADD_SETTLES" ]; then
+      # The creation line was just put first; the settles line goes right below it.
+      last=$((${#ARGS[@]} - 1))
+      case "${ARGS[$last]}" in
+        "Created: "*) ;;
+        *) fail "cannot add the settles line to this body" ;;
+      esac
+      created=${ARGS[$last]%%$'\n'*}
+      ARGS[last]="$created"$'\n\n'"Settles call: $ADD_SETTLES${ARGS[$last]#"$created"}"
+    fi
+    ;;
+  update|edit)
+    if [ -f "$CONFIG/task-rules" ]; then
+      title_next=0
+      for arg in "${ARGS[@]}"; do
+        if [ "$title_next" = 1 ]; then
+          warn_long_title "$arg"
+          title_next=0
+          continue
+        fi
+        case "$arg" in
+          --title) title_next=1 ;;
+          --title=*) warn_long_title "${arg#*=}" ;;
+        esac
+      done
+    fi
+    ;;
 esac
 
 command -v tasks-axi >/dev/null 2>&1 || fail "tasks-axi is not on PATH; run bin/fm-bootstrap.sh for the install command"
@@ -166,4 +283,11 @@ case "${1:-}" in
     exit $?
     ;;
 esac
-exec tasks-axi ${ARGS[@]+"${ARGS[@]}"}
+[ -n "$ADD_OUTCOME" ] || exec tasks-axi ${ARGS[@]+"${ARGS[@]}"}
+tasks-axi "${ARGS[@]}" || exit $?
+# From the caller's directory, so a relative home still names the same one.
+if ! (cd "$CALLER_DIR" && "$SCRIPT_DIR/fm-outcome.sh" assign "$ADD_ID" --to "$ADD_OUTCOME" >/dev/null); then
+  printf 'fm-tasks-axi: row %s was written but not assigned; run bin/fm-outcome.sh assign %s --to %s\n' \
+    "$ADD_ID" "$ADD_ID" "$ADD_OUTCOME" >&2
+  exit 1
+fi

@@ -10,13 +10,15 @@
 #
 # Source this file; it defines functions only.
 #
-# fm_calls_rows_json <home>
+# fm_calls_rows_json <home> [<task-id>...]
 #   Print one JSON array of <home>'s backlog rows, held or not:
-#     {id, state, kind, repo, title, captain, held, until, created, blocked_by[],
-#      priority, reason, hold_set, origin, reports[], body, cut}
+#     {id, state, kind, repo, title, captain, held, hold_kind, until, created,
+#      blocked_by[], priority, reason, hold_set, origin, reports[], body, cut}
+#   A row named by a <task-id> has its body read in full.
 #   kind      `task` for a row that names none, as tasks-axi lists it
 #   captain   a call held for the captain, also after its `until` date
 #   held      tasks-axi reports the hold in force today
+#   hold_kind also set on a hold whose date has come
 #   until, created   YYYY-MM-DD
 #   blocked_by       the blockers that are not done
 #   reason    the decoded hold reason
@@ -105,6 +107,13 @@ fm_calls_rows_json() {  # <home>
     print $json->encode(\@rows);
   ') || return 1
   ids=$(printf '%s' "$table" | jq -r --arg mode reread -f "$dir/fm-captain-calls.jq") || return 1
+  shift
+  for id in ${1+"$@"}; do
+    # A row that is gone has nothing to read.
+    if printf '%s' "$table" | jq -e --arg id "$id" 'any(.[]; .id == $id)' >/dev/null; then
+      ids="$ids"$'\n'"$id"
+    fi
+  done
   while IFS= read -r id; do
     [ -n "$id" ] || continue
     full=$(fm_calls_tasks_axi "$dir" "$real" "$own" show "$id" --full) || return 1

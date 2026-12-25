@@ -1969,3 +1969,11 @@ case "$outcome_rc" in
     printf 'actionable: merged %s but could not record the outcome for supervision\n' "$URL" >&2
     ;;
 esac
+# The captain calls this work may settle. The merge has landed, so nothing here
+# may make it read as failed.
+if [ -f "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/task-rules" ]; then
+  # shellcheck source=bin/fm-timeout-lib.sh
+  { . "$SCRIPT_DIR/fm-timeout-lib.sh" \
+    && fm_run_timed 10 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
+      "$SCRIPT_DIR/fm-outcome.sh" landed "$ID"; } || true
+fi

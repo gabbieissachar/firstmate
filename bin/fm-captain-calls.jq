@@ -41,6 +41,7 @@ def shape:
       title: $title.text,
       captain: (.state != "done" and .hold_kind == "captain"),
       held: (.held == "yes"),
+      hold_kind: (.hold_kind | none),
       until: (.hold_until | none),
       created: (.created | none),
       blocked_by: (if .blocked_by == "none" then [] else (.blocked_by // "") | split(",") end),

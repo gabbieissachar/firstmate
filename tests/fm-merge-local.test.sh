@@ -422,9 +422,43 @@ test_recorded_base_shadowed_by_a_tag_lands_on_the_branch() {
   pass 'a same-named tag does not displace the recorded base branch it lands on'
 }
 
+# With config/task-rules a landing names the captain calls the work may settle.
+# Naming them is best-effort: the landing has happened and stays a success.
+test_landing_names_the_calls_it_may_settle() {
+  local name out captain
+  command -v tasks-axi >/dev/null 2>&1 || { echo "skip: tasks-axi not found"; return 0; }
+  for name in calls-off calls-on calls-broken; do
+    make_case "$name"
+    captain="$CASE/captain"
+    git clone -q "$PROJ" "$captain"
+    git -C "$PROJ" remote set-url origin "$captain"
+    fm_test_tasks_toml "$HOME_DIR/.tasks.toml"
+    printf '## In flight\n\n## Queued\n\n## Done\n' > "$HOME_DIR/data/backlog.md"
+    (cd "$HOME_DIR" && tasks-axi add local-task 'Carry the work' --kind ship >/dev/null \
+      && tasks-axi add ask-about-it 'Is local-task enough?' --kind captain >/dev/null) \
+      || fail 'fixture: could not file the rows'
+    FM_HOME="$HOME_DIR" FM_ROOT_OVERRIDE="$HOME_DIR" \
+      "$ROOT/bin/fm-captain-hold.sh" hold ask-about-it --reason 'say yes or no' >/dev/null \
+      || fail 'fixture: could not hold the call'
+    record_done || fail 'done head was not accepted'
+    [ "$name" = calls-off ] || : > "$HOME_DIR/config/task-rules"
+    [ "$name" != calls-broken ] || printf 'not json' > "$HOME_DIR/data/outcomes.json"
+
+    out=$(land 2>&1) || fail "$name: the landing failed: $out"
+    assert_contains "$out" 'merged: fm-delivery/local-task landed in' "$name: the work was not landed"
+    case "$name" in
+      calls-off) assert_not_contains "$out" 'may settle' 'a home without the flag was offered calls' ;;
+      calls-on) assert_contains "$out" 'ask-about-it (' 'the landing named no call' ;;
+      calls-broken) assert_contains "$out" 'left as it is' 'the failure was not reported' ;;
+    esac
+  done
+  pass 'a landing offers related calls only with the flag, and a failure there does not fail it'
+}
+
 fm_test_run test_two_tasks_cannot_undo_a_same_tree_landing test_branch_advance_does_not_change_approval \
   test_missing_and_malformed_head_refuse test_change_after_hold_check_refuses \
   test_diverged_default_refuses test_change_during_approval_check_refuses \
   test_snapshot_cannot_pin_a_replacement_task test_done_recording_preserves_caller_locks \
   test_control_locked_done_recording_takes_metadata_lock \
-  test_recorded_base_lands_the_done_head_on_that_branch test_recorded_base_shadowed_by_a_tag_lands_on_the_branch
+  test_recorded_base_lands_the_done_head_on_that_branch test_recorded_base_shadowed_by_a_tag_lands_on_the_branch \
+  test_landing_names_the_calls_it_may_settle
