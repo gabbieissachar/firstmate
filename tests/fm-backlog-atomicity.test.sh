@@ -1067,6 +1067,145 @@ SH
   pass "dispatch refuses held In-flight rows before relaunch"
 }
 
+# A captain hold with a date stops reading as held on that date, so the row looks
+# like ordinary queued work again. The captain still has not said a word.
+test_dispatch_refuses_a_queued_row_whose_captain_date_has_passed() {
+  local case_dir id kind out rc
+  for kind in ship scout; do
+    id=atomic-dispatch-passed-date-$kind-b17
+    case_dir=$(make_home "dispatch-passed-date-$kind" "$id")
+    add_item "$case_dir" "$id" "$kind"
+    tasks-axi hold "$id" --reason "may this start" --kind captain --until 2001-01-01 \
+      --file "$(backlog_of "$case_dir")" >/dev/null
+    rc=0
+    if [ "$kind" = scout ]; then
+      out=$(run_spawn "$case_dir" "$id" "$case_dir/project" --scout) || rc=$?
+    else
+      out=$(run_ship_spawn "$case_dir" "$id") || rc=$?
+    fi
+    [ "$rc" -ne 0 ] || fail "spawn accepted a $kind row held for the captain past its date"
+    assert_contains "$out" "held for the captain; its date has passed" \
+      "the $kind refusal did not say why the row still cannot start"
+    assert_contains "$out" "bin/fm-captain-hold.sh answer $id --release --decision-file" \
+      "the $kind refusal did not say how the captain's yes is recorded"
+    assert_contains "$out" "hold it again with a new date" \
+      "the $kind refusal did not name the other way out"
+    assert_not_contains "$out" "away mode" \
+      "the $kind refusal called an attended home away"
+    assert_absent "$(home_of "$case_dir")/state/$id.meta" \
+      "the $kind refusal published a task record"
+    assert_absent "$case_dir/fakebin/.spawn-window" \
+      "the $kind refusal created an unowned endpoint"
+    [ "$(row_state "$case_dir" "$id")" = queued ] \
+      || fail "the $kind refusal changed the backlog state"
+  done
+  pass "dispatch refuses queued rows whose captain hold date has passed"
+}
+
+# Under the away-posture record the supervision branch dispatches queued work on
+# the captain's behalf, which must not reach a call the captain still owes. A
+# manual-backlog home has no backlog preflight, so there the branch's own check
+# is the only thing between that row and a worker.
+test_away_branch_refuses_a_queued_row_whose_captain_date_has_passed() {
+  local case_dir id out rc backend
+  for backend in markdown manual; do
+    id=atomic-dispatch-passed-away-$backend-b17
+    case_dir=$(make_home "dispatch-passed-away-$backend" "$id")
+    add_item "$case_dir" "$id"
+    tasks-axi hold "$id" --reason "may this start" --kind captain --until 2001-01-01 \
+      --file "$(backlog_of "$case_dir")" >/dev/null
+    [ "$backend" = markdown ] ||
+      printf '%s\n' manual > "$(home_of "$case_dir")/config/backlog-backend"
+    FM_HOME="$(home_of "$case_dir")" "$ROOT/bin/fm-afk-contract.sh" enter >/dev/null 2>&1 \
+      || fail "away entry failed"
+
+    rc=0
+    out=$(FM_SUPERVISION_ACTOR=branch run_ship_spawn "$case_dir" "$id") || rc=$?
+    [ "$rc" -ne 0 ] || fail "the away branch started a $backend row held for the captain past its date"
+    assert_contains "$out" "held for the captain; its date has passed" \
+      "the away $backend refusal did not say why the row still cannot start"
+    assert_contains "$out" "This home is in away mode: the yes is recorded after the captain's return." \
+      "the away $backend refusal sent the reader to a release that refuses while away"
+    assert_absent "$(home_of "$case_dir")/state/$id.meta" \
+      "the away $backend refusal published a task record"
+    assert_absent "$case_dir/fakebin/.spawn-window" \
+      "the away $backend refusal created an unowned endpoint"
+    [ "$(row_state "$case_dir" "$id")" = queued ] \
+      || fail "the away $backend refusal changed the backlog state"
+  done
+  pass "the away branch refuses queued rows whose captain hold date has passed"
+}
+
+# The older away flag makes a release refuse too.
+test_dispatch_names_the_away_flag_when_a_captain_date_has_passed() {
+  local case_dir id out rc=0
+  id=atomic-dispatch-passed-afk-flag-b17
+  case_dir=$(make_home dispatch-passed-afk-flag "$id")
+  add_item "$case_dir" "$id"
+  tasks-axi hold "$id" --reason "may this start" --kind captain --until 2001-01-01 \
+    --file "$(backlog_of "$case_dir")" >/dev/null
+  : > "$(home_of "$case_dir")/state/.afk"
+
+  out=$(run_ship_spawn "$case_dir" "$id") || rc=$?
+  [ "$rc" -ne 0 ] || fail "spawn accepted a row held for the captain past its date while away"
+  assert_contains "$out" "This home is in away mode: the yes is recorded after the captain's return." \
+    "the refusal did not say the yes waits for the captain's return"
+  pass "dispatch says the yes waits for the return in a home flagged away"
+}
+
+test_dispatch_starts_a_row_the_captain_released() {
+  local case_dir id out
+  id=atomic-dispatch-released-b17
+  case_dir=$(make_home dispatch-released "$id")
+  add_item "$case_dir" "$id"
+  tasks-axi hold "$id" --reason "may this start" --kind captain --until 2001-01-01 \
+    --file "$(backlog_of "$case_dir")" >/dev/null
+  # The refusal's own next step: the captain's yes, recorded as a release.
+  printf '%s\n' "Yes, start it." > "$case_dir/answer.txt"
+  FM_HOME="$(home_of "$case_dir")" "$ROOT/bin/fm-captain-hold.sh" answer "$id" \
+    --release --decision-file "$case_dir/answer.txt" >/dev/null 2>&1 \
+    || fail "the captain's answer could not release a hold whose date had passed"
+
+  out=$(run_ship_spawn "$case_dir" "$id") || fail "spawn refused released work: $out"
+  [ "$(row_state "$case_dir" "$id")" = in_flight ] \
+    || fail "released work did not move In flight"
+  pass "dispatch starts a row the captain released"
+}
+
+# A date somebody else's hold carried is only a date: it never needed the
+# captain's word, so it keeps starting once it passes.
+test_dispatch_starts_a_row_whose_other_hold_date_has_passed() {
+  local case_dir id out
+  id=atomic-dispatch-passed-external-b17
+  case_dir=$(make_home dispatch-passed-external "$id")
+  add_item "$case_dir" "$id"
+  tasks-axi hold "$id" --reason "wait for the release" --kind external --until 2001-01-01 \
+    --file "$(backlog_of "$case_dir")" >/dev/null
+
+  out=$(run_ship_spawn "$case_dir" "$id") || fail "spawn refused work whose external wait ended: $out"
+  [ "$(row_state "$case_dir" "$id")" = in_flight ] \
+    || fail "work whose external wait ended did not move In flight"
+  pass "dispatch starts a row whose non-captain hold date has passed"
+}
+
+# The refusal is for queued rows only: work already in flight keeps its
+# relaunch when a date on it passes.
+test_dispatch_relaunches_an_in_flight_row_whose_captain_date_has_passed() {
+  local case_dir id out rc=0
+  id=atomic-dispatch-passed-in-flight-b17
+  case_dir=$(make_home dispatch-passed-in-flight "$id")
+  add_item "$case_dir" "$id"
+  start_item "$case_dir" "$id"
+  tasks-axi hold "$id" --reason "may this land" --kind captain --until 2001-01-01 \
+    --file "$(backlog_of "$case_dir")" >/dev/null
+
+  out=$(run_ship_spawn "$case_dir" "$id") || rc=$?
+  [ "$rc" -eq 0 ] || fail "spawn refused an In-flight row whose date passed: $out"
+  [ "$(row_state "$case_dir" "$id")" = in_flight ] \
+    || fail "the relaunched row left In flight"
+  pass "dispatch keeps relaunching In-flight rows whose captain date has passed"
+}
+
 test_dispatch_reads_the_row_from_the_backlog_root() {
   local case_dir id out
   id=atomic-dispatch-root-b2
@@ -3223,6 +3362,12 @@ test_dispatch_refuses_a_pending_authoritative_close
 test_dispatch_refuses_a_held_row_before_creating_resources
 test_dispatch_refuses_a_blocked_row_before_creating_resources
 test_dispatch_refuses_a_held_in_flight_row_before_relaunch
+test_dispatch_refuses_a_queued_row_whose_captain_date_has_passed
+test_away_branch_refuses_a_queued_row_whose_captain_date_has_passed
+test_dispatch_names_the_away_flag_when_a_captain_date_has_passed
+test_dispatch_starts_a_row_the_captain_released
+test_dispatch_starts_a_row_whose_other_hold_date_has_passed
+test_dispatch_relaunches_an_in_flight_row_whose_captain_date_has_passed
 test_dispatch_reads_the_row_from_the_backlog_root
 test_recovery_uses_the_parent_of_a_trailing_slash_data_record
 test_completion_targets_a_nested_relative_data_directory

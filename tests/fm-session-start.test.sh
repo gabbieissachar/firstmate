@@ -2192,6 +2192,9 @@ EOF
     "tasks-axi compact listing omitted blocked-by metadata"
   assert_contains "$out" "ready-3,queued,ship,firstmate,Ready item 3" \
     "tasks-axi compact listing omitted a dispatchable queued row inside the bound"
+  # This fake refuses the returned-calls read, so the digest prints without it.
+  assert_not_contains "$out" "came back on their date" \
+    "a failed returned-calls read still printed its group"
   assert_not_contains "$out" "OVERSIZED-BODY-LINE" "tasks-axi compact digest leaked an in-flight task body"
   assert_not_contains "$out" "QUEUED-BODY-LINE" "tasks-axi compact digest leaked a queued task body"
   assert_not_contains "$out" "DONE-ROW-LINE" "tasks-axi compact digest listed a done row at startup"
@@ -2253,6 +2256,124 @@ EOF
     "the queued bound swallowed an in-flight row"
 
   pass "the startup backlog bound cuts only dispatchable queued rows and discloses the remainder exactly"
+}
+
+# A captain hold with a date stops reading as held on that date. The row still
+# waits on the captain, so the digest must not offer it as ready work. These two
+# cases use the real tasks-axi, because the date rule is the tool's own.
+link_real_tasks_axi() {  # <fakebin>; returns 1 when the tool is not installed
+  local fakebin=$1 tool node
+  tool=$(command -v tasks-axi) || return 1
+  node=$(command -v node) || return 1
+  # The fake toolchain's own `node` is an exit-0 stub, so name the real one.
+  cat > "$fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+exec "$node" "$tool" "\$@"
+SH
+  chmod +x "$fakebin/tasks-axi"
+}
+
+# The text of one backlog group: its heading line up to the next blank line.
+backlog_group() {  # <digest> <heading-prefix>
+  printf '%s\n' "$1" | awk -v head="$2" '
+    index($0, head) == 1 { on = 1 }
+    on && /^$/ { exit }
+    on { print }
+  '
+}
+
+test_backlog_passed_captain_date_is_not_ready_work() {
+  local rec root home fakebin out came ready
+  rec=$(new_world backlog-passed-date)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  link_real_tasks_axi "$fakebin" || {
+    printf 'ok - skipped (tasks-axi is not installed)\n'
+    return 0
+  }
+  cat > "$home/data/backlog.md" <<'EOF'
+## In flight
+- [ ] flying-work - Flying work (kind: ship) (since 2026-01-01) (hold: may the flying work land) (hold-kind: captain) (hold-until: 2001-03-03)
+
+## Queued
+- [ ] past-call - Pick a colour, red or blue (kind: captain) (since 2026-01-01) (hold: which colour) (hold-kind: captain) (hold-until: 2001-02-02)
+- [ ] past-work - Paint the shed (kind: ship) (since 2026-01-01) (hold: may the shed be painted) (hold-kind: captain) (hold-until: 2001-01-01)
+- [ ] later-call - Ask in a far year (kind: captain) (since 2026-01-01) (hold: ask later) (hold-kind: captain) (hold-until: 2999-01-01)
+- [ ] past-wait - External wait over (kind: ship) (since 2026-01-01) (hold: wait for the release) (hold-kind: external) (hold-until: 2001-01-01)
+- [ ] plain-work - Plain queued work (kind: ship) (since 2026-01-01)
+
+## Done
+EOF
+
+  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+
+  came=$(backlog_group "$out" "came back on their date, waiting on the captain")
+  ready=$(backlog_group "$out" "ready queued (dispatchable now):")
+  assert_contains "$came" "past-call,queued,captain" \
+    "a call whose date passed was not listed as waiting on the captain"
+  assert_contains "$came" "which colour" "the returned call lost its question"
+  assert_contains "$came" "2001-02-02" "the returned call lost its date"
+  assert_contains "$came" "past-work,queued,ship" \
+    "put-off work whose date passed was not listed as waiting on the captain"
+  assert_contains "$came" "flying-work,in_flight,ship" \
+    "an in-flight row whose date passed was not listed as waiting on the captain"
+  assert_contains "$came" "tasks[3]" "the returned group miscounted its rows"
+  assert_not_contains "$came" "later-call" "a call put off to a later date came back early"
+  assert_not_contains "$came" "past-wait" "a non-captain wait was listed as waiting on the captain"
+  assert_contains "$(backlog_group "$out" "in flight:")" "flying-work" \
+    "an in-flight row left its own group"
+
+  assert_not_contains "$ready" "past-call" "a call whose date passed was listed as ready work"
+  assert_not_contains "$ready" "past-work" "put-off work whose date passed was listed as ready work"
+  assert_contains "$ready" "past-wait,queued" "work whose external wait ended left the ready group"
+  assert_contains "$ready" "plain-work,queued" "plain queued work left the ready group"
+  assert_contains "$ready" "ready[2]" "the ready header still counted the removed rows"
+  assert_contains "$ready" "(shown 2 of 2 ready queued item(s))" \
+    "the ready bound still counted the removed rows"
+
+  pass "a captain date that passed keeps the row out of ready work and shows its question"
+}
+
+test_backlog_returned_calls_are_bounded_and_counted() {
+  local rec root home fakebin out came i
+  rec=$(new_world backlog-returned-bound)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  link_real_tasks_axi "$fakebin" || {
+    printf 'ok - skipped (tasks-axi is not installed)\n'
+    return 0
+  }
+  {
+    printf '## In flight\n\n## Queued\n'
+    # Filed newest date first, so the oldest-first order is the digest's doing.
+    for i in 12 11 10 09 08 07 06 05 04 03 02 01; do
+      printf -- '- [ ] call-%s - Call %s (kind: captain) (since 2026-01-01) (hold: question %s) (hold-kind: captain) (hold-until: 2001-01-%s)\n' \
+        "$i" "$i" "$i" "$i"
+    done
+    printf '\n## Done\n'
+  } > "$home/data/backlog.md"
+
+  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+
+  came=$(backlog_group "$out" "came back on their date, waiting on the captain")
+  assert_contains "$came" "call-01,queued" "the oldest returned call was cut"
+  assert_contains "$came" "call-10,queued" "a returned call inside the bound was cut"
+  assert_not_contains "$came" "call-11,queued" "the returned group is not bounded"
+  assert_contains "$came" "(shown 10 of 12 returned item(s), oldest date first)" \
+    "the returned group did not count what it cut"
+  assert_contains "$came" "(2 more returned - " "the returned group did not say how to see the rest"
+  assert_contains "$out" "ready: 0 unblocked queued tasks" \
+    "an emptied ready group did not read as empty"
+  assert_not_contains "$(backlog_group "$out" "ready queued (dispatchable now):")" "call-" \
+    "a returned call stayed in ready work"
+
+  pass "returned calls are listed oldest first, bounded to ten, with the rest counted"
 }
 
 test_backlog_compact_manual_backend_skips_indented_bodies() {
@@ -3463,6 +3584,8 @@ test_non_pi_session_start_leaves_branch_state_untouched
 test_session_start_seeds_the_outcome_display_tail_while_away
 test_backlog_compact_tasks_axi_omits_bodies_and_keeps_metadata
 test_backlog_queued_bound_discloses_its_remainder
+test_backlog_passed_captain_date_is_not_ready_work
+test_backlog_returned_calls_are_bounded_and_counted
 test_backlog_compact_manual_backend_skips_indented_bodies
 test_backlog_compact_tasks_axi_unavailable_uses_manual_fallback
 test_fleet_digest_empty_fleet

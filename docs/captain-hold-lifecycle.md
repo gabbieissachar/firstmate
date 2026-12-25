@@ -116,6 +116,7 @@ It also verifies the task stays closed.
 
 A hold whose `--until` date has passed keeps those annotations while tasks-axi reports it no longer held.
 An expired deferral therefore remains answerable.
+It also still waits on the captain: the session-start digest lists it apart from ready work and dispatch refuses a queued one, with the rules owned by the `bin/fm-session-start.sh` header and the backlog note in `bin/fm-spawn.sh`.
 
 ### Recording a reviewed inventory (`complete`)
 
