@@ -1150,18 +1150,36 @@ EOF
 # fails verify until answer records the captain's word, and an ordinary finished
 # task can never be dressed up as an answered captain call.
 # Run the card command a hold printed, with its blanks filled in.
+hint_shell() {  # <home> <command>
+  PATH="$1/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" \
+    FM_STATE_OVERRIDE="$1/state" FM_DATA_OVERRIDE="$1/data" FM_CONFIG_OVERRIDE="$1/config" \
+    bash -c "$2"
+}
+
+# Run every command the hint prints, with a card filled in as a reader would.
 run_card_hint() {  # <home> <hint-stderr-file>
-  local home=$1 command
+  local home=$1 command key step
+  while IFS= read -r step; do
+    hint_shell "$home" "$step" >/dev/null || return 1
+  done < <(grep -E "captain-ask\.sh'? (guide|before [^ ]+|template [a-z]+)$" "$2")
+  key=$(hint_shell "$home" "$(grep -E "captain-ask\.sh'? free-keys 1$" "$2")") || return 1
+  jq -n -c --arg k "$key" '{short: "Pick a store", why: "it blocks the import", advice: "Take the first one."}
+    + {work: {builds: "the importer"}, serious: {level: "low", words: "little"}, notice: "Nothing",
+       q: {($k): {choices: {left: {gets: "g", gives: "h"}, right: {gets: "g", gives: "h"}}}}}' > "$home/card.json"
   command=$(grep -F ' open --title ' "$2") || return 1
+  # A card of work names no choice of a decision, so its `q` entry goes.
+  case "$command" in
+    *'--form work'*) jq -c 'del(.q)' "$home/card.json" > "$home/work.json" && command=${command//'<card.json>'/$home/work.json} ;;
+    *) command=${command//'<card.json>'/$home/card.json} ;;
+  esac
+  command=${command//'<key>'/$key}
   command=${command//'<the question>'/Which store}
   command=${command//'<choice>'/left}
   command=${command//'<start choice>'/start}
   command=${command//'<another choice>'/right}
-  command=${command//'<at most 64 characters>'/Pick a store}
-  command=${command//'<why now, at most 80>'/it blocks the import}
-  PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" \
-    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" \
-    bash -c "$command"
+  hint_shell "$home" "$command" >/dev/null || return 1
+  assert_equals 0 "$(grep -c -F -- '<' <<<"${command%% --dry-run}")" "no blank is left in the command"
+  hint_shell "$home" "${command%% --dry-run}"
 }
 
 test_a_held_call_without_a_card_is_announced_with_its_command() {
@@ -1184,7 +1202,7 @@ test_a_held_call_without_a_card_is_announced_with_its_command() {
     "$ROOT/bin/fm-captain-ask.sh" answered 2>&1) || fail "answering the card failed: $out"
   assert_contains "$out" "gate sample-card-call: closed" "the card the command wrote closes the call"
 
-  # Two commands printed before either runs still take different keys.
+  # A second hint takes the next free key.
   run_captain "$home" hold sample-first-call --title "First" --reason "pick one" --repo sample >/dev/null 2>"$home/first" \
     || fail "hold failed"
   run_captain "$home" hold sample-second-call --title "Second" --reason "pick one" --repo sample >/dev/null 2>"$home/second" \

@@ -5,6 +5,16 @@
 #   cards     raw text on stdin (-R -s): the card grammar -> {cards: [...]} or {error: ...}
 #   card      -n: the `card` display object from --argjson flags and --slurpfile file
 #             -> {card: {...}} or {error: ...}
+#   fixed     cards on stdin, --arg form: the choices code writes for that kind
+#   check     {card, cards} on stdin, --argjson checked: what the kind still lacks
+#             -> {error: ...} or {warnings: [...]}
+#   template  -n, --arg form: the card line and the fields of that kind
+#   render    a record on stdin: the card as text, in the order it is drawn
+#   answers   derived records on stdin, --argjson family: the captain's answers on
+#             that work, newest first
+#   before    those answers on stdin: the lines `before` prints
+#   earlier   {views, card, cards, answers} on stdin, --arg since, --argjson again
+#   largest   a record on stdin: its three largest fields
 #   reply     raw text on stdin (-R -s): the captain's reply ->
 #             {pairs: [{key, value}, ...], note: text or null};
 #             with --argjson choices_only true a `Note:` line ends the keyed part
@@ -20,6 +30,17 @@
 
 def trim: gsub("^[[:space:]]+"; "") | gsub("[[:space:]]+$"; "");
 def clean: gsub("[\u0001-\u001f\u007f]"; " ");
+# Lower case. jq lowers only ASCII, so the Latin blocks are done by hand: upper
+# and lower case sit 32 apart or next to each other there.
+def lower:
+  explode
+  | map(if . >= 65 and . <= 90 then . + 32
+        elif . >= 192 and . <= 222 and . != 215 then . + 32
+        elif ((. >= 256 and . <= 311) or (. >= 330 and . <= 375) or (. >= 7680 and . <= 7829)
+              or (. >= 7840 and . <= 7935)) and . % 2 == 0 then . + 1
+        elif . == 416 or . == 431 then . + 1
+        else . end)
+  | implode;
 # A short stable digest of a hold reason, so a card can tell that its call now
 # asks something else. Plain arithmetic, so every jq computes the same one.
 def digest:
@@ -84,34 +105,154 @@ def filled_by_code:
    (select((.earlier | type) == "array" and any(.earlier[]; type == "object" and (has("value") or has("at"))))
     | "earlier value and at")];
 
-def words($max): type == "string" and ((clean | trim) | length > 0 and length <= $max);
+# --- the kinds ---------------------------------------------------------------
+# One map owns the kinds: what each must have, the choices code writes, which of
+# them wait, and the fields `template` prints. `open`, `template` and the text
+# rendering all read it, so they cannot disagree.
+def choice($value): {value: $value, note: "", recommended: false};
+def waits($value): choice($value) + {wait: true};
+
+def kinds: {
+  decision: {keys: [1, 1], options: [2, 7], need: ["advice", "serious", "notice"]},
+  compare: {keys: [1, 12], options: [2, 4], need: ["advice"]},
+  work: {keys: [1, 12], need: []},
+  settled: {keys: [1, 6], need: [], fixed: [choice("close it"), waits("still-open")], questions_only: true},
+  words: {keys: [1, 1], need: [], fixed: [waits("save as a draft") + {recommended: true}, waits("send it for me"),
+          choice("do not send")], questions_only: true},
+  live: {keys: [1, 1], need: [], fixed: [waits("drop it")]},
+  you: {keys: [1, 1], need: [], fixed: [waits("done"), waits("I am stuck")]}
+};
+
+def kind_names: "decision, compare, work, settled, words, live or you";
+
+# The choices only code writes, the two that follow a draft (F12) with them.
+# `later` and `still-open` keep a call open on any kind, so a leader may list them.
+def reserved:
+  [(kinds[] | .fixed // [] | .[] | .value), "I sent it", "throw it away"]
+  | map(ascii_downcase) | unique - ["still-open"];
+
+def fixed_mode($form):
+  kinds[$form].fixed as $f
+  | if $f == null then {cards: .}
+    elif any(.[]; (.options | length) > 0)
+    then {error: "the choices of this kind are fixed: give only `KEY | question`"}
+    else {cards: map(.options = $f | .recommended = ([$f[] | select(.recommended) | .value] | .[0] // null))}
+    end;
+
+# --- the fields of a card ----------------------------------------------------
+# A shape is a string limit ({s: n}, code points), a word limit, a list, an
+# object with its fields, or one of the few special values below.
+def fields: {
+  form: {any: true}, short: {s: 64}, why: {s: 80}, facts: {list: {s: 200}, max: 6},
+  proof: {list: {o: {label: {s: 60}, path: {path: true}}, need: ["label", "path"]}, max: 6},
+  old: {bool: true}, since: {date: true}, rank: {any: true}, back: {bool: true},
+  asked: {o: {words: {s: 300}, at: {date: true}}, need: ["words"]},
+  advice: {words: 25},
+  serious: {o: {level: {level: true}, words: {s: 120}}, need: ["level", "words"]},
+  notice: {s: 200},
+  earlier: {list: {o: {ask: {s: 40}, key: {s: 3}, fit: {one: ["keeps", "changes"]}, words: {s: 160}},
+                   need: ["ask", "key", "fit", "words"]}, max: 4},
+  drawing: {drawing: true},
+  q: {map: {o: {trade: {list: {s: 40}, max: 5}, because: {s: 200},
+                choices: {map: {o: {gets: {s: 120}, gives: {s: 120}, now: {bool: true},
+                                    levels: {list: {level: true}, max: 5}, words: {list: {s: 60}, max: 5},
+                                    picture: {path: true}}}}}}},
+  work: {o: {builds: {s: 200}, where: {s: 80}, who: {s: 80}, stops: {s: 160}}},
+  message: {o: {text: {text: 4000}, to: {s: 120}, place: {s: 200}, link: {link: true}, reply_to: {s: 300},
+                readers: {s: 120}}},
+  live: {o: {system: {s: 120}, changes: {s: 200}, left_out: {s: 200}, undo: {s: 200}, checked: {s: 120},
+             type: {s: 60}, task: {slug: true}}},
+  steps: {list: {o: {text: {s: 160}, unblocks: {s: 120}}, need: ["text"]}, max: 8},
+  check: {s: 160},
+  folds: {o: {fits: {list: {s: 300}, max: 8}, wrong: {list: {s: 300}, max: 8},
+              undo: {list: {s: 300}, max: 8}, source: {list: {s: 300}, max: 8}}}
+};
+
+def drawings: {
+  dots: {o: {type: {any: true}, total: {count: 60}, on: {count: 60}, words: {s: 160}}, need: ["type", "total", "on"]},
+  bars: {o: {type: {any: true}, unit: {s: 40}, words: {s: 160},
+             rows: {list: {o: {label: {s: 60}, value: {number: true}, words: {s: 60}}, need: ["label", "value"]}, max: 8}},
+         need: ["type", "rows"]},
+  picture: {o: {type: {any: true}, path: {path: true}, words: {s: 160}}, need: ["type", "path"]}
+};
+
+def levels: ["low", "medium", "high"];
+def blank_value: type == "string" and test("^\\s*<[^<>]+>\\s*$");
+
+# Every way a value breaks its shape, each named by where it sits.
+def shape_errors($shape; $at):
+  def bad($what): "card \($at) \($what)";
+  if blank_value then bad("still holds a <...> placeholder; fill it in")
+  elif $shape.any then empty
+  elif $shape.s then
+    if type == "string" and ((clean | trim) | length > 0 and length <= $shape.s) then empty
+    else bad("must be 1 to \($shape.s) characters") end
+  elif $shape.text then
+    if type == "string" and (trim | length > 0 and length <= $shape.text) then empty
+    else bad("must be 1 to \($shape.text) characters") end
+  elif $shape.words then
+    if type == "string" and (trim | length > 0) and ([scan("[^[:space:]]+")] | length) <= $shape.words then empty
+    else bad("must be one sentence of at most \($shape.words) words") end
+  elif $shape.bool then if type == "boolean" then empty else bad("must be true or false") end
+  elif $shape.date then
+    if type == "string" and test("^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$") then empty
+    else bad("must be a YYYY-MM-DD date") end
+  elif $shape.level then
+    . as $v | if any(levels[]; . == $v) then empty else bad("must be low, medium or high") end
+  elif $shape.one then
+    . as $v | if any($shape.one[]; . == $v) then empty else bad("must be \($shape.one | join(" or "))") end
+  elif $shape.count then
+    if type == "number" and . >= 0 and . <= $shape.count and . == floor then empty
+    else bad("must be a whole number from 0 to \($shape.count)") end
+  elif $shape.number then if type == "number" then empty else bad("must be a number") end
+  elif $shape.link then
+    if type == "string" and length <= 2000 and test("^https://[^[:space:]]+$") then empty
+    else bad("must be an https:// address") end
+  elif $shape.slug then
+    if type == "string" and test("^[A-Za-z0-9._-]+$") then empty else bad("must be a task id") end
+  elif $shape.path then
+    if type == "string" and startswith("/") and (test("[\u0001-\u001f]") | not) then empty
+    else bad("must be an absolute path") end
+  elif $shape.list then
+    if type != "array" then bad("must be a list")
+    elif length > $shape.max then bad("takes at most \($shape.max)")
+    else .[] | shape_errors($shape.list; $at) end
+  elif $shape.map then
+    if type != "object" then bad("must be an object")
+    else to_entries[] | .key as $k | .value | shape_errors($shape.map; "\($at).\($k)") end
+  elif $shape.drawing then
+    if type == "array" then "a card has one drawing"
+    elif type != "object" or (.type | type) != "string" or (.type as $t | drawings | has($t) | not)
+    then bad("type must be dots, bars or picture")
+    else shape_errors(drawings[.type]; $at) end
+  else
+    if type != "object" then bad("must be an object")
+    else
+      . as $v
+      | (($v | keys_unsorted[]) as $k | select($shape.o | has($k) | not) | bad("has no field \($k)")),
+        ((($shape.need // [])[]) as $k | select($v | has($k) | not) | bad("needs \($k)")),
+        (($v | keys_unsorted[]) as $k | select($shape.o | has($k))
+         | $v[$k] | shape_errors($shape.o[$k]; "\($at) \($k)"))
+    end
+  end;
+
+# One-line fields are cleaned; the words of a message keep their line breaks.
+def tidy($shape):
+  if $shape.s then clean | trim
+  elif $shape.text then gsub("[\u0001-\u0009\u000b-\u001f\u007f]"; " ")
+  elif $shape.words then clean | trim
+  elif $shape.list then map(tidy($shape.list))
+  elif $shape.map then with_entries(.value |= tidy($shape.map))
+  elif $shape.drawing then tidy(drawings[.type])
+  elif $shape.o then with_entries(.key as $k | .value |= tidy($shape.o[$k]))
+  else . end;
 
 def card_errors:
   . as $c
-  | (.form
-     | select(. != "decision" and . != "work" and . != "compare")
-     | if . == "settled" or . == "words" or . == "live" or . == "you" then "this kind needs the card guide (F11)"
-       else "--form must be decision, work or compare" end),
-    (select(has("short") and (.short | words(64) | not)) | "card short must be 1 to 64 characters"),
-    (select(has("why") and (.why | words(80) | not)) | "card why must be 1 to 80 characters"),
-    (("short", "why") as $k | select(($c[$k] | type) == "string" and ($c[$k] | trim | test("^<[^<>]+>$")))
-     | "card \($k) still holds a <...> placeholder; fill it in"),
-    (select(has("facts") and ((.facts | type) != "array" or (.facts | length) > 6))
-     | "a card takes at most 6 facts"),
-    (select((.facts | type) == "array" and (.facts | any(words(200) | not)))
-     | "each card fact must be 1 to 200 characters"),
-    (select(has("proof") and ((.proof | type) != "array" or (.proof | length) > 6))
-     | "a card takes at most 6 proofs"),
-    (select((.proof | type) == "array" and (.proof | any((type != "object") or (.label | words(60) | not))))
-     | "each proof needs a label of 1 to 60 characters"),
-    (select((.proof | type) == "array"
-            and (.proof | any(type == "object" and ((.path | type) != "string" or (.path | startswith("/") | not)
-                                                    or (.path | test("[\u0001-\u001f]"))))))
-     | "each proof path must be absolute"),
-    (("old", "back") as $k | select($c | has($k) and (.[$k] | type) != "boolean") | "card \($k) must be true or false"),
+  | (.form | select(. as $f | kinds | has($f | tostring) | not) | "--form must be \(kind_names)"),
+    (keys_unsorted[] as $k | select(fields | has($k) | not) | "a card has no field \($k)"),
     (select(has("rank") and .rank != 1 and .rank != 2 and .rank != 3) | "card rank must be 1, 2 or 3"),
-    (select(has("since") and ((.since | type) != "string" or (.since | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$") | not)))
-     | "card since must be a YYYY-MM-DD date");
+    (keys_unsorted[] as $k | select(fields | has($k)) | $c[$k] | shape_errors(fields[$k]; $k));
 
 def card_mode($file; $flags):
   if ($file | length) != 1 or ($file[0] | type) != "object" then {error: "--card-file must hold one JSON object"}
@@ -126,14 +267,305 @@ def card_mode($file; $flags):
         | ([$c | card_errors] | .[0]) as $err
         | if $err then {error: $err}
           else
-            {card: ($c
-              | (if has("short") then .short |= (clean | trim) else . end)
-              | (if has("why") then .why |= (clean | trim) else . end)
-              | (if has("facts") then .facts |= map(clean | trim) else . end)
-              | (if has("proof") then .proof |= map(.label |= (clean | trim)) else . end))}
+            {card: ($c | with_entries(.key as $k | .value |= tidy(fields[$k])))}
           end
       end
   end;
+
+# --- mode: check -------------------------------------------------------------
+# What each kind must still have, once the gates and go choices are known.
+def listed: [.options[]? | select(.value != "later" and .value != "still-open")];
+
+def work_gate: .gate != null and (.gate.mode == "release" or any(.gate.also[]?; .mode == "release"));
+
+def bare_qualities: ["cost", "price", "risk", "effort", "work", "time", "complexity", "delay"];
+
+def trade_errors($key; $entry; $values):
+  $entry.trade as $t
+  | if $t == null then
+      ($values[] as $v | select($entry.choices[$v].levels != null or $entry.choices[$v].words != null)
+       | "\($key) has levels but no trade: name the qualities in q.\($key).trade")
+    elif ($t | length) < 2 or ($t | length) > 5 then "the trade-off table of \($key) needs 2 to 5 qualities"
+    elif ($t | map(lower | trim) | unique | length) != ($t | length)
+    then "the trade-off table of \($key) names one quality twice"
+    else
+      ($t[] | select((ascii_downcase | trim) as $w | any(bare_qualities[]; . == $w))
+       | "\"\(.)\" on \($key): high must be good: write what is gained, as in 'Save cost'"),
+      ($values[] as $v | ($entry.choices[$v] // {}) as $row
+       | select(($row.levels // [] | length) != ($t | length) or ($row.words // [] | length) != ($t | length))
+       | "the trade-off table of \($key) needs one level and a few words for each quality of \"\($v)\""),
+      (range(0; $t | length) as $i
+       | [$values[] as $v | $entry.choices[$v].levels[$i]? // empty] as $column
+       | select(($values | length) > 1 and ($column | length) == ($values | length) and ($column | unique | length) == 1)
+       | "\"\($t[$i])\" on \($key) does not tell the choices apart")
+    end;
+
+def card_key_errors($form; $kind; $q):
+  .key as $k | (listed | map(.value)) as $values | ($q[$k] // {}) as $e
+  | ($e.choices // {} | keys_unsorted[] | . as $v | select(any($values[]; . == $v) | not)
+     | "q.\($k) names \"\($v)\", which is no choice of that card"),
+    (select($kind.options != null and $form != "work"
+            and (($values | length) < $kind.options[0] or ($values | length) > $kind.options[1]))
+     | "a \($form) card takes \($kind.options[0]) to \($kind.options[1]) choices on each question, and \($k) has \($values | length)"),
+    (select(([$values[] as $v | select($e.choices[$v].now == true)] | length) > 1)
+     | "only one choice of \($k) can be marked now"),
+    trade_errors($k; $e; $values),
+    (select($form == "decision" or $form == "compare")
+     | listed[] | . as $o | ($e.choices[$o.value] // {}) as $row
+     | select((($row.gets != null and $row.gives != null) or $row.picture != null
+               or ($form == "compare" and $o.note != "")) | not)
+     | "\"\($o.value)\" on \($k) needs gets and gives, or a picture"),
+    (select($form == "settled" and $e.because == null) | "\($k) needs because: the proof that it is done");
+
+def check_mode($checked):
+  .card as $card | .cards as $cards | $card.form as $form | kinds[$form] as $kind | ($card.q // {}) as $q
+  | any($cards[].options[]?; .recommended == true) as $advised
+  | [(("short", "why") as $k | select($card[$k] == null) | "a card needs \($k)"),
+     (select(($cards | length) > $kind.keys[1])
+      | if $form == "decision" then "a decision card asks one question: use --form compare for more"
+        else "a \($form) card takes at most \($kind.keys[1]) key\(if $kind.keys[1] == 1 then "" else "s" end)" end),
+     ($q | keys_unsorted[] | . as $k | select(any($cards[]; .key == $k) | not)
+      | "q names \($k), which is no card of this record"),
+     (select($kind.fixed != null) | $cards[] | select(.gate == null)
+      | "a \($form) card needs --gate on every key, and \(.key) has none"),
+     (select($kind.questions_only == true or $form == "decision") | $cards[] | select(work_gate)
+      | ([(.gate | select(.mode == "release") | .task), (.gate.also[]? | select(.mode == "release") | .task)]
+         | .[0]) as $t
+      | "\($t) is a piece of work: use --form work, compare, live or you"),
+     (select($form == "work" and (any($cards[]; work_gate) | not))
+      | "--form work starts a piece of work: gate one with --gate, or use --form decision"),
+     (select($kind.fixed == null) | $cards[] | .key as $k | .options[]?
+      | (.value | ascii_downcase) as $v
+      | if any(reserved[]; . == $v)
+        then "\"\(.value)\" on \($k) is a choice only code writes, on settled, words, live and you: use that --form, or other words"
+        elif .recommended == true and ($v == "later" or $v == "still-open")
+        then "\($k) recommends \(.value), which answers nothing: recommend another choice"
+        else empty end),
+     ($cards[] | card_key_errors($form; $kind; $q)),
+     (select($advised) | $kind.need[] | . as $f | select($card[$f] == null)
+      | "a \($form) card with a recommendation needs \($f)"),
+     (select($kind.fixed == null and $card.advice == null
+             and any($cards[].options[]?; .go == true and .recommended == true))
+      | "a recommended go needs advice"),
+     (select($form == "work" and $card.work.builds == null) | "a work card needs work.builds"),
+     (select($form == "words") | ("text", "to", "place", "readers") as $f | select($card.message[$f] == null)
+      | "a words card needs message.\($f)"),
+     (select($form == "words" and ($checked | not)) | "a words card needs --checked"),
+     (select($form == "live") | ("system", "changes", "undo", "checked", "type", "task") as $f
+      | select($card.live[$f] == null) | "a live card needs live.\($f)"),
+     (select($form == "you" and ($card.steps // [] | length) == 0) | "a you card needs steps, 1 to 8"),
+     (select($form == "you" and $card.check == null) | "a you card needs check"),
+     (select($card.drawing.type == "bars" and ($card.drawing.rows | length) == 0) | "drawing rows must not be empty"),
+     (select($card.drawing.type == "dots" and $card.drawing.on > $card.drawing.total)
+      | "drawing on is more than its total")]
+  | if length > 0 then {error: .[0]}
+    else {warnings: [select($form == "decision" or $form == "work") | select(($card.folds.fits // [] | length) == 0)
+                     | "no folds.fits: say what exists and what is under way, or name the search that found nothing"]}
+    end;
+
+# --- mode: template ----------------------------------------------------------
+# The card line and the fields of one kind, required ones first, each limit in
+# the place of its value, so an unfilled one is refused.
+def template_mode($form):
+  "<up to 64>" as $short | "<up to 80>" as $why
+  | {level: "<low, medium or high>", words: "<up to 120>"} as $serious
+  | {fits: ["<up to 300>"], wrong: ["<up to 300>"], undo: ["<up to 300>"], source: ["<up to 300>"]} as $folds
+  | def choices($a; $b): {("<choice>"): $a, ("<another choice>"): $b};
+    def table: {
+      trade: ["<up to 40>", "<up to 40>"],
+      choices: choices(
+        {gets: "<up to 120>", gives: "<up to 120>", levels: ["<high, medium or low>", "<high, medium or low>"],
+         words: ["<up to 60>", "<up to 60>"]};
+        {gets: "<up to 120>", gives: "<up to 120>", now: true,
+         levels: ["<low, medium or high>", "<low, medium or high>"], words: ["<up to 60>", "<up to 60>"]})
+    };
+    (if $form == "decision" then
+       ["B1 | <the question, up to 400> | <choice>* | <another choice>",
+        {short: $short, why: $why, advice: "<up to 25 words>", serious: $serious, notice: "<up to 200>",
+         q: {B1: table}, folds: $folds}]
+     elif $form == "compare" then
+       ["B1 | <the question, up to 400> | <choice>* -- <up to 200> | <another choice> -- <up to 200>",
+        {short: $short, why: $why, advice: "<up to 25 words>", q: {B1: table}, folds: $folds}]
+     elif $form == "work" then
+       ["B1 | <the question, up to 400> | <choice>* | <another choice>",
+        {short: $short, why: $why,
+         work: {builds: "<up to 200>", where: "<up to 80>", who: "<up to 80>", stops: "<up to 160>"},
+         advice: "<up to 25 words>", serious: $serious, notice: "<up to 200>", folds: $folds}]
+     elif $form == "settled" then
+       ["B1 | <the question, up to 400>",
+        {short: $short, why: $why, q: {B1: {because: "<up to 200>"}}, folds: $folds}]
+     elif $form == "words" then
+       ["B1 | <the question, up to 400>",
+        {short: $short, why: $why,
+         message: {text: "<up to 4000>", to: "<up to 120>", place: "<up to 200>", readers: "<up to 120>",
+                   reply_to: "<up to 300>"},
+         folds: $folds}]
+     elif $form == "live" then
+       ["B1 | <the question, up to 400>",
+        {short: $short, why: $why,
+         live: {system: "<up to 120>", changes: "<up to 200>", undo: "<up to 200>", checked: "<up to 120>",
+                type: "<up to 60>", task: "<task id>", left_out: "<up to 200>"},
+         folds: $folds}]
+     else
+       ["B1 | <the question, up to 400>",
+        {short: $short, why: $why, steps: [{text: "<up to 160>", unblocks: "<up to 120>"}], check: "<up to 160>",
+         folds: $folds}]
+     end)
+    | .[0], (.[1] | tojson);
+
+# --- mode: render ------------------------------------------------------------
+# The card as text, in the order card-design draws it.
+def effect($form; $cards):
+  if any($cards[].options[]?; .go == true and .wait != true) then "Starts the work"
+  elif any($cards[]; .gate != null) | not then "Records the answer"
+  elif ($form == "words" or $form == "live" or $form == "you" or any($cards[]; work_gate)) | not then "Closes the call"
+  else "Waits for you" end;
+
+def section($title; $lines): if ($lines | length) == 0 then empty else $title, ($lines[] | "- \(.)") end;
+
+def drawing_lines:
+  if . == null then empty
+  elif .type == "dots" then "Drawing: \(.on) of \(.total) dots\(if .words then " - \(.words)" else "" end)"
+  elif .type == "bars" then
+    "Drawing: bars\(if .unit then " in \(.unit)" else "" end)\(if .words then " - \(.words)" else "" end)",
+    (.rows[] | "  \(.label): \(.value)\(if .words then " (\(.words))" else "" end)")
+  else "Drawing: picture \(.path)\(if .words then " - \(.words)" else "" end)" end;
+
+def render_question($card):
+  .key as $k | ($card.q[$k] // {}) as $e
+  | "", "\($k)  \(.question)",
+    (if $e.because then "  Because: \($e.because)" else empty end),
+    (.options[] | select(.value != "later") | . as $o | ($e.choices[$o.value] // {}) as $row
+     | ([(if $o.recommended then "Recommended" else empty end),
+         (if $row.now then "As it is now" else empty end),
+         (if $o.go == true and $o.wait != true then "Starts the work" else empty end)] | .[0:2]) as $marks
+     | "  ( ) \($o.value)" + (if ($marks | length) > 0 then "  [\($marks | join("] ["))]" else "" end),
+       (if ($o.note // "") != "" then "      \($o.note)" else empty end),
+       (if $row.gets then "      Gets: \($row.gets)" else empty end),
+       (if $row.gives then "      Gives up: \($row.gives)" else empty end),
+       (if $row.picture then "      Picture: \($row.picture)" else empty end)),
+    (if $e.trade then
+       "  Trade-offs (high is always good):",
+       "    choice | " + ($e.trade | join(" | ")),
+       (listed[] | .value as $v | ($e.choices[$v] // {}) as $row
+        | "    \($v) | " + ([range(0; $e.trade | length) as $i
+                             | "\($row.levels[$i] // "-") (\($row.words[$i] // "-"))"] | join(" | ")))
+     else empty end);
+
+def render_mode:
+  . as $r | ($r.card) as $c | $r.cards as $cards
+  | (if $c.asked then "\($c.asked.words)\(if $c.asked.at then " (\($c.asked.at))" else "" end)", "" else empty end),
+    $r.title,
+    ($c.advice // empty),
+    (if $c.serious then "How serious: \($c.serious.level) - \($c.serious.words)" else empty end),
+    (if $c.notice then "You would notice: \($c.notice)" else empty end),
+    ($c.earlier[]? | "Your earlier answer (\(.fit))\(if .at then ", \(.at)" else "" end): \(.value // "-") - \(.words)"),
+    ($c.drawing | drawing_lines),
+    section("Facts:"; $c.facts // []),
+    (if $c.work then
+       section("The work:"; [($c.work | (if .builds then "Builds: \(.builds)" else empty end),
+                              (if .where then "Where: \(.where)" else empty end),
+                              (if .who then "Who: \(.who)" else empty end),
+                              (if .stops then "Stops: \(.stops)" else empty end))])
+     else empty end),
+    (if $c.message then
+       "The message\(if $c.message.to then " to \($c.message.to)" else "" end)\(if $c.message.place then ", in \($c.message.place)" else "" end)\(if $c.message.readers then ", read by \($c.message.readers)" else "" end):",
+       (($c.message.text // "") | split("\n")[] | "> \(.)"),
+       (if $c.message.reply_to then "It replies to: \($c.message.reply_to)" else empty end),
+       (if $c.message.link then "Link: \($c.message.link)" else empty end)
+     else empty end),
+    (if $c.live then
+       section("The live change:"; [($c.live | to_entries[] | "\(.key): \(.value)")])
+     else empty end),
+    (if $c.steps then "Steps:",
+       (range(0; $c.steps | length) as $i | $c.steps[$i]
+        | "\($i + 1). \(.text)\(if .unblocks then " (unblocks: \(.unblocks))" else "" end)")
+     else empty end),
+    (if $c.check then "Checked by: \($c.check)" else empty end),
+    ($cards[] | render_question($c)),
+    (if [($c.folds // {})[][], ($c.proof // [])[]] | length > 0 then "" else empty end),
+    section("How This Fits:"; $c.folds.fits // []),
+    section("What Could Go Wrong:"; $c.folds.wrong // []),
+    section("How to Undo It:"; $c.folds.undo // []),
+    section("Where This Comes From:"; ($c.folds.source // []) + [($c.proof // [])[] | "\(.label): \(.path)"]),
+    "",
+    "Answer line: " + ([$cards[] | "\(.key)=\(.recommended // "...")"] | join("; "))
+      + (if any($cards[]; any(.options[]?; .value == "later")) then "   (Not now: KEY=later)" else "" end),
+    effect($c.form; $cards);
+
+# --- earlier answers ---------------------------------------------------------
+# The same words: lower case, without punctuation and double spaces.
+def plain: lower | gsub("[[:punct:]]+"; " ") | gsub("[[:space:]]+"; " ") | trim;
+
+# The captain's answers on the records of $family, newest first. `later` is no
+# answer, an answer taken back with `bring-back` is gone, and one copied from an
+# older version is not one of its own. A call the leader dealt with and left held
+# (`close --no-start`) was answered all the same.
+def answers_mode($family):
+  (reduce $family[] as $id ({}; .[$id] = true)) as $in
+  | [.[] | . as $v
+     | select(any(($v.cards[]?.gate | select(. != null) | .task, (.also[]?.task)),
+                  ($v.card.covers[]?), ($v.origin.task // empty), ($v.writer.task_id // empty);
+                  $in[.] == true))
+     | ($v.closed_tasks // []) as $closed
+     | ([$v.brought_back[]?.task]) as $back
+     | $v.cards[]? | select(.value != null and .value != "later" and .copied != true)
+     | select(.gate == null or (.gate.task as $t | any($back[]; . == $t) | not))
+     | {ask: $v.id, key: .key, at: .answered_at, question: .question, value: .value, note: .note,
+        form: ($v.card.form // null),
+        closed: (.gate != null and (.gate.task as $t | any($closed[]; . == $t)))}]
+  | sort_by(.at) | reverse;
+
+def before_lines:
+  .[0:10][] | "\(.ask) \(.key) \((.at // "")[0:10]) \(.question) = \(.value)",
+    (if .note then "Their words: \(.note | gsub("\n"; " "))" else empty end);
+
+# What `open` does with the earlier answers: fill the ones the card names, refuse
+# a question answered in the last 30 days unless --again says why, and hint at the
+# rest. $since is the start of those days.
+def earlier_mode($since; $again):
+  .views as $views | .card as $card | .cards as $cards | .answers as $answers
+  | ($again | map(.reason |= (clean | trim))) as $again
+  | ([$again[] | select((.reason | length) == 0 or (.reason | length) > 160 or (.reason | blank_value))] | .[0].key) as $bare
+  | [($card.earlier // [])[] | . as $e
+     | ([$views[] | select(.id == $e.ask) | .cards[]?
+          | select(.key == $e.key and .value != null and .value != "later")] | .[0]) as $a
+     | if $a == null then {bad: "earlier names \($e.ask)#\($e.key), which has no recorded answer"}
+       else $e + {value: $a.value, at: (($a.answered_at // "")[0:10])} end] as $named
+  | ($named | map(select(.bad)) | .[0].bad) as $bad
+  | if $bare then {error: "--again \($bare) needs a reason of 1 to 160 characters"}
+    elif $bad then {error: $bad}
+    else
+      [select($card.form != "settled") | $cards[] | . as $c | ($c.question | plain) as $q
+       | ([$answers[] | select(.form != "settled" and .closed and (.at // "") >= $since
+                               and (.question | plain) == $q)] | .[0]) as $m
+       | select($m != null) | {key: $c.key, match: $m}] as $asked
+      | ([$asked[] | select(.key as $k | any($again[]; .key == $k) | not)] | .[0]) as $refused
+      | if $refused
+        then {error: "\($refused.key) was answered on \($refused.match.at[0:10]): \($refused.match.value). An answered question is not asked again; --again \($refused.key)=<reason> asks it anyway"}
+        else
+          ([$named[] | . as $n
+            | ([$asked[] | select(.match.ask == $n.ask and .match.key == $n.key) | .key] | .[0]) as $k
+            | ([$again[] | select(.key == $k)] | .[0].reason) as $r
+            | if $r then . + {fit: "changes", words: $r} else . end]) as $named
+          | ($named + [$asked[] | .key as $k | .match as $m
+                     | select(any($named[]; .ask == $m.ask and .key == $m.key) | not)
+                     | {ask: $m.ask, key: $m.key, fit: "changes",
+                        words: ([$again[] | select(.key == $k)] | .[0].reason), value: $m.value, at: $m.at[0:10]}]) as $all
+          | if ($all | length) > 4 then {error: "a card takes at most 4 earlier answers"}
+            else
+              {earlier: $all,
+               unused: [$again[] | .key as $k | select(any($asked[]; .key == $k) | not) | $k],
+               others: ([$answers[] | select(. as $a | any($all[]; .ask == $a.ask and .key == $a.key) | not)
+                         | "\(.ask) \(.key) \((.at // "")[0:10]) \(.question[0:80]) = \(.value)"] | .[0:3])}
+            end
+        end
+    end;
+
+def largest:
+  [((.card // {}) | to_entries[] | {name: "card.\(.key)", bytes: (.value | tojson | utf8bytelength)}),
+   {name: "the questions", bytes: (.cards | tojson | utf8bytelength)}]
+  | sort_by(-.bytes) | .[0:3] | map("\(.name) (\(.bytes) bytes)") | join(", ");
 
 # --- mode: reply -------------------------------------------------------------
 # The captain's keyed reply, read with the reader's grammar
@@ -226,10 +658,13 @@ def card_view($r; $events; $said; $revised; $dropped; $now; $gates):
       state: $state,
       value: (if ($ans | length) > 0 then ($ans | last | .value) else null end),
       answered_at: (if ($ans | length) > 0 then ($ans | last | .at) else null end),
+      copied: (($ans | length) > 0 and ($ans | last | .from) != null),
       note: ($said.answers[$c.key].note // null),
       gate_closed: ($done or ($c.gate != null and $said.nostart[$c.gate.task // ""] != null)),
       matchable: ($state == "open" or ($state == "answered" and $c.gate != null and ($done | not)))
-    };
+    }
+  # Code wrote these choices, so a typed reply may spell them in any case.
+  + (if kinds[$r.card.form // ""].fixed != null then {spelled: true} else {} end);
 
 def record_state($cards):
   ($cards | map(select(.state == "open")) | length) as $open
@@ -297,6 +732,7 @@ def gate_mode($task; $rows; $choices_only):
      | map(. + {now: (if $kind[.task] then mode_for($kind[.task]) else .mode end)})) as $tasks
   | [$tasks[] | select(reworded($rows)) | .task] as $reworded
   | [$cards[] | select(.chosen == null) | .key] as $unlisted
+  | (kinds[.card.form // ""].fixed != null) as $fixed
   | [$cards[] | select(any(.options[]?; .go == true)) | .key] as $go
   | [$cards[] | select(any(.options[]?; .go == true) and .chosen.go != true) | .key] as $go_missed
   | [$cards[] | select(.note != null) | .key] as $noted
@@ -317,7 +753,8 @@ def gate_mode($task; $rows; $choices_only):
        ($reworded[] | "\(.) is now held for another reason than the card asked about"),
        ($tasks[] | select(.now != .mode)
         | "\(.task) is now \(if .now == "release" then "a piece of work" else "a question" end)"),
-       (if $choices_only and ($unlisted | length) > 0 then "free text on \($unlisted | join(","))" else empty end),
+       (if ($choices_only or $fixed) and ($unlisted | length) > 0
+        then "free text on \($unlisted | join(","))" else empty end),
        (if $strict | not then empty
         elif ($go | length) == 0 then "no choice is marked as the go"
         elif ($go_missed | length) > 0 then "not the go choice on \($go_missed | join(","))"
@@ -435,6 +872,14 @@ def asked_mode($rows):
 $ARGS.named as $a
 | if $a.mode == "cards" then cards_mode
   elif $a.mode == "card" then card_mode($a.file; $a.flags)
+  elif $a.mode == "fixed" then fixed_mode($a.form)
+  elif $a.mode == "check" then check_mode($a.checked)
+  elif $a.mode == "template" then template_mode($a.form)
+  elif $a.mode == "render" then render_mode
+  elif $a.mode == "answers" then answers_mode($a.family)
+  elif $a.mode == "before" then before_lines
+  elif $a.mode == "earlier" then earlier_mode($a.since; $a.again)
+  elif $a.mode == "largest" then largest
   elif $a.mode == "reply" then reply_mode($a.choices_only // false)
   elif $a.mode == "gate" then gate_mode($a.task; $a.rows[0]; $a.choices_only // false)
   elif $a.mode == "asked" then asked_mode($a.rows[0])

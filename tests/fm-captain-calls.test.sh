@@ -311,6 +311,17 @@ test_related_reads_origins_paths_and_the_calls_own_text() {
   pass "related reads origins, report paths and the call's own words"
 }
 
+test_the_family_of_a_task() {
+  local rows
+  rows=$(made_rows 'parent-job|0|a|' 'twin|1|a||gone-scout' 'other|1|a|')
+  assert_equals '["gone-scout","parent-job","parent-job-step","twin"]' \
+    "$(fm_calls_family "$rows" parent-job-step 'closes twin too')" \
+    "the task, its prefix parent, the ids it names and their origins"
+  assert_equals '["lonely"]' "$(fm_calls_family "$rows" lonely 'nothing')" "a task with no kin is alone"
+  pass "family: the task, the ids it names, its prefix parent and their origins"
+}
+
+test_the_family_of_a_task
 test_rows_have_the_whole_shape
 test_a_shortened_field_is_marked_and_cleaned
 test_body_lines_give_the_stamp_origin_and_reports

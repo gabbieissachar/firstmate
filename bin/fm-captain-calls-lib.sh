@@ -45,6 +45,10 @@
 #   Only the rows' text is read, so a `cut` row can hide a match.
 #   Anything but one array of rows, such as the empty output of a failed read,
 #   returns nonzero and prints nothing on stdout.
+#
+# fm_calls_family <rows-json> <task-id> <task-text>
+#   Print the ids of the same work as a JSON array: the set fm_calls_related
+#   builds on its way, with the origins of the rows in it. The same refusal.
 
 # bin/fm-tasks-axi.sh for <real>, keeping the caller's overrides only for <own>.
 # A failed read sends what it printed to stderr.
@@ -130,10 +134,18 @@ EOF
   printf '%s' "$table" | jq -c --arg mode rows -f "$dir/fm-captain-calls.jq"
 }
 
-fm_calls_related() {  # <rows-json> <task-id> <task-text>
+fm_calls_match() {  # <mode> <rows-json> <task-id> <task-text>
   local dir
   dir=$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd) || return 1
-  printf '%s' "${1-}" \
-    | jq -n -c --arg mode related --arg task "${2-}" --rawfile text <(printf '%s' "${3-}") \
+  printf '%s' "${2-}" \
+    | jq -n -c --arg mode "$1" --arg task "${3-}" --rawfile text <(printf '%s' "${4-}") \
         -f "$dir/fm-captain-calls.jq"
+}
+
+fm_calls_related() {  # <rows-json> <task-id> <task-text>
+  fm_calls_match related "$@"
+}
+
+fm_calls_family() {  # <rows-json> <task-id> <task-text>
+  fm_calls_match family "$@"
 }

@@ -15,72 +15,9 @@ TASKS_AXI_BIN=$(command -v tasks-axi || true)
 command -v jq >/dev/null 2>&1 || { echo "skip: jq not found"; exit 0; }
 command -v tasks-axi >/dev/null 2>&1 || { echo "skip: tasks-axi not found"; exit 0; }
 
-make_home() {  # <name>
-  local home="$TMP_ROOT/$1" fakebin
-  mkdir -p "$home/data" "$home/state" "$home/config" "$home/projects"
-  fm_test_tasks_toml "$home/.tasks.toml"
-  cat > "$home/data/backlog.md" <<'EOF'
-## In flight
-
-## Queued
-
-## Done
-EOF
-  fakebin=$(fm_fakebin "$home")
-  fm_fake_exit0 "$fakebin" tmux treehouse no-mistakes gh gh-axi
-  printf '%s\n' "$home"
-}
-
-# The scratch home's own environment, with a pinned clock so ids are readable.
-env_of() {  # <home> <command args...>
-  local home=$1
-  shift
-  PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" \
-    FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
-    FM_CONFIG_OVERRIDE="$home/config" "$@"
-}
-
-ask() {  # <home> <args...>   (stdin passes through)
-  local home=$1
-  shift
-  env_of "$home" "$ASK" "$@"
-}
-
-hold() {  # <home> <task> [reason]
-  local home=$1 task=$2
-  env_of "$home" "$ROOT/bin/fm-captain-hold.sh" hold "$task" --title "Gate $task" \
-    --reason "${3:-the captain must decide $task}" --repo sample >/dev/null
-}
-
-task_state() {  # <home> <task>
-  (cd "$1" && tasks-axi show "$2" 2>/dev/null) | sed -n 's/^ *state: *//p' | head -1
-}
-
-task_held() {  # <home> <task> -> yes|no
-  (cd "$1" && tasks-axi show "$2" 2>/dev/null) | sed -n 's/^ *held: *//p' | head -1
-}
-
-record_of() {  # <home> <ask-id>
-  printf '%s/state/ask-records/%s.json' "$1" "$2"
-}
-
-id_of() {  # <open output>: the id on the ASK_RECORD last line
-  printf '%s\n' "$1" | tail -1 | awk '{print $3}'
-}
-
-# A piece of work (a row that is not kind captain) held for the captain.
-hold_work() {  # <home> <task>
-  env_of "$1" "$ROOT/bin/fm-tasks-axi.sh" add "$2" "Work $2" --kind ship --repo sample >/dev/null
-  env_of "$1" "$ROOT/bin/fm-captain-hold.sh" hold "$2" --reason "start $2 or not" >/dev/null
-}
-
-resolution_of() {  # <home> <task>: the whole row text
-  (cd "$1" && tasks-axi show "$2" --full 2>&1)
-}
-
-records_in() {  # <home>
-  find "$1/state/ask-records" -name 'ask-*.json' 2>/dev/null | wc -l | tr -d ' '
-}
+# shellcheck source=tests/captain-ask-helpers.sh
+# shellcheck disable=SC1091
+. "$(dirname "${BASH_SOURCE[0]}")/captain-ask-helpers.sh"
 
 three_cards() {
   printf '%s\n' \
@@ -383,7 +320,7 @@ test_a_card_object_is_added_only_by_card_options_and_its_limits_are_checked() {
     out=$(printf 'Y1 | q | a*\n' | ask "$home" open --title "Refused" $args 2>&1); status=$?
     expect_code 1 "$status" "refused: $args"
   done
-  assert_contains "$(printf 'Y1 | q | a*\n' | ask "$home" open --title "Refused" --form live 2>&1)" "needs the card guide (F11)" "the later kinds say which slice they need"
+  assert_contains "$(printf 'Y1 | q | a*\n' | ask "$home" open --title "Refused" --form live 2>&1)" "the choices of this kind are fixed" "no writer types the choices of a fixed kind"
   out=$(printf 'Y1 | q | a*\n' | ask "$home" open --title "Refused" --fact 1 --fact 2 --fact 3 --fact 4 --fact 5 --fact 6 --fact 7 2>&1); status=$?
   expect_code 1 "$status" "a seventh fact is refused"
   printf '{"changed":["advice"]}\n' > "$home/card.json"
@@ -392,7 +329,7 @@ test_a_card_object_is_added_only_by_card_options_and_its_limits_are_checked() {
   assert_contains "$out" "code fills these" "and the refusal says so"
   assert_equals 1 "$(records_in "$home")" "no refused card wrote a record"
 
-  printf '{"short":"Pick a store","why":"blocks the import","facts":["one","two"],"form":"returned","rank":1,"drawing":{"type":"dots"}}\n' > "$home/card.json"
+  printf '{"short":"Pick a store","why":"blocks the import","facts":["one","two"],"form":"returned","rank":1,"drawing":{"type":"dots","total":4,"on":3},"advice":"Take the first.","serious":{"level":"low","words":"little"},"notice":"Nothing","q":{"Y1":{"choices":{"a":{"gets":"g","gives":"h"},"b":{"gets":"g","gives":"h"}}}}}\n' > "$home/card.json"
   out=$(printf 'Y1 | q | a* | b\n' | FM_CAPTAIN_ASK_NOW=2026-02-03T04:05:06Z ask "$home" open --title "From file" \
     --card-file "$home/card.json" --old --checked --proof "Measured=$proof" --gate Y1=gate-a 2>&1) || fail "open from a file failed: $out"
   file=$(record_of "$home" "$(id_of "$out")")
@@ -401,9 +338,10 @@ test_a_card_object_is_added_only_by_card_options_and_its_limits_are_checked() {
     and (.card.since | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and .card.drawing.type == "dots"
     and .card.proof == [{label: "Measured", path: $p}]' "$file" >/dev/null || fail "code fills since, checked_at and covers: $(jq -c .card "$file")"
   ask "$home" withdraw "$(id_of "$out")" --reason "next case" >/dev/null
-  out=$(printf 'X1 | q | a* | b\n' | FM_CAPTAIN_ASK_NOW=2026-02-03T04:05:06Z ask "$home" open --title "From options" \
+  jq -c '{advice, serious, notice, q}' "$home/card.json" > "$home/rest.json"
+  out=$(printf 'Y1 | q | a* | b\n' | FM_CAPTAIN_ASK_NOW=2026-02-03T04:05:06Z ask "$home" open --title "From options" \
     --short "Pick a store" --why "blocks the import" --fact one --fact two --form returned --rank 1 --old --checked \
-    --proof "Measured=$proof" --gate X1=gate-a 2>&1) || fail "open from options failed: $out"
+    --card-file "$home/rest.json" --proof "Measured=$proof" --gate Y1=gate-a 2>&1) || fail "open from options failed: $out"
   assert_equals "$(jq -S -c '.card | del(.drawing)' "$file")" "$(jq -S -c '.card' "$(record_of "$home" "$(id_of "$out")")")" \
     "a card file and the matching options give the same object"
   pass "open: card options add the card object within its limits, and a record without them is unchanged"
@@ -459,10 +397,10 @@ test_a_card_record_adds_later_and_needs_one_go_choice_for_work() {
   home=$(make_home go)
   hold "$home" ask-row
   hold_work "$home" work-row
-  out=$(printf 'Z1 | q | a*\n' | ask "$home" open --title "Bad" --short s --gate Z1=work-row 2>&1); status=$?
+  out=$(printf 'Z1 | q | a*\n' | work_open "$home" --title "Bad" --short s --gate Z1=work-row 2>&1); status=$?
   expect_code 1 "$status" "work without a go choice is refused"
   assert_contains "$out" "say which choice starts the work: --go Z1=<choice>" "the refusal names the option"
-  out=$(printf 'Z1 | q | a* | b\nZ2 | r | c* | d\n' | ask "$home" open --title "Bad" --short s --form work \
+  out=$(printf 'Z1 | q | a* | b\nZ2 | r | c* | d\n' | work_open "$home" --title "Bad" --short s \
     --gate Z1=work-row --gate Z2=work-row --go Z1=a --go Z2=c 2>&1); status=$?
   expect_code 1 "$status" "two go questions on one gate are refused"
   out=$(printf 'Z1 | q | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8\n' | ask "$home" open --title "Bad" --short s --gate Z1=ask-row 2>&1); status=$?
@@ -476,7 +414,7 @@ test_a_card_record_adds_later_and_needs_one_go_choice_for_work() {
   expect_code 1 "$status" "release on a question is refused"
   assert_equals 0 "$(records_in "$home")" "no refused ask wrote a record"
 
-  out=$(printf 'Z1 | q | not now | b\nE1 | start? | yes* | no\n' | ask "$home" open --title "Good" --form work \
+  out=$(printf 'Z1 | q | not now | b\nE1 | start? | yes* | no\n' | work_open "$home" --title "Good" --short s \
     --gate Z1=ask-row --gate E1=work-row --go E1=yes 2>&1) || fail "open failed: $out"
   assert_contains "$out" 'the choice "not now" on Z1 reads like a postponement' "a choice that reads like later is warned about"
   id=$(id_of "$out")
@@ -537,11 +475,11 @@ test_a_new_card_replaces_the_answered_older_one() {
   local home out old new talk
   home=$(make_home replace)
   hold "$home" gate-a
-  out=$(printf 'Z1 | q | a* | b\n' | ask "$home" open --title "First" --short "First" --gate Z1=gate-a 2>&1) || fail "open failed: $out"
+  out=$(printf 'Z1 | q | a* -- x | b -- y\n' | compare_open "$home" --title "First" --short "First" --gate Z1=gate-a 2>&1) || fail "open failed: $out"
   old=$(id_of "$out")
   printf 'Z1=later\n' | ask "$home" answered >/dev/null 2>&1 || fail "later was not recorded"
   printf '{"at":"2026-01-01T00:00:00Z","event":"chat","seq":1,"who":"owner","text":"why"}\n' >> "$home/state/ask-records/$old.events"
-  out=$(printf 'Z1 | q again | a* | b\n' | ask "$home" open --title "Second" --short "Second" --gate Z1=gate-a 2>&1) || fail "open failed: $out"
+  out=$(printf 'Z1 | q again | a* -- x | b -- y\n' | compare_open "$home" --title "Second" --short "Second" --gate Z1=gate-a 2>&1) || fail "open failed: $out"
   new=$(id_of "$out")
   jq -e --arg old "$old" '.revises == [{id: $old, key: "Z1"}] and .card.talk == $old' "$(record_of "$home" "$new")" >/dev/null \
     || fail "the new card replaces the answered one and keeps its talk: $(jq -c '{revises, card}' "$(record_of "$home" "$new")")"
@@ -557,7 +495,7 @@ test_close_finishes_an_answer_that_waited() {
   hold "$home" gate-b
   hold_work "$home" work-a
   hold_work "$home" work-b
-  out=$(printf 'Z1 | q | a* | b\nY1 | r | c*\nE1 | start? | yes* | no\nF1 | start? | yes* | no\n' | ask "$home" open --title "Waits" --form work \
+  out=$(printf 'Z1 | q | a* | b\nY1 | r | c*\nE1 | start? | yes* | no\nF1 | start? | yes* | no\n' | work_open "$home" --title "Waits" --short s \
     --gate Z1=gate-a --gate Y1=gate-b --gate E1=work-a --gate F1=work-b --go E1=yes --go F1=yes 2>&1) || fail "open failed: $out"
   id=$(id_of "$out")
   out=$(ask "$home" close "$id" --gate gate-b 2>&1); status=$?
@@ -705,7 +643,7 @@ test_free_keys_and_many_records() {
 
 # One card whose only go choice starts one piece of work.
 open_start_card() {  # <home> <key> <task>
-  printf '%s | start? | yes* | no\n' "$2" | ask "$1" open --title "Start $3" --short s --form work \
+  printf '%s | start? | yes* | no\n' "$2" | work_open "$1" --title "Start $3" --short s \
     --gate "$2=$3" --go "$2=yes" 2>&1
 }
 
@@ -730,7 +668,7 @@ test_later_in_any_case_and_an_empty_value() {
   hold "$home" gate-a
   hold "$home" gate-b
   hold "$home" gate-c
-  out=$(printf 'Y1 | q | a*\nX1 | q | a*\nX2 | q | a*\n' | ask "$home" open --title "Casing" --short s \
+  out=$(printf 'Y1 | q | a* -- x | z -- y\nX1 | q | a* -- x | z -- y\nX2 | q | a* -- x | z -- y\n' | compare_open "$home" --title "Casing" --short s \
     --gate Y1=gate-a --gate X1=gate-b --gate X2=gate-c 2>&1) || fail "open failed: $out"
   out=$(printf 'Y1=Later.\nX1=\nX2=a\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
   assert_contains "$out" "gate gate-a: answered \`later\`" "later is read in any case"
@@ -746,8 +684,8 @@ test_two_answers_at_once_never_start_work_past_a_note() {
   home=$(make_home at-once)
   for n in 1 2 3 4; do
     hold_work "$home" "work-$n"
-    out=$(printf 'E%s | start? | yes* | no\nF%s | colour? | red*\n' "$n" "$n" | ask "$home" open --title "Both $n" --short s \
-      --form work --gate "E$n=work-$n" --gate "F$n=work-$n" --go "E$n=yes" 2>&1) || fail "open failed: $out"
+    out=$(printf 'E%s | start? | yes* | no\nF%s | colour? | red*\n' "$n" "$n" | work_open "$home" --title "Both $n" --short s \
+      --gate "E$n=work-$n" --gate "F$n=work-$n" --go "E$n=yes" 2>&1) || fail "open failed: $out"
     id=$(id_of "$out")
     printf 'E%s=yes\nNote: not before Friday\n' "$n" | ask "$home" answered "$id" --choices-only >/dev/null 2>&1 &
     printf 'F%s=red\n' "$n" | ask "$home" answered "$id" --choices-only >/dev/null 2>&1 &
@@ -805,7 +743,7 @@ test_a_call_re_held_with_another_question_is_left_to_the_leader() {
   local home out old new status
   home=$(make_home reworded)
   hold "$home" gate-a "which store to keep"
-  out=$(printf 'R1 | Which store? | left* | right\n' | ask "$home" open --title "Store" --short s --gate R1=gate-a 2>&1) \
+  out=$(printf 'R1 | Which store? | left* -- x | right -- y\n' | compare_open "$home" --title "Store" --short s --gate R1=gate-a 2>&1) \
     || fail "open failed: $out"
   old=$(id_of "$out")
   hold "$home" gate-a "may the production database be deleted"
@@ -817,7 +755,7 @@ test_a_call_re_held_with_another_question_is_left_to_the_leader() {
   out=$(ask "$home" close "$old" --gate gate-a 2>&1); status=$?
   expect_code 1 "$status" "close does not put the old answer on the new question"
   assert_contains "$out" "another reason" "and says why"
-  out=$(printf 'R2 | Delete it? | no* | yes\n' | ask "$home" open --title "Delete" --short s --gate R2=gate-a 2>&1) \
+  out=$(printf 'R2 | Delete it? | no* -- x | yes -- y\n' | compare_open "$home" --title "Delete" --short s --gate R2=gate-a 2>&1) \
     || fail "open failed: $out"
   new=$(id_of "$out")
   jq -e --arg old "$old" '.revises == [{id: $old, key: "R1"}]' "$(record_of "$home" "$new")" >/dev/null \
@@ -826,10 +764,10 @@ test_a_call_re_held_with_another_question_is_left_to_the_leader() {
   assert_contains "$out" "gate gate-a: closed" "the new card closes it"
 
   hold "$home" gate-b "first question"
-  out=$(printf 'S1 | First? | a*\n' | ask "$home" open --title "First" --short s --gate S1=gate-b 2>&1) || fail "open failed: $out"
+  out=$(printf 'S1 | First? | a* -- x | z -- y\n' | compare_open "$home" --title "First" --short s --gate S1=gate-b 2>&1) || fail "open failed: $out"
   old=$(id_of "$out")
   hold "$home" gate-b "second question"
-  out=$(printf 'S2 | Second? | a*\n' | ask "$home" open --title "Second" --short s --gate S2=gate-b 2>&1) || fail "open failed: $out"
+  out=$(printf 'S2 | Second? | a* -- x | z -- y\n' | compare_open "$home" --title "Second" --short s --gate S2=gate-b 2>&1) || fail "open failed: $out"
   assert_contains "$out" "not answered yet and replaced too: $old#S1" "an unanswered card whose question changed goes too"
   pass "answered and close: a call re-held with another question is never settled by the old card"
 }
@@ -961,10 +899,10 @@ test_withdrawing_a_new_card_gives_the_waiting_answer_back() {
   local home out old new
   home=$(make_home undo-replace)
   hold "$home" gate-a
-  out=$(printf 'G1 | q | a* | b\n' | ask "$home" open --title "First" --short s --gate G1=gate-a 2>&1) || fail "open failed: $out"
+  out=$(printf 'G1 | q | a* -- x | b -- y\n' | compare_open "$home" --title "First" --short s --gate G1=gate-a 2>&1) || fail "open failed: $out"
   old=$(id_of "$out")
   printf 'G1=do it by hand\n' | ask "$home" answered --choices-only >/dev/null 2>&1 || fail "answered failed"
-  out=$(printf 'G2 | q | a*\n' | ask "$home" open --title "Second" --short s --gate G2=gate-a 2>&1) || fail "open failed: $out"
+  out=$(printf 'G2 | q | a* -- x | z -- y\n' | compare_open "$home" --title "Second" --short s --gate G2=gate-a 2>&1) || fail "open failed: $out"
   new=$(id_of "$out")
   ask "$home" withdraw "$new" --reason "not needed" >/dev/null 2>&1 || fail "withdraw failed"
   assert_contains "$(ask "$home" missing 2>/dev/null)" "gate-a	answer-waiting" "the waiting answer is back"
@@ -977,11 +915,11 @@ test_a_new_card_replaces_every_question_of_the_old_one_on_that_call() {
   local home out old status
   home=$(make_home whole)
   hold "$home" gate-a
-  out=$(printf 'E6 | q | a*\nE7 | r | red*\n' | ask "$home" open --title "Two" --short s --gate E6=gate-a --gate E7=gate-a 2>&1) \
+  out=$(printf 'E6 | q | a* -- x | z -- y\nE7 | r | red* -- x | blue -- y\n' | compare_open "$home" --title "Two" --short s --gate E6=gate-a --gate E7=gate-a 2>&1) \
     || fail "open failed: $out"
   old=$(id_of "$out")
   printf 'E6=a\n' | ask "$home" answered >/dev/null 2>&1 || fail "answered failed"
-  out=$(printf 'G6 | q | a*\n' | ask "$home" open --title "Again" --short s --gate G6=gate-a 2>&1) || fail "open failed: $out"
+  out=$(printf 'G6 | q | a* -- x | z -- y\n' | compare_open "$home" --title "Again" --short s --gate G6=gate-a 2>&1) || fail "open failed: $out"
   assert_contains "$out" "not answered yet and replaced too: $old#E7" "the unanswered question is said"
   assert_equals "superseded,superseded" "$(ask "$home" show "$old" --json | jq -r '[.cards[].state] | join(",")')" "the whole card is replaced"
   out=$(printf 'E7=red\n' | ask "$home" answered 2>&1); status=$?
@@ -994,7 +932,7 @@ test_a_leader_only_close_a_wait_choice_and_brought_back_rows() {
   home=$(make_home leader-only)
   hold "$home" gate-a
   hold_work "$home" work-a
-  out=$(printf 'Z1 | q | a* | b\n' | ask "$home" open --title "Wait" --short s --gate Z1=gate-a 2>&1) || fail "open failed: $out"
+  out=$(printf 'Z1 | q | a* -- x | b -- y\n' | compare_open "$home" --title "Wait" --short s --gate Z1=gate-a 2>&1) || fail "open failed: $out"
   id=$(id_of "$out")
   file=$(record_of "$home" "$id")
   # Only the card guide marks a choice that waits, so mark one here.
@@ -1041,7 +979,7 @@ test_non_ascii_proof_labels_and_unfilled_blanks() {
   hold "$home" gate-a
   proof="$home/proof.txt"
   printf 'measured\n' > "$proof"
-  out=$(printf 'Y1 | q | a*\n' | ask "$home" open --title "Label" --proof "Größe=$proof" 2>&1) || fail "open failed: $out"
+  out=$(printf 'Y1 | q | a* -- x | z -- y\n' | compare_open "$home" --title "Label" --short s --proof "Größe=$proof" 2>&1) || fail "open failed: $out"
   jq -e --arg p "$proof" '.card.proof == [{label: "Größe", path: $p}]' "$(record_of "$home" "$(id_of "$out")")" >/dev/null \
     || fail "a label with a non-ASCII letter is split at the right place"
   for out in 'W1 | <the question> | a*' 'W1 | q | <choice>* | b'; do

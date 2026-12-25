@@ -210,8 +210,7 @@
 # lifecycle without necessarily touching the task's status log, so a consumer
 # that bounds repeated work per call cannot use the task id alone.
 # `resolution` is read-only too: it prints the captain's words of the newest
-# resolution record on a task, with whatever older text follows them, and exits 1
-# when that record holds none, so bin/fm-captain-ask.sh can tell its own
+# resolution record on a task, and exits 1 when that record holds none, so bin/fm-captain-ask.sh can tell its own
 # interrupted close from a later answer by someone else.
 # bin/fm-teardown.sh asks it before its automatic
 # backlog close and, on 0, returns the row to Queued with its deliverable
@@ -1301,7 +1300,7 @@ shell_quote() {  # <text>
 # on stderr with the commands that fix it. Advisory: it never changes the exit
 # status, and any read that fails prints nothing.
 print_card_hint() {  # <task-id>
-  local id=$1 row ask title prefix='' next
+  local id=$1 row ask title prefix='' form choices gates
   [ -f "$CONFIG/call-records" ] || return 0
   row=$(fm_run_timed 30 env -u FM_TASK_ID -u FM_TASK_INBOX FM_HOME="$FM_HOME" \
     "$SCRIPT_DIR/fm-captain-ask.sh" missing --task "$id" --json 2>/dev/null) || return 0
@@ -1309,19 +1308,21 @@ print_card_hint() {  # <task-id>
   [ "$FM_HOME" = "$FM_ROOT" ] || prefix="FM_HOME=$(shell_quote "$FM_HOME") "
   ask="$prefix$(shell_quote "$SCRIPT_DIR/fm-captain-ask.sh")"
   title=$(shell_quote "$(printf '%s' "$row" | jq -r '.[0].title[0:120]')")
-  # The command asks for its key when it runs, so two hints never share one.
-  next="k=\$($ask free-keys 1) && printf '%s | %s\\n' \"\$k\""
-  printf 'fm-captain-hold: %s is held, but no card shows it yet. Write the card, filling each <...>:\n' "$id" >&2
-  # shellcheck disable=SC2016 # $k is read by the printed command.
   if [ "$(printf '%s' "$row" | jq -r '.[0].kind')" = captain ]; then
-    printf '  %s %s | %s open --title %s --form decision --short %s --why %s --gate "$k=%s"\n' \
-      "$next" "'<the question> | <choice>* | <another choice>'" "$ask" "$title" \
-      "'<at most 64 characters>'" "'<why now, at most 80>'" "$id" >&2
+    form=decision
+    choices="'<key> | <the question> | <choice>* | <another choice>'"
+    gates="--gate '<key>=$id'"
   else
-    printf '  %s %s | %s open --title %s --form work --short %s --why %s --gate "$k=%s:release" --go "$k="%s\n' \
-      "$next" "'<the question> | <start choice>* | <another choice>'" "$ask" "$title" \
-      "'<at most 64 characters>'" "'<why now, at most 80>'" "$id" "'<start choice>'" >&2
+    form=work
+    choices="'<key> | <the question> | <start choice>* | <another choice>'"
+    gates="--gate '<key>=$id:release' --go '<key>=<start choice>'"
   fi
+  printf 'fm-captain-hold: %s is held, but no card shows it yet. Read the guide and the earlier answers, then write the card file and the card, filling each <...>:\n' "$id" >&2
+  printf '  %s guide\n  %s before %s\n  %s template %s\n  %s free-keys 1\n' \
+    "$ask" "$ask" "$id" "$ask" "$form" "$ask" >&2
+  printf "  printf '%%s\\\\n' %s | %s open --title %s --form %s --card-file '<card.json>' %s --dry-run\n" \
+    "$choices" "$ask" "$title" "$form" "$gates" >&2
+  printf 'Run it again without --dry-run once the card reads well.\n' >&2
   printf 'Or leave it without a card:\n  %s skip %s --reason %s\n' "$ask" "$id" "'<why no card>'" >&2
 }
 
@@ -2461,7 +2462,28 @@ command_resolution() {  # <task-id>
   [ "$rest" != "$body" ] || rest=${body#'Resolution mode: '}
   [ "$rest" != "$body" ] || exit 1
   [ "$(printf '%s\n' "$rest" | sed -n '3p')" = 'Captain decision:' ] || exit 1
-  printf '%s\n' "$rest" | sed -n '4,$p'
+  recorded_words "$body" "$(printf '%s\n' "$rest" | sed -n '4,$p')"
+}
+
+# The newest record's words, ending where its digest says: an older record or the
+# task's own text may follow them. When no line matches, all of it is printed.
+recorded_words() {  # <body> <text from the words on>
+  local digest line head=''
+  digest=$(recorded_decision_digest "$1") || digest=
+  while IFS= read -r line; do
+    case "$line" in
+      ''|'Selected answer: '*)
+        if [ "$(sha256_text "$(printf '%s' "$head")")" = "$digest" ]; then
+          printf '%s\n' "$(printf '%s' "$head")"
+          return 0
+        fi
+        ;;
+    esac
+    head="$head$line"$'\n'
+  done <<EOF
+$2
+EOF
+  printf '%s\n' "$2"
 }
 
 command_open() {  # <task-id> [--identity] [--distinguish-absent]
