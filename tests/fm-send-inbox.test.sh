@@ -439,7 +439,8 @@ SH
   chmod +x "$dir/fakebin/sleep"
   run_send "$dir" "$err" FM_TASK_INBOX_LOCK_WAIT_SECS=10 FM_TEST_DELIVERY_LOCK_WAITING="$waiting" -- t1 "arrived during parking" &
   sender=$!
-  while [ ! -e "$waiting" ] && [ "$i" -lt 200 ]; do
+  # A loaded machine takes several seconds to get fm-send as far as the lock.
+  while [ ! -e "$waiting" ] && [ "$i" -lt 1000 ] && kill -0 "$sender" 2>/dev/null; do
     /bin/sleep 0.01
     i=$((i + 1))
   done
