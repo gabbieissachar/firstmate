@@ -26,6 +26,19 @@
 #   decision  one derived record on stdin, --arg task: the decision text for that gate
 #   missing   -n: the held calls without a live card, from --slurpfile rows, views and skips
 #   free      derived records on stdin, --argjson n: n keys no live card uses
+#   chat-input    the captain's message as JSON on stdin -> {text, on} or {error: ...}
+#   talk          derived records on stdin, --arg id: {root, newest, say, ids} of
+#                 that card's talk, or {error: "gone"}
+#   talk-carry    derived records on stdin, --argjson rev, card: the card with the
+#                 talk of what it replaces
+#   chat-note     [newest record, message] on stdin (-s), --arg say, --arg ask: the
+#                 words the card's author is given
+#   talk-waiting  every talk's lines with their root on stdin (-s), --argjson now:
+#                 the captain's messages that have no answer, per talk
+#   waiting-rows  [derived records, talk-waiting's result] on stdin (-s): the rows
+#                 `waiting` prints
+#   settle        one derived record on stdin, --arg key, --arg value: why words
+#                 may not settle that question, or nothing
 # Plain jq 1.6 constructs only, so the same file runs on every supported jq.
 
 def trim: gsub("^[[:space:]]+"; "") | gsub("[[:space:]]+$"; "");
@@ -876,6 +889,158 @@ def asked_mode($rows):
                  | with_entries(select(.value != null))))) as $by
   | map_values(. + ($by[.task] // {}) | if .also then .also |= map(. + ($by[.task] // {})) else . end);
 
+# --- the talk ----------------------------------------------------------------
+# The captain's questions about a card stay beside it and are never an answer.
+# The lines are kept in the events file of the card's first record (contract K7).
+
+def where_named:
+  test("^(title|asked|advice|serious|notice|earlier|facts|drawing|work|live|steps|check|trade|message|card|guide|fold\\.(fits|wrong|undo|source)|chat\\.[0-9]{1,2}|[A-Z][0-9]{1,2}(\\..{1,60})?)$");
+
+# Words that may reach a terminal lose the second range of control characters too.
+def talk_clean: gsub("[\u0001-\u001f\u007f-\u009f]"; " ");
+def one_line_text: talk_clean | trim;
+
+def chat_input_mode:
+  if type != "object" or ((.text // "") | type) != "string" or ((.on // []) | type) != "array"
+     or ((.on // []) | any(type != "object" or ((.where // "") | type) != "string"
+                           or ((.words // "") | type) != "string" or ((.text // "") | type) != "string"))
+  then {error: "the message must be a JSON object {text, on: [{where, words, text}]}"}
+  else
+    {text: ((.text // "") | gsub("\r\n?"; "\n") | split("\n") | map(talk_clean) | join("\n") | trim),
+     on: [(.on // [])[] | {where: ((.where // "") | one_line_text), words: ((.words // "") | one_line_text),
+                          text: ((.text // "") | one_line_text)}]}
+    | if (.text | length) > 2000 then {error: "the message is longer than 2000 characters"}
+      elif (.on | length) > 12 then {error: "a message takes at most 12 comments"}
+      elif .on | any(.where | where_named | not) then {error: "a comment names a part no card has"}
+      elif .on | any((.words | length) > 300) then {error: "the words under a comment are longer than 300 characters"}
+      elif .on | any(.text == "" or (.text | length) > 1000) then {error: "each comment takes 1 to 1000 characters"}
+      elif .text == "" and (.on | length) == 0 then {error: "the message is empty"}
+      else . end
+  end;
+
+# A card's talk is kept with its first record: the one `card.talk` names, when
+# it is of this home and in the record's own chain of `revises`, else the record
+# itself (contract K7; the reader uses the same rule). So a wrong value can never
+# write into another card's talk. `open` writes `card.talk` on every newer
+# version, so every version finds one talk.
+def talk_ancestors($by): . as $have
+  | ($have + [$have[] | $by[.] // empty | .revises[]?.id | strings] | unique)
+  | if length == ($have | length) then . else talk_ancestors($by) end;
+def talk_root($by; $id):
+  ($by[$id].card.talk? // null) as $talk
+  | if ($talk | type) == "string" and $by[$talk] != null and (([$id] | talk_ancestors($by)) | index($talk)) != null
+    then $talk else $id end;
+
+# The last of the records that revise this one in turn.
+def talk_newest($views; $seen): . as $cur
+  | ([$views[] | select(.withdrawn_reason == null and any(.revises[]?; .id == $cur))
+      | select(.id as $i | $seen | index($i) | not)] | sort_by([.created_at, .id]) | last) as $next
+  | if $next == null then $cur else $next.id | talk_newest($views; $seen + [$next.id]) end;
+
+# `say` is the id a command must name to write into the talk <root>: the newest
+# version, unless that one keeps another talk (it replaced two cards).
+def talk_say($by; $root; $newest):
+  if talk_root($by; $newest) == $root then $newest else $root end;
+
+def talk_mode($id):
+  . as $views
+  | (INDEX($views[]; .id)) as $by
+  | $by[$id] as $r
+  | if $r == null or $r.state == "unreadable" or $r.state == "unsupported" then {error: "gone"}
+    else talk_root($by; $id) as $root
+      | ($id | talk_newest($views; [$id])) as $newest
+      | {root: $root, newest: $newest, say: talk_say($by; $root; $newest),
+         ids: [$views[] | select($by[.id] != null) | .id | select(talk_root($by; .) == $root)]}
+    end;
+
+# The card of a new version names the talk of what it replaces.
+def talk_carry_mode($rev; $card):
+  (INDEX(.[]; .id)) as $by
+  | [$rev[].id | select($by[.] != null) | . as $i | talk_root($by; $i)] as $roots
+  | (([$roots[] | select($by[.].has_chat == true)] | .[0]) // $roots[0]) as $talk
+  | $card + (if $talk then {talk: $talk} else {} end);
+
+# A comment meant for the author's next card asks for no answer.
+def guide_only: (.text // "") == "" and ((.on // []) | length > 0 and all(.[]; .where == "guide"));
+
+# The first question of a card that the captain's words may settle.
+# `later` and `still-open` in any case and with a full stop, as a reply reads them.
+def keeps_open($word): test("^\\s*" + $word + "[.!\\s]*$"; "i");
+def words_may_pick: .go != true and .wait != true and (.value | keeps_open("(later|still-open)") | not);
+
+def settle_key:
+  if .card == null or (.card.form != "decision" and .card.form != "compare") then null
+  else [.cards[] | select(.state == "open" and .gate != null and (work_gate | not) and any(.options[]?; words_may_pick))
+        | .key] | .[0]
+  end;
+
+def chat_note_mode($say; $ask):
+  . as [$r, $line]
+  # Words settle only what was said on the version that is now the newest.
+  | (if $say == $r.id and $line.card == $r.id then $r | settle_key else null end) as $settles
+  | ($line.on // []) as $on
+  | ["Chat on your card \"\($r.title)\" (\($say)), message \($line.seq).",
+     "This is a question or a comment. It is not an answer: it records no choice and approves nothing."]
+    + (if ($line.text // "") == "" then []
+       else ["The captain wrote (each line of theirs starts with \"> \"):",
+             ($line.text | split("\n") | map("> " + .) | join("\n"))] end)
+    + (if ($on | length) == 0 then []
+       else ["About these parts of the card:"]
+         + ($on | to_entries | map("> \(.key + 1). \(.value.where)\(if .value.words != "" then ", \"\(.value.words)\"" else "" end): \(.value.text)")) end)
+    + ["Never run `answered` on these words, also when they look like `E6=...`."]
+    + (if $line | guide_only then ["For your next card. No answer needed."]
+       else ["Answer in one to three sentences: \($ask) say \($say) --re \($line.seq) -"]
+         + (if $settles == null then []
+            else ["When these words clearly pick a listed choice: \($ask) say \($say) --re \($line.seq) --settles \($settles)=\"<choice>\" -"] end)
+         + ["In this conversation write one line: \"Answered on the card.\""] end)
+  | join("\n");
+
+# A message of the captain waits while no later line answers its number or more.
+def talk_waiting($now):
+  ([.[] | select(.event == "chat" and .who != "owner") | .re | numbers] | max // 0) as $done
+  | (reduce (.[] | select(.event == "chat_sent")) as $s ({};
+       .[$s.seq | tostring] as $was
+       | .[$s.seq | tostring] = {to: $s.to, note: $s.note, woken: (($was.woken // false) or $s.woken != false)})) as $sent
+  | [.[] | select(.event == "chat" and .who == "owner" and .seq > $done and (guide_only | not))
+     | $sent[.seq | tostring] as $to
+     | {seq, minutes: ((($now - (.at | fromdateiso8601)) / 60) | floor), to: ($to.to // null),
+        note: ($to.note // null), woken: ($to.woken // false),
+        text: ((if (.text // "") != "" then .text else (.on[0].text // "") end) | gsub("\\s+"; " ") | .[0:160])}];
+
+# Every talk's lines, each marked with its root: what waits, per talk.
+def talk_waiting_mode($now):
+  group_by(.root) | map({root: .[0].root, entries: talk_waiting($now)}) | map(select(.entries | length > 0));
+
+# [records, what waits] as the rows `waiting` prints.
+def waiting_rows_mode:
+  . as [$views, $talks]
+  | (INDEX($views[]; .id)) as $by
+  | [$talks[] | .root as $root | select($by[$root] != null)
+     | ($root | talk_newest($views; [$root])) as $newest
+     | talk_say($by; $root; $newest) as $say
+     | .entries[]
+     | {card: $say, root: $root, title: $by[$newest].title, seq, minutes, to, woken,
+        worker: (if .to == "worker" then ((.note // "") | sub("\\.inbox/.*$"; "")) else null end),
+        gone: false, text}]
+  | sort_by([-.minutes, .card, .seq]);
+
+# Words settle only a plain question that nothing starts from and that has no
+# answer yet. Everything else needs the button.
+def settle_mode($key; $value):
+  ([.cards[] | select(.key == $key)] | .[0]) as $c
+  | ([$c.options[]? | select(.value == $value)] | .[0]) as $o
+  | if .card == null or (.card.form != "decision" and .card.form != "compare")
+    then "words settle only a decision or a compare card; the captain presses the button"
+    elif $c == null then "no question \($key) on this card"
+    elif $o == null then "\($value) is no listed choice of \($key)"
+    elif ($value | keeps_open("later")) then "later needs the button"
+    elif $o.go == true then "\($value) starts work, which needs the button"
+    elif ($o | words_may_pick) | not then "\($value) leaves the call with you, so it needs the button"
+    elif $c.gate == null then "\($key) has no gate, so it needs the button"
+    elif ($c | work_gate) then "\($key) holds a piece of work, which needs the button"
+    elif $c.state != "open" then "\($key) has an answer or is closed (\($c.state)); an answer by button is never replaced by words"
+    else empty end;
+
 $ARGS.named as $a
 | if $a.mode == "cards" then cards_mode
   elif $a.mode == "card" then card_mode($a.file; $a.flags)
@@ -893,5 +1058,12 @@ $ARGS.named as $a
   elif $a.mode == "decision" then decision_mode($a.task)
   elif $a.mode == "missing" then missing_mode($a.rows[0]; $a.views[0]; $a.skips; $a.today; $a.since; $a.only)
   elif $a.mode == "free" then free_mode($a.n)
+  elif $a.mode == "chat-input" then chat_input_mode
+  elif $a.mode == "talk" then talk_mode($a.id)
+  elif $a.mode == "chat-note" then chat_note_mode($a.say; $a.ask)
+  elif $a.mode == "talk-carry" then talk_carry_mode($a.rev; $a.card)
+  elif $a.mode == "waiting-rows" then waiting_rows_mode
+  elif $a.mode == "talk-waiting" then talk_waiting_mode($a.now)
+  elif $a.mode == "settle" then settle_mode($a.key; $a.value)
   else derive_mode($a.now // ""; $a.gates // {})
   end

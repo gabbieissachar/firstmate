@@ -777,6 +777,25 @@ print_calls_without_card_section() {
   printf '%s\n' "$FM_LINE_CAP_LINE" || true
 }
 
+# One line while a message of the captain on a card has had no answer for 15
+# minutes (bin/fm-captain-ask.sh `waiting`). It stands outside the status
+# snapshot, so a home with no worker gets it too, and it is never news. A home
+# with no card chat pays one grep; a list that cannot be read prints nothing and
+# changes no exit status.
+print_card_questions_section() {
+  local dir="$STATE/ask-records" listed line
+  [ -d "$dir" ] || return 0
+  [ -n "$(printf '%s\0' "$dir"/ask-*.events | xargs -0 grep -lE '"event":"chat"' 2>/dev/null | head -n 1)" ] || return 0
+  listed=$(fm_run_timed 5 env -u FM_TASK_ID -u FM_TASK_INBOX FM_HOME="$FM_HOME" \
+    "$SCRIPT_DIR/fm-captain-ask.sh" waiting --peek --json 2>/dev/null) || return 0
+  line=$(printf '%s' "$listed" | jq -r '[.[] | select(.minutes >= 15)]
+    | if length == 0 then empty
+      else "CARD QUESTIONS: \(length) waiting for an answer, oldest \(.[0].minutes) min on \(.[0].card). List them with bin/fm-captain-ask.sh waiting" end' 2>/dev/null) || return 0
+  [ -n "$line" ] || return 0
+  fm_cap_line_var "$line" 299
+  printf '%s\n' "$FM_LINE_CAP_LINE" || true
+}
+
 # Print CAPTAIN-DRIVEN CREWS: every crew whose task record carries the
 # captain-driven mark (bin/fm-driver.sh), with the rule for handling them. It
 # prints on every drain, because the actor that handles a notice reads the rule
@@ -1102,6 +1121,7 @@ print_status_presentation() {  # [<deduped-raw-rows>]
   fi
   if [ "$rc" -eq 0 ] && [ -n "$snapshot" ]; then print_status_sections "$snapshot" "$fully_presented" || rc=1; fi
   print_calls_without_card_section
+  print_card_questions_section
   fm_lock_release "$lock"
   return "$rc"
 }

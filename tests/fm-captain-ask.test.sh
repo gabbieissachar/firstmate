@@ -711,7 +711,7 @@ test_two_answers_at_once_never_start_work_past_a_note() {
   pass "answered: two answers at once never start work past a note"
 }
 
-test_an_answer_waits_for_the_answers_lock() {
+test_an_answer_waits_for_the_write_lock() {
   local home out id holder answer i
   home=$(make_home lock)
   hold "$home" gate-a
@@ -720,10 +720,10 @@ test_an_answer_waits_for_the_answers_lock() {
 
   FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
     bash -c '. "$1/bin/fm-wake-lib.sh"; fm_lock_acquire_wait "$2" && : > "$3" && sleep 60' _ \
-    "$ROOT" "$home/state/.ask-answers.lock" "$home/lock-held" &
+    "$ROOT" "$home/state/.ask-write.lock" "$home/lock-held" &
   holder=$!
   for i in $(seq 1 100); do [ -e "$home/lock-held" ] && break; sleep 0.1; done
-  [ -e "$home/lock-held" ] || fail "the answers lock was not taken after $i tries"
+  [ -e "$home/lock-held" ] || fail "the write lock was not taken after $i tries"
   printf 'L1=a\n' | ask "$home" answered > "$home/answer.out" 2>&1 &
   answer=$!
   sleep 5
@@ -735,7 +735,7 @@ test_an_answer_waits_for_the_answers_lock() {
   wait "$holder" 2>/dev/null || true
   wait "$answer" || fail "the waiting answer failed: $(cat "$home/answer.out")"
   assert_contains "$(cat "$home/answer.out")" "gate gate-a: closed" "and then it answers"
-  pass "answered: one answer at a time, under the home's answers lock"
+  pass "answered: one answer at a time, under the home's write lock"
 }
 
 test_a_task_covered_by_also_takes_no_second_card() {
@@ -1048,7 +1048,7 @@ fm_test_run \
   test_words_beside_the_go_choice_leave_work_held \
   test_later_in_any_case_and_an_empty_value \
   test_two_answers_at_once_never_start_work_past_a_note \
-  test_an_answer_waits_for_the_answers_lock \
+  test_an_answer_waits_for_the_write_lock \
   test_a_task_covered_by_also_takes_no_second_card \
   test_a_call_re_held_with_another_question_is_left_to_the_leader \
   test_a_duplicate_row_that_cannot_be_read_stops_the_gate \

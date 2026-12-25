@@ -23,9 +23,18 @@
 #   fm_ask_gate_tasks <derived-json>        gate tasks of cards still open, one per line
 #   fm_ask_hold_open <home> <task>          print the call's lifecycle identity; 0/1/2 as `open`
 #   fm_ask_resolve_gates <home> <tasks...>  a gates object for fm_ask_derive
+#   fm_ask_write_lock <state>               take the home's one write lock; 1 after 20 seconds
+#   fm_ask_write_unlock <state>             release it
+#   fm_ask_write_line <file> <line>         append one JSONL line; the caller holds the lock
 #   fm_ask_append <file> <lock> <line>      append one JSONL line under <lock>
 #   fm_ask_event <state> <id> <event> [<field> <value>]...   append one event line under the record's lock
 #   fm_ask_local_homes <home> <data>        this home, then each local registered secondmate home
+#   fm_ask_chat_lines <events-file>         the chat and chat_sent lines of one events file
+#   fm_ask_chat_append <state> <root> <message-json>
+#                                           add one line to a talk and print its seq
+#   fm_ask_chat_sent <state> <root> <line>  say once where a message was saved
+#   fm_ask_settle_write <state> <root> <id> <n> <key> <value>
+#                                           record words as an answer; {words, answer} on stdin
 
 FM_ASK_SCHEMA=fm-ask.v1
 FM_ASK_ID_PATTERN='^ask-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$'
@@ -150,19 +159,34 @@ fm_ask_resolve_gates() {  # <home> <task>...
   printf '%s' "$gates"
 }
 
-# Append one JSONL line under a lock, so two writers never tear a line. A write
-# cut by a crash leaves no line break, and a line glued to that half line would
-# be lost with it, so one is added first.
+# The one write lock of a home's records, held by a command from its last check
+# to its last write. It is taken once, by the command function of
+# fm-captain-ask.sh after it has its options and stdin, never by a helper: a
+# second take by the same process succeeds silently in the lock library, and its
+# release would leave the outer command without one.
+fm_ask_write_lock() {  # <state>
+  fm_lock_acquire_wait_max "${1%/}/.ask-write.lock" 20
+}
+
+fm_ask_write_unlock() {  # <state>
+  fm_lock_release "${1%/}/.ask-write.lock"
+}
+
+# A write cut by a crash leaves no line break, and a line glued to that half
+# line would be lost with it, so one is added first.
+fm_ask_write_line() {  # <file> <line>
+  local file=$1
+  { [ ! -s "$file" ] || [ -z "$(tail -c 1 "$file")" ] || printf '\n' >> "$file"; } \
+    && printf '%s\n' "$2" >> "$file"
+}
+
+# Append one JSONL line under a lock, so two writers never tear a line.
 fm_ask_append() {  # <file> <lock> <line>
-  local file=$1 lock=$2 line=$3
+  local file=$1 lock=$2 line=$3 rc=0
   fm_lock_acquire_wait "$lock" || return 1
-  if { [ ! -s "$file" ] || [ -z "$(tail -c 1 "$file")" ] || printf '\n' >> "$file"; } \
-    && printf '%s\n' "$line" >> "$file"; then
-    fm_lock_release "$lock"
-  else
-    fm_lock_release "$lock"
-    return 1
-  fi
+  fm_ask_write_line "$file" "$line" || rc=1
+  fm_lock_release "$lock"
+  return "$rc"
 }
 
 # Append one event line: {at, event} plus the field/value pairs given. Events are
@@ -194,4 +218,109 @@ fm_ask_local_homes() {  # <home> <data>
     [ "$SECONDMATE_REGISTRY_HOME" != "$home" ] || continue
     printf '%s\n' "$SECONDMATE_REGISTRY_HOME"
   done < "$registry"
+}
+
+# The talk's lines of one events file: `chat`, and `chat_sent`, which says where
+# a message was saved. A broken line loses itself alone.
+fm_ask_chat_lines() {  # <events-file>
+  [ -f "$1" ] || return 0
+  jq -R -c 'fromjson? // empty | select(type == "object" and (.event == "chat" or .event == "chat_sent"))' "$1"
+}
+
+# Add one line to the talk kept in <root>'s events file, under that record's
+# lock, and print its seq. <message> is the line without event, at and seq. A
+# line with the same `request`, or an answer to the same `re` with the same
+# text, is there already: its seq is printed and nothing is written. Returns 3
+# when another answer covers `re`, printing its time, and 4 when the talk takes
+# no more of the captain's messages.
+fm_ask_chat_append() {  # <state> <root> <message-json>
+  local state=${1%/} root=$2 message=$3 file lock found line rc=0
+  file="$state/ask-records/$root.events"
+  lock="$state/.ask-record-$root.lock"
+  fm_lock_acquire_wait "$lock" || return 1
+  # The captain's words go by stdin: an argument can be read by other programs.
+  found=$({ fm_ask_chat_lines "$file"; printf '%s\n' "$message" | jq -c '{incoming: .}'; } | jq -r -s '
+    (map(.incoming // empty) | .[0]) as $m
+    | map(select(.event == "chat"))
+    | (([.[] | .seq | numbers] | max // 0) + 1) as $next
+    | (if $m.request then ([.[] | select(.request == $m.request)] | first) else null end) as $same
+    | (if $m.re then ([.[] | select(.who != "owner" and (.re // 0) >= $m.re)] | first) else null end) as $answer
+    | if $same then "old \($same.seq)"
+      elif $answer then (if $answer.text == $m.text then "old \($answer.seq)" else "taken \($answer.at)" end)
+      elif $m.who == "owner" and length >= 56 then "full -"
+      else "new \($next)" end') || found=''
+  case "$found" in
+    "old "*) printf '%s\n' "${found#old }" ;;
+    "taken "*) printf '%s\n' "${found#taken }"; rc=3 ;;
+    "full "*) rc=4 ;;
+    "new "*)
+      if line=$(printf '%s' "$message" | jq -c --arg at "$(fm_ask_now)" --argjson seq "${found#new }" \
+          '{event: "chat", at: $at, seq: $seq} + .') && fm_ask_write_line "$file" "$line"; then
+        printf '%s\n' "${found#new }"
+      else
+        rc=1
+      fi
+      ;;
+    *) rc=1 ;;
+  esac
+  fm_lock_release "$lock"
+  return "$rc"
+}
+
+# Say once where message <seq> of a talk was saved: under the talk's lock, and
+# not again when a line with a woken reader is there.
+fm_ask_chat_sent() {  # <state> <root> <line-json>
+  local state=${1%/} root=$2 record=$3 file lock rc=0
+  file="$state/ask-records/$root.events"
+  lock="$state/.ask-record-$root.lock"
+  fm_lock_acquire_wait "$lock" || return 1
+  if [ -z "$(fm_ask_chat_lines "$file" | jq -r --argjson m "$record" \
+      'select(.event == "chat_sent" and .seq == $m.seq and (.woken != false or $m.woken == false)) | .seq')" ]; then
+    fm_ask_write_line "$file" "$record" || rc=1
+  fi
+  fm_lock_release "$lock"
+  return "$rc"
+}
+
+# The captain's words as the answer of one question: `replied`, then
+# `card_answered` marked `by: words` with `re`, written to <id> under the talk's
+# lock, so no message of the captain lands between the check and the write. The
+# same `re`, key and value a second time write nothing. {words, answer} on
+# stdin. Returns 3 and prints why when the words are no longer the newest.
+fm_ask_settle_write() {  # <state> <root> <id> <n> <key> <value>
+  local state=${1%/} root=$2 id=$3 n=$4 key=$5 value=$6 file lock input why='' line rc=0
+  file="$state/ask-records/$id.events"
+  lock="$state/.ask-record-$root.lock"
+  input=$(cat)
+  fm_lock_acquire_wait "$lock" || return 1
+  if [ -z "$(jq -R -r --arg k "$key" --arg v "$value" --argjson n "$n" \
+      'fromjson? | select(.event == "card_answered" and .key == $k and .value == $v and .by == "words" and .re == $n) | .at' \
+      "$file" 2>/dev/null)" ]; then
+    why=$({ fm_ask_chat_lines "$state/ask-records/$root.events"; printf '%s\n' "$input" | jq -c '{incoming: .}'; } \
+      | jq -r -s --argjson n "$n" '
+        (map(.incoming // empty) | .[0].answer) as $answer
+        | map(select(.event == "chat"))
+        | if any(.[]; .who == "owner" and .seq > $n) then "the captain wrote again after message \($n)"
+          elif any(.[]; .seq > $n and .who == "code" and (.kind == "changed" or .kind == "taken-back"))
+          then "the card changed after message \($n)"
+          elif any(.[]; .who != "owner" and .who != "code" and (.re // 0) >= $n and .text != $answer)
+          then "message \($n) was already answered"
+          else "" end') || rc=1
+    if [ "$rc" = 0 ] && [ -n "$why" ]; then
+      printf '%s\n' "$why"
+      rc=3
+    fi
+    if [ "$rc" = 0 ] && [ "$(jq -R -r 'fromjson? | select(.event == "replied") | .text | tojson' "$file" 2>/dev/null | tail -n 1)" \
+        != "$(printf '%s' "$input" | jq -c '.words')" ]; then
+      line=$(printf '%s' "$input" | jq -c --arg at "$(fm_ask_now)" '{at: $at, event: "replied", text: .words}') \
+        && fm_ask_write_line "$file" "$line" || rc=1
+    fi
+    if [ "$rc" = 0 ]; then
+      line=$(jq -n -c --arg at "$(fm_ask_now)" --arg k "$key" --arg v "$value" --argjson n "$n" \
+        '{at: $at, event: "card_answered", key: $k, value: $v, note: "", by: "words", re: $n}') \
+        && fm_ask_write_line "$file" "$line" || rc=1
+    fi
+  fi
+  fm_lock_release "$lock"
+  return "$rc"
 }

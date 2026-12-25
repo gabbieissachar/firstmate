@@ -2,6 +2,7 @@
 # Steer a task by durable record: write the message into the task's steering
 # inbox and ring a constant doorbell through its backend endpoint, best-effort.
 # Usage: fm-send.sh <target> [--resolve-key <key>]... [--fire-and-forget <delivery-id>] [--json] [--strict-ring] <text...>
+#        fm-send.sh <target> --once [--json] [--strict-ring]  (the message on stdin)
 #        fm-send.sh <target> --ring [--json] [--strict-ring]
 #        fm-send.sh --help
 #   <target> may be an exact task id, a task's worker label (fm-<id>, or the
@@ -17,6 +18,13 @@
 # Key support is backend-specific: tmux/herdr support Escape, Enter, and C-c;
 # Orca supports Enter and C-c only; T3 Code maps Escape and C-c to a native
 # turn interrupt and treats Enter as a no-op.
+#
+# --once is for a program that may send the same message again, such as a chat
+# question on a card: it reads the message from stdin, so the words are no
+# argument another program can read, always writes an inbox record (never a
+# typed command), and a second run with the same text lands on the record
+# already there. It takes only a task of this home that is not a secondmate, and
+# no --key, --ring, --resolve-key or --fire-and-forget.
 #
 # Two data planes:
 #
@@ -608,6 +616,7 @@ FIRE_AND_FORGET_ID=
 RING_ONLY=0
 SEND_JSON=0
 STRICT_RING=0
+SEND_ONCE=0
 fm_send_add_resolve_key() { # <key>
   local k=$1
   case "$k" in
@@ -670,6 +679,10 @@ while :; do
     SEND_JSON=1
     shift
     ;;
+  --once)
+    SEND_ONCE=1
+    shift
+    ;;
   --strict-ring)
     STRICT_RING=1
     shift
@@ -680,6 +693,11 @@ done
 
 if [ "$TARGET_BACKEND" != remote ]; then
   fm_backend_validate "$TARGET_BACKEND" || exit 1
+fi
+
+if [ "$SEND_ONCE" = 1 ] && { [ "$RING_ONLY" -eq 1 ] || [ "${1:-}" = "--key" ]; }; then
+  echo "error: --once cannot accompany --ring or --key" >&2
+  exit 1
 fi
 
 if [ "$RING_ONLY" -eq 1 ]; then
@@ -1074,7 +1092,16 @@ if [ "${1:-}" = "--key" ]; then
   fm_send_clear_after_interrupt "$semantic_key" || exit 1
   fm_send_record_interrupt "$semantic_key" || exit 1
 else
-  MESSAGE=$*
+  if [ "$SEND_ONCE" = 1 ]; then
+    if [ -z "$TARGET_SELECTOR" ] || [ "$TARGET_BACKEND" = remote ] || [ "$MARK_FROM_FIRSTMATE" = 1 ] \
+      || [ -n "$FIRE_AND_FORGET_ID" ] || [ -n "$RESOLVE_KEYS" ] || [ "$#" -ne 0 ]; then
+      echo "error: --once takes a task of this home that is not a secondmate, its message on stdin, and no --resolve-key or --fire-and-forget" >&2
+      exit 1
+    fi
+    MESSAGE=$(cat)
+  else
+    MESSAGE=$*
+  fi
   if [ -z "${MESSAGE//[[:space:]]/}" ]; then
     echo "error: a text steer requires a nonempty message; nothing was sent (an empty marked request would deliver only marker and correlation bytes and leave the parent waiting on a reply to nothing)" >&2
     exit 1
@@ -1170,6 +1197,10 @@ else
       *) INBOX_PLANE=1 ;;
       esac
     fi
+  fi
+  if [ "$SEND_ONCE" = 1 ]; then
+    INBOX_PLANE=1
+    FM_SEND_IDEMPOTENT=1
   fi
   if [ "$INBOX_PLANE" = 1 ] && [ "$TARGET_BACKEND" = remote ]; then
     # Remote inbox leg: the message becomes a durable record in the remote
