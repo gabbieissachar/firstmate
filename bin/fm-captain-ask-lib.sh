@@ -23,6 +23,7 @@
 #   fm_ask_gate_tasks <derived-json>        gate tasks of cards still open, one per line
 #   fm_ask_hold_open <home> <task>          print the call's lifecycle identity; 0/1/2 as `open`
 #   fm_ask_resolve_gates <home> <tasks...>  a gates object for fm_ask_derive
+#   fm_ask_append <file> <lock> <line>      append one JSONL line under <lock>
 #   fm_ask_event <state> <id> <event> [<field> <value>]...   append one event line under the record's lock
 #   fm_ask_local_homes <home> <data>        this home, then each local registered secondmate home
 
@@ -67,21 +68,32 @@ fm_ask_sha12() {  # <file>
 
 # Wrap every record and events file of one home as a JSONL stream, so a single
 # unreadable file is reported as unreadable instead of failing the whole read.
+# All records are read by one jq; only when that fails is each file read on its
+# own, to name the broken one. An events file is read line by line, so a broken
+# line loses itself alone.
 fm_ask_load_stream() {  # <state>
-  local dir file base
+  local dir file base out
   dir=$(fm_ask_dir "$1")
   [ -d "$dir" ] || return 0
-  for file in "$dir"/ask-*.json; do
-    [ -f "$file" ] || continue
-    base=${file##*/}
-    jq -c --arg f "$base" '{file: $f, record: .}' "$file" 2>/dev/null \
-      || printf '{"file":"%s","unreadable":true}\n' "$base"
-  done
-  for file in "$dir"/ask-*.events; do
-    [ -f "$file" ] || continue
-    base=${file##*/}
-    jq -c --arg f "$base" '{file: $f, event: .}' "$file" 2>/dev/null || true
-  done
+  set -- "$dir"/ask-*.json
+  if [ -e "${1-}" ]; then
+    if out=$(jq -c '{file: (input_filename | split("/") | last), record: .}' "$@" 2>/dev/null); then
+      [ -z "$out" ] || printf '%s\n' "$out"
+    else
+      for file in "$@"; do
+        [ -f "$file" ] || continue
+        base=${file##*/}
+        jq -c --arg f "$base" '{file: $f, record: .}' "$file" 2>/dev/null \
+          || printf '{"file":"%s","unreadable":true}\n' "$base"
+      done
+    fi
+  fi
+  set -- "$dir"/ask-*.events
+  [ -e "${1-}" ] || return 0
+  # awk ends every line it prints, so a file cut mid-write never joins the next.
+  LC_ALL=C awk 'FNR == 1 { n = split(FILENAME, part, "/"); name = part[n] } { print name "\t" $0 }' "$@" 2>/dev/null \
+    | jq -R -c 'index("\t") as $at | .[0:$at] as $f | (.[$at + 1:] | fromjson? // empty) | {file: $f, event: .}' \
+    2>/dev/null || true
 }
 
 fm_ask_derive() {  # <state> [<gates-json>]
@@ -129,25 +141,32 @@ fm_ask_resolve_gates() {  # <home> <task>...
   printf '%s' "$gates"
 }
 
-# Append one event line: {at, event} plus the field/value pairs given. Events are
-# append-only JSONL and the only mutable part of a record, so the append is
-# serialized by a lock beside the home's other per-record locks and never
-# rewrites what is already there.
-fm_ask_event() {  # <state> <id> <event> [<field> <value>]...
-  local state=${1%/} id=$2 event=$3 lock file line
-  shift 3
-  file="$state/ask-records/$id.events"
-  line=$(jq -n -c --arg at "$(fm_ask_now)" --arg event "$event" \
-    '$ARGS.positional as $p | {at: $at, event: $event}
-     + ([range(0; ($p | length); 2) | {($p[.]): $p[. + 1]}] | add // {})' --args "$@") || return 1
-  lock="$state/.ask-record-$id.lock"
+# Append one JSONL line under a lock, so two writers never tear a line. A write
+# cut by a crash leaves no line break, and a line glued to that half line would
+# be lost with it, so one is added first.
+fm_ask_append() {  # <file> <lock> <line>
+  local file=$1 lock=$2 line=$3
   fm_lock_acquire_wait "$lock" || return 1
-  if printf '%s\n' "$line" >> "$file"; then
+  if { [ ! -s "$file" ] || [ -z "$(tail -c 1 "$file")" ] || printf '\n' >> "$file"; } \
+    && printf '%s\n' "$line" >> "$file"; then
     fm_lock_release "$lock"
   else
     fm_lock_release "$lock"
     return 1
   fi
+}
+
+# Append one event line: {at, event} plus the field/value pairs given. Events are
+# append-only JSONL and the only mutable part of a record, so the append is
+# serialized by a lock beside the home's other per-record locks and never
+# rewrites what is already there.
+fm_ask_event() {  # <state> <id> <event> [<field> <value>]...
+  local state=${1%/} id=$2 event=$3 line
+  shift 3
+  line=$(jq -n -c --arg at "$(fm_ask_now)" --arg event "$event" \
+    '$ARGS.positional as $p | {at: $at, event: $event}
+     + ([range(0; ($p | length); 2) | {($p[.]): $p[. + 1]}] | add // {})' --args "$@") || return 1
+  fm_ask_append "$state/ask-records/$id.events" "$state/.ask-record-$id.lock" "$line"
 }
 
 # This home first, then every local secondmate home its registry names. A remote

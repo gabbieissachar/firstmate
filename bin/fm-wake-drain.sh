@@ -749,6 +749,32 @@ EOF
   printf 'RECORD DIVERGENCE: reconcile each one - record the captain'"'"'s own words with bin/fm-captain-hold.sh answer <task> --decision-file <path>, or re-open the status decision when that resolution was not the captain'"'"'s word.\n' || return 1
 }
 
+# With config/call-records on, one line while a call held since the date it names
+# has no card (bin/fm-captain-ask.sh `missing --new`). It stands outside the
+# status snapshot, so a home with no worker gets it too, and it is never news:
+# it repeats on every drain until the call has a card, a skip or a later date.
+# Bounded; a list that cannot be read prints nothing and changes no exit status.
+print_calls_without_card_section() {
+  local file="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/call-records" since listed count ids line
+  [ -f "$file" ] || return 0
+  since=$(sed -n '1p' "$file" 2>/dev/null | tr -d '[:space:]') || return 0
+  case "$since" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+    *) printf 'CALLS WITHOUT A CARD: not checked, config/call-records must hold a YYYY-MM-DD start date.\n' || true; return 0 ;;
+  esac
+  listed=$(fm_run_timed 20 env -u FM_TASK_ID -u FM_TASK_INBOX FM_HOME="$FM_HOME" \
+    "$SCRIPT_DIR/fm-captain-ask.sh" missing --new 2>/dev/null) || return 0
+  [ -n "$listed" ] || return 0
+  count=$(printf '%s\n' "$listed" | wc -l | tr -d ' ')
+  ids=$(printf '%s\n' "$listed" | head -n 3 | cut -f1 | tr '\n' ',')
+  ids=${ids%,}
+  ids=${ids//,/, }
+  [ "$count" -le 3 ] || ids="$ids and $((count - 3)) more"
+  line="CALLS WITHOUT A CARD: $count held ($ids). List them with bin/fm-captain-ask.sh missing --new"
+  fm_cap_line_var "$line" 299
+  printf '%s\n' "$FM_LINE_CAP_LINE" || true
+}
+
 # Print CAPTAIN-DRIVEN CREWS: every crew whose task record carries the
 # captain-driven mark (bin/fm-driver.sh), with the rule for handling them. It
 # prints on every drain, because the actor that handles a notice reads the rule
@@ -1073,6 +1099,7 @@ print_status_presentation() {  # [<deduped-raw-rows>]
     fi
   fi
   if [ "$rc" -eq 0 ] && [ -n "$snapshot" ]; then print_status_sections "$snapshot" "$fully_presented" || rc=1; fi
+  print_calls_without_card_section
   fm_lock_release "$lock"
   return "$rc"
 }

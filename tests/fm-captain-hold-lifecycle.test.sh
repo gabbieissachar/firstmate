@@ -1149,6 +1149,52 @@ EOF
 # The recorded-answer guard survives an out-of-band close: a bare tasks-axi done
 # fails verify until answer records the captain's word, and an ordinary finished
 # task can never be dressed up as an answered captain call.
+# Run the card command a hold printed, with its blanks filled in.
+run_card_hint() {  # <home> <hint-stderr-file>
+  local home=$1 command
+  command=$(grep -F ' open --title ' "$2") || return 1
+  command=${command//'<the question>'/Which store}
+  command=${command//'<choice>'/left}
+  command=${command//'<start choice>'/start}
+  command=${command//'<another choice>'/right}
+  command=${command//'<at most 64 characters>'/Pick a store}
+  command=${command//'<why now, at most 80>'/it blocks the import}
+  PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" \
+    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" \
+    bash -c "$command"
+}
+
+test_a_held_call_without_a_card_is_announced_with_its_command() {
+  local home out
+  home=$(make_home card-hint)
+  out=$(run_captain "$home" hold sample-quiet-call --title "Quiet" --reason "pick one" --repo sample 2>"$home/err") \
+    || fail "hold failed: $(cat "$home/err")"
+  assert_equals sample-quiet-call "$out" "stdout stays the task id"
+  [ ! -s "$home/err" ] || fail "without config/call-records a hold says nothing extra: $(cat "$home/err")"
+
+  printf '2026-01-01\n' > "$home/config/call-records"
+  out=$(run_captain "$home" hold sample-card-call --title "Pick (a) store's name" --reason "pick one" --repo sample 2>"$home/err") \
+    || fail "hold failed: $(cat "$home/err")"
+  assert_equals sample-card-call "$out" "the hint does not change stdout"
+  assert_contains "$(cat "$home/err")" "is held, but no card shows it yet" "the missing card is announced"
+  assert_contains "$(cat "$home/err")" "skip sample-card-call --reason" "with the way to leave it without one"
+  run_card_hint "$home" "$home/err" >/dev/null || fail "the printed command does not work: $(cat "$home/err")"
+  out=$(printf 'A1=left\n' | PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" FM_HOME="$home" \
+    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" FM_CONFIG_OVERRIDE="$home/config" \
+    "$ROOT/bin/fm-captain-ask.sh" answered 2>&1) || fail "answering the card failed: $out"
+  assert_contains "$out" "gate sample-card-call: closed" "the card the command wrote closes the call"
+
+  tasks_in "$home" add sample-work-call "Build the importer" --kind ship --repo sample >/dev/null || fail "add failed"
+  run_captain "$home" hold sample-work-call --reason "start or not" >/dev/null 2>"$home/err" || fail "hold failed"
+  assert_contains "$(cat "$home/err")" "sample-work-call:release" "a piece of work gates as a release"
+  run_card_hint "$home" "$home/err" >/dev/null || fail "the printed work command does not work: $(cat "$home/err")"
+
+  out=$(run_captain "$home" hold sample-later-call --title "Later" --reason "after launch" --repo sample \
+    --until 2099-01-01 2>"$home/err") || fail "hold failed"
+  [ ! -s "$home/err" ] || fail "a call put off to a later day needs no card yet: $(cat "$home/err")"
+  pass "a held call that no card shows is announced with a command that works as printed"
+}
+
 test_out_of_band_close_is_recordable() {
   local home id show
   home=$(make_home out-of-band)
@@ -2804,6 +2850,7 @@ test_release_rechecks_away_after_waiting_on_task_lock
 test_hold_stamp_precedes_hold_visibility
 test_interrupted_answer_preserves_hold_age
 test_deferral_leaves_captains_call_until_due
+test_a_held_call_without_a_card_is_announced_with_its_command
 test_out_of_band_close_is_recordable
 test_visual_review_uses_shared_completion_owner
 test_none_inventory_and_resolved_prose_do_not_create_holds

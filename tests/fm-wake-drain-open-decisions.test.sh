@@ -233,8 +233,51 @@ test_help_prints_usage_and_touches_nothing() {
   pass "drain --help and -h print the usage block with exit 0 and leave the state directory untouched"
 }
 
+test_held_calls_without_a_card_show_with_no_status_file() {
+  local dir state config out
+  command -v tasks-axi >/dev/null 2>&1 || { echo "skip: tasks-axi not found"; return 0; }
+  dir=$(make_case no-card)
+  state="$dir/state"
+  config="$dir/config"
+  out="$dir/drain.out"
+  mkdir -p "$dir/data" "$config"
+  fm_test_tasks_toml "$dir/.tasks.toml"
+  printf '## In flight\n\n## Queued\n\n## Done\n' > "$dir/data/backlog.md"
+  for id in call-a call-b call-c call-d; do
+    FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$config" \
+      "$ROOT/bin/fm-captain-hold.sh" hold "$id" --title "Call $id" --reason "pick one" --repo sample >/dev/null \
+      || fail "could not hold $id"
+  done
+
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$config" \
+    "$DRAIN" > "$out" 2>/dev/null || fail "drain failed with no config/call-records"
+  if grep -F 'CALLS WITHOUT A CARD' "$out" >/dev/null; then
+    fail "the card line printed without config/call-records: $(cat "$out")"
+  fi
+
+  printf '2026-01-01\n' > "$config/call-records"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$config" \
+    "$DRAIN" > "$out" 2>/dev/null || fail "drain failed with held calls"
+  assert_equals "CALLS WITHOUT A CARD: 4 held (call-a, call-b, call-c and 1 more). List them with bin/fm-captain-ask.sh missing --new" \
+    "$(grep -F 'CALLS WITHOUT A CARD' "$out")" "a home with no status file still lists held calls without a card"
+
+  printf 'soon\n' > "$config/call-records"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$config" \
+    "$DRAIN" > "$out" 2>/dev/null || fail "drain failed on a bad call-records file"
+  grep -F 'must hold a YYYY-MM-DD start date' "$out" >/dev/null || fail "a bad start date is not reported: $(cat "$out")"
+
+  printf '2099-01-01\n' > "$config/call-records"
+  FM_HOME="$dir" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$dir/data" FM_CONFIG_OVERRIDE="$config" \
+    "$DRAIN" > "$out" 2>/dev/null || fail "drain failed with a later start date"
+  if grep -F 'CALLS WITHOUT A CARD' "$out" >/dev/null; then
+    fail "calls held before the start date printed: $(cat "$out")"
+  fi
+  pass "held calls without a card show in one line, also with no status file, and only since the start date"
+}
+
 test_buried_decision_still_surfaces
 test_help_prints_usage_and_touches_nothing
+test_held_calls_without_a_card_show_with_no_status_file
 test_over_long_decision_note_is_capped_with_a_marker
 test_explicit_resolution_closes_it
 test_later_unrelated_terminal_line_does_not_close_it

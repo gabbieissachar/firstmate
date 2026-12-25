@@ -33,6 +33,7 @@
 #   fm-captain-hold.sh complete <origin-id> (--none | <task-id>...)
 #   fm-captain-hold.sh verify <origin-id>
 #   fm-captain-hold.sh open <task-id> [--identity] [--distinguish-absent]
+#   fm-captain-hold.sh resolution <task-id>
 #   fm-captain-hold.sh diverged
 #   fm-captain-hold.sh reconcile list
 #   fm-captain-hold.sh reconcile close <task-id> --evidence-file <path>
@@ -208,6 +209,10 @@
 # successive calls on one task id: re-holding released work starts a new
 # lifecycle without necessarily touching the task's status log, so a consumer
 # that bounds repeated work per call cannot use the task id alone.
+# `resolution` is read-only too: it prints the first line of the captain's words
+# in the newest resolution record on a task, and exits 1 when that record holds
+# none, so bin/fm-captain-ask.sh can tell its own interrupted close from a later
+# answer by someone else.
 # bin/fm-teardown.sh asks it before its automatic
 # backlog close and, on 0, returns the row to Queued with its deliverable
 # recorded instead (bin/fm-backlog-transition-lib.sh owns that transition), so
@@ -1281,6 +1286,40 @@ command_hold() {
     write_hold_origin "$id" "$(show_field "$show" body)" "$origin" || exit $?
   fi
   printf '%s\n' "$id"
+  # A call put off to a later day needs no card yet.
+  if [ -z "$until" ] || ! [[ "$until" > "${hold_set:0:10}" ]]; then
+    release_task_control_lock || true
+    print_card_hint "$id" || true
+  fi
+}
+
+shell_quote() {  # <text>
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# In a home with config/call-records, a held call that no card shows is announced
+# on stderr with the commands that fix it. Advisory: it never changes the exit
+# status, and any read that fails prints nothing.
+print_card_hint() {  # <task-id>
+  local id=$1 row ask key title prefix=''
+  [ -f "$CONFIG/call-records" ] || return 0
+  row=$(fm_run_timed 30 env -u FM_TASK_ID -u FM_TASK_INBOX FM_HOME="$FM_HOME" \
+    "$SCRIPT_DIR/fm-captain-ask.sh" missing --task "$id" --json 2>/dev/null) || return 0
+  [ "$(printf '%s' "$row" | jq 'length' 2>/dev/null)" = 1 ] || return 0
+  ask=$(shell_quote "$SCRIPT_DIR/fm-captain-ask.sh")
+  [ "$FM_HOME" = "$FM_ROOT" ] || prefix="FM_HOME=$(shell_quote "$FM_HOME") "
+  key=$(fm_run_timed 30 env -u FM_TASK_ID -u FM_TASK_INBOX FM_HOME="$FM_HOME" \
+    "$SCRIPT_DIR/fm-captain-ask.sh" free-keys 1 2>/dev/null) || return 0
+  title=$(shell_quote "$(printf '%s' "$row" | jq -r '.[0].title[0:120]')")
+  printf 'fm-captain-hold: %s is held, but no card shows it yet. Write the card, filling each <...>:\n' "$id" >&2
+  if [ "$(printf '%s' "$row" | jq -r '.[0].kind')" = captain ]; then
+    printf "  printf '%%s\\\\n' '%s | <the question> | <choice>* | <another choice>' | %s%s open --title %s --form decision --short '<at most 64 characters>' --why '<why now, at most 80>' --gate '%s=%s'\n" \
+      "$key" "$prefix" "$ask" "$title" "$key" "$id" >&2
+  else
+    printf "  printf '%%s\\\\n' '%s | <the question> | <start choice>* | <another choice>' | %s%s open --title %s --form work --short '<at most 64 characters>' --why '<why now, at most 80>' --gate '%s=%s:release' --go '%s=<start choice>'\n" \
+      "$key" "$prefix" "$ask" "$title" "$key" "$id" "$key" >&2
+  fi
+  printf 'Or leave it without a card:\n  %s%s skip %s --reason %s\n' "$prefix" "$ask" "$id" "'<why no card>'" >&2
 }
 
 # Record a resolution block beneath any leading active hold-set stamp,
@@ -2406,6 +2445,22 @@ EOF
 # exist holds nothing. Every read failure over a record that DOES exist is a 2,
 # printed to stderr, because a mechanical closer must never read "cannot tell"
 # as permission to close.
+command_resolution() {  # <task-id>
+  local id=${1:-} body rest
+  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+  validate_slug task-id "$id"
+  require_tasks_axi
+  task_show "$id" || exit 1
+  body=$(decode_shown_value "$(show_field "$TASK_SHOW_OUTPUT" body)") || exit 2
+  # Records are prepended, so the first one is the newest: its mode line, a
+  # blank line, its label and then the words.
+  rest=${body#*$'\nResolution mode: '}
+  [ "$rest" != "$body" ] || rest=${body#'Resolution mode: '}
+  [ "$rest" != "$body" ] || exit 1
+  [ "$(printf '%s\n' "$rest" | sed -n '3p')" = 'Captain decision:' ] || exit 1
+  printf '%s\n' "$rest" | sed -n '4p'
+}
+
 command_open() {  # <task-id> [--identity] [--distinguish-absent]
   local id='' identity=0 distinguish_absent=0 data state root file backend show shown_body
   while [ "$#" -gt 0 ]; do
@@ -2483,6 +2538,7 @@ case "${1:-}" in
   complete) shift; command_complete "$@" ;;
   verify) shift; command_verify "$@" ;;
   open) shift; command_open "$@" ;;
+  resolution) shift; command_resolution "$@" ;;
   diverged) shift; command_diverged "$@" ;;
   reconcile) shift; command_reconcile "$@" ;;
   pr-policy) shift; command_pr_policy "$@" ;;
