@@ -354,6 +354,7 @@ family_for_basename() {
     fm-watch-beacon-pulse.test.sh|fm-watch-replay-heal.test.sh|fm-watch-pause-cache.test.sh|\
     fm-watch-stale-repeat.test.sh|fm-watch-state-sweep.test.sh|fm-watch-pane-hash.test.sh|\
     fm-watch-triage-wedge-defer.test.sh|fm-watch-triage-busy.test.sh|fm-task-inbox.test.sh|\
+    fm-message-check.test.sh|\
     fm-watcher-lock.test.sh|fm-inactive-reconcile.test.sh|fm-watch-wedge-cap.test.sh|\
     fm-watch-wedge-cap-unconfigured-parity.test.sh|fm-progress-sweep.test.sh)
       printf '%s\n' watcher-wake-lock

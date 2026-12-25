@@ -13,7 +13,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Launching a primary session or using a built-in skill | [Requirements](#requirements) and [built-in skills](#built-in-skills) |
 | Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), [startup memory budget](#startup-memory-budget-configstartup-memory-budget), and [stow guard](#stow-guard-configstow-guard) |
 | Crews the captain works with directly | [Captain-driven crews](#captain-driven-crews-driver-in-the-task-record) |
-| Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [review-only posture](#review-only-posture-configreview-only), [parked-wait wake gate](#parked-wait-wake-gate-configparked-wake-gate-off), [Codex native Stop park](#codex-native-stop-park-configcodex-stop-park), [away standing-order dispatch](#away-standing-order-dispatch-configaway-standing-dispatch), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), [freshness gate](#freshness-gate-configfm-ask-freshness), and [Calm preference](#calm-preference-configcalm) |
+| Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [review-only posture](#review-only-posture-configreview-only), [parked-wait wake gate](#parked-wait-wake-gate-configparked-wake-gate-off), [Codex native Stop park](#codex-native-stop-park-configcodex-stop-park), [away standing-order dispatch](#away-standing-order-dispatch-configaway-standing-dispatch), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), [freshness gate](#freshness-gate-configfm-ask-freshness), [message check](#message-check-over-every-home), and [Calm preference](#calm-preference-configcalm) |
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) and [context rollover](#context-rollover-configrollover-live-configrollover-crew-live-configrollover-off-configrollover) |
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
 | Replies on GitHub issues the home opened | Enable [`config/contribution-issue-replies`](#issue-replies-configcontribution-issue-replies) only if you accept the prompt injection risk of letting anyone, including untrusted non-maintainers, wake the agent with a reply. |
@@ -1007,6 +1007,17 @@ The result must be a shorter prefix of the generated doorbell that includes at l
 Firstmate presses Enter without typing another copy only when the input matches the doorbell and the busy check allows recovery.
 It retries Enter once only if a fresh read still matches the generated doorbell.
 The [portable steering-inbox regression](../tests/fm-task-inbox.test.sh) exercises recovery and draft preservation with stubbed Herdr captures.
+
+## Message check over every home
+
+`bin/fm-message-check.sh` is one check that runs outside every home.
+It rings a receiver whose own loop will not, tells the sender of a peer request that is still unread after an hour, and writes the list of stuck messages that Conn reads.
+It is off until the owner installs it, and `install` works on macOS only, where launchd runs it every 5 minutes.
+Run `bin/fm-message-check.sh install` from the checkout that should run the job, or `install --print` to see the job and change nothing.
+`touch ~/.config/firstmate/message-check.off` stops it at its next pass, and `bin/fm-message-check.sh uninstall` removes the job.
+`bin/fm-message-check.sh status` shows whether the job is loaded and when the last pass ran.
+A leader whose parent's record names a Herdr session it has left is reached only after it ran `bin/fm-primary-control.sh register` from its own tab.
+The [script header](../bin/fm-message-check.sh) owns who rings what, what is left alone, and the stuck-list format.
 
 ## Explicit PR follows (config/pr-follow)
 
