@@ -384,6 +384,21 @@ SH
   pass "fm_read_file_to captures a file exactly as cat did, in the wake library and the classifier alone"
 }
 
+test_file_read_of_a_large_file_is_prompt() {
+  local script="$TMP_ROOT/readlarge.sh" file="$TMP_ROOT/large.status"
+  awk 'BEGIN { for (i = 0; i < 5000; i++) printf "working [key=k%06d]: %058d\n", i, i }' > "$file"
+  cat > "$script" <<'SH'
+. "$1/bin/fm-wake-lib.sh"
+want=$(cat "$2")
+SECONDS=0
+fm_read_file_to got "$2" || printf 'large file read failed\n'
+[ "$SECONDS" -lt 10 ] || printf 'reading %s characters took %s seconds\n' "${#want}" "$SECONDS"
+[ "$got" = "$want" ] || printf 'large file read %s characters, cat read %s\n' "${#got}" "${#want}"
+SH
+  run_everywhere "large file read" "$script" "$file"
+  pass "fm_read_file_to reads a large status log promptly and completely"
+}
+
 test_file_read_of_a_vanished_file_survives_errexit() {
   local script="$TMP_ROOT/vanished.sh"
   # A lock file can vanish between two commands. Bash 5.2 ends an errexit shell
@@ -751,6 +766,7 @@ else
     test_classify_stat_helpers_read_the_kernel_name_once \
     test_status_identity_and_size_read_with_one_stat \
     test_file_read_helper_matches_cat_capture \
+    test_file_read_of_a_large_file_is_prompt \
     test_lock_owner_helpers_match_readlink \
     test_file_read_of_a_vanished_file_survives_errexit \
     test_lock_release_from_the_trap_of_a_failing_shell \

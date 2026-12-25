@@ -3443,15 +3443,6 @@ test_wedge_escalation_resets_when_pane_becomes_active() {
   pass "a pane becoming active again resets the consecutive wedge-escalation counter"
 }
 
-# --- held downtime-marker lock must not wedge a TERM'd watcher -------------
-# fm-watch-triage-r1 flake (serial-1 CI): the EXIT cleanup publishes the
-# downtime marker under .watcher-down.lock through an unbounded acquire, so a
-# single TERM could strand the watcher inside its own trap for as long as a
-# live foreign holder kept that lock - the observed watcher only died when a
-# second TERM short-circuited the trap. The bounded cleanup acquire preserves
-# the single-TERM stop; on timeout the publish is skipped and the singleton
-# stays behind as ordinary dead-pid evidence for the next arm to clear.
-
 # --- busy pane duration bound: a completed-turn age gate on top of busy -----
 # 2026-07 hibit-agent-focus-nonsteal-r1 incident: a busy pane (herdr "working"
 # and/or the harness's rendered busy footer) is unconditional, unbounded proof

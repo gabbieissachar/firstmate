@@ -112,7 +112,7 @@ fm_read_file_to() {  # <output-variable> <file>
   # The loop joins the pieces around any NUL bytes, as $(<file) drops them.
   { { while IFS= read -r -d '' _fm_rf_part; do _fm_rf_text+=$_fm_rf_part; done
       _fm_rf_text+=$_fm_rf_part; } < "$2"; } 2>/dev/null || { printf -v "$1" '%s' ''; return 1; }
-  while [ "${_fm_rf_text%$'\n'}" != "$_fm_rf_text" ]; do _fm_rf_text=${_fm_rf_text%$'\n'}; done
+  while [[ $_fm_rf_text == *$'\n' ]]; do _fm_rf_text=${_fm_rf_text%$'\n'}; done
   printf -v "$1" '%s' "$_fm_rf_text"
 }
 
