@@ -9,9 +9,15 @@ This page records how the pieces fit and where each early design choice can be c
 - **Record and events.**
   One immutable JSON file and one append-only events file per ask, under the writing home's `state/ask-records/`.
   Current state is derived at read time from the file, its events, newer records and, on request, the backlog; it is never stored.
+  The optional `card` object holds the words a surface shows for the call.
 - **Gate close.**
   A held task is one real gate, and the record owns the cards.
   `answered` closes a gate through the existing `bin/fm-captain-hold.sh answer` only when every card on it is answered, so the keyed intake of `fm-captain-hold.sh answers` is unchanged.
+  The kind of the row decides what an answer does, so an answer never marks unfinished work as done, and work starts from a card only on the choice marked as its go.
+  An answer that does not settle a gate is recorded and waits for the leader, who finishes it with `close`, and `bring-back` undoes a wrong close.
+- **Calls with no card.**
+  `missing` lists the held calls that no live card shows, and `skip` sets one aside until it is held anew.
+  A home with [`config/call-records`](configuration.md#call-records-configcall-records) is told about them when it holds a call and on every wake drain.
 - **Linkage.**
   `open` and `answered` end with a self-describing last line (`ASK_RECORD v1 ...`, `ASK_ANSWERED v1 ...`) carrying the record id and sha, so a reader links a record to its exchange by content and never by time.
 - **Wake marker.**
@@ -27,7 +33,7 @@ This page records how the pieces fit and where each early design choice can be c
 
 ## Delivery to leaders
 
-Leaders get the rule through the `captain-asks` skill and a short pointer that firstmate applies to the shared captain preferences, not through full text in an always-loaded file, because the startup memory budget has no room for it.
+Leaders get the rule through the `captain-asks` skill, whose description loads it before cards are sent, after a call is held and when a keyed reply arrives, not through full text in an always-loaded file, because the startup memory budget has no room for it.
 A file change reaches a running leader only at its next session start, so firstmate also sends each live leader a one-line steer.
 
 ## Early choices and where to change them
@@ -37,9 +43,9 @@ Each lives in one place.
 
 | Choice | Where it lives |
 | --- | --- |
-| The record owns the cards and a gate closes once all its cards are answered | `cmd_answered` in `bin/fm-captain-ask.sh` |
+| The record owns the cards and a gate closes once all its cards are answered | `cmd_answered` in `bin/fm-captain-ask.sh` and the `gate` mode of `bin/fm-captain-ask.jq` |
 | The leader's `answered` call closes a record, with no prompt hook | the skill and `cmd_answered`; a hook would call the same command |
-| Skill plus pointer instead of full text in an always-loaded file | the `captain-asks` skill |
+| A skill instead of full text in an always-loaded file | the `captain-asks` skill |
 | The wake marker ships with the first slice | `print_ack_marker` and `drain_verdict_begin` in `bin/fm-wake-drain.sh` |
 | Only leaders and captain-driven workers write records | the role check in `cmd_open` |
 | The Firstmate half ships before the reader | not a code choice |
@@ -47,4 +53,6 @@ Each lives in one place.
 ## Verification
 
 `tests/fm-captain-ask.test.sh` covers a two-card gate, a partial reply, `later`, tampering, a key collision, a key that matches no open card, a gate that is not an open captain call, the worker rule, the derived states and `list --all-homes`.
+It also covers the `card` object, duplicate rows, the go choice, `--choices-only`, `close`, `bring-back`, `missing`, `skip` and `free-keys`.
+`tests/fm-captain-hold-lifecycle.test.sh` runs the card command that `hold` prints, and `tests/fm-wake-drain-open-decisions.test.sh` covers the drain's line for calls with no card.
 `tests/fm-wake-drain-ack-marker.test.sh` covers the marker verdicts for the main and branch actors.

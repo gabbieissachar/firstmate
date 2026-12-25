@@ -1,7 +1,7 @@
 ---
 name: captain-asks
 description: >-
-  Load before sending the captain keyed decision cards (Z1, Z2: one capital letter plus one or two digits) and when the captain's keyed reply arrives.
+  Load before sending the captain keyed decision cards (Z1, Z2: one capital letter plus one or two digits), after holding a call for the captain, and when the captain's keyed reply arrives.
 user-invocable: false
 metadata:
   internal: true
@@ -19,18 +19,29 @@ It is additive: write the prose cards exactly as before, including the `Reply wi
 1. Hold the task each card gates with `bin/fm-captain-hold.sh hold`, one held task per real gate; several cards may gate one task (`captain-hold-lifecycle` owns that rule).
 2. Use a fresh letter for each group of cards, so a key never means two things at once.
 3. Write the cards on stdin, one per line, as `KEY | question | choice* | choice -- note`, where a trailing `*` marks the recommended choice, and run `bin/fm-captain-ask.sh open --title <text>` once for the whole ask, with one `--gate KEY=<task>` for each gated card.
-   A gate may end `:release` when the answer frees held work instead of closing a question.
+   `open` works out from the row whether an answer closes a question or releases a piece of work, and `--also KEY=<task>` names a second row that asks the same thing.
    A card with no `--gate` is a chat-only ask: it has no backlog check and expires after 14 days.
-4. Write the prose cards, and end the reply with `ask: <id>` copied from the command's last line.
-5. Run the command bare: no `>/dev/null`, and no filter that drops the last line, because the reader finds the link in that line.
+4. Give the card its display words with `--short`, `--why` and, when they help, `--fact` and `--proof`.
+   Such a card that gates a piece of work needs `--go KEY=<choice>`, the one choice that starts it.
+5. Write the prose cards, and end the reply with `ask: <id>` copied from the command's last line.
+6. Run the command bare: no `>/dev/null`, and no filter that drops the last line, because the reader finds the link in that line.
+
+## After you hold a call for the captain
+
+A held call that no card shows is one the captain may not see.
+`bin/fm-captain-ask.sh missing` lists those calls and `free-keys <n>` offers unused keys.
+Write the card as above, or record why it needs none with `skip <task> --reason <text>`.
 
 ## When the keyed reply arrives
 
 1. Run `bin/fm-captain-ask.sh answered` with the captain's reply on stdin, bare, as above.
 2. Never map keys to tasks by hand: the card-to-gate map you declared at `open` is data you wrote, and `answered` executes it.
-   A gate closes through the existing `bin/fm-captain-hold.sh answer` only when every card on it is answered.
+   A gate closes through the existing `bin/fm-captain-hold.sh answer` only when every card on it is answered and none waits for you.
 3. `Z3=later` answers the card and leaves its gate held: re-hold that task with `bin/fm-captain-hold.sh hold <task> --reason <reason> --until <date>`.
-4. A reply that answers an earlier ask under the same key goes to the record that is still open; name the record with `answered <ask-id>` when two are open.
+4. When `answered` says a gate is waiting on you, act on the captain's words and then finish it with `close <ask-id> --gate <task>`.
+   For a piece of work add `--go` only when the captain took the go choice, and `--no-start` otherwise.
+5. Undo a wrong close with `bring-back <ask-id> --gate <task>`.
+6. A reply that answers an earlier ask under the same key goes to the record that is still open; name the record with `answered <ask-id>` when two are open.
 
 ## Act on the two exit conditions
 
