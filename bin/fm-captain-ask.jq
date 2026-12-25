@@ -505,15 +505,17 @@ def answers_mode($family):
   (reduce $family[] as $id ({}; .[$id] = true)) as $in
   | [.[] | . as $v
      | select(any(($v.cards[]?.gate | select(. != null) | .task, (.also[]?.task)),
-                  ($v.card.covers[]?), ($v.origin.task // empty), ($v.writer.task_id // empty);
+                  ($v.card | objects | .covers[]?), ($v.origin.task // empty), ($v.writer.task_id // empty);
                   $in[.] == true))
      | ($v.closed_tasks // []) as $closed
      | ([$v.brought_back[]?.task]) as $back
      | $v.cards[]? | select(.value != null and .value != "later" and .copied != true)
      | select(.gate == null or (.gate.task as $t | any($back[]; . == $t) | not))
      | {ask: $v.id, key: .key, at: .answered_at, question: .question, value: .value, note: .note,
-        form: ($v.card.form // null),
-        closed: (.gate != null and (.gate.task as $t | any($closed[]; . == $t)))}]
+        form: (($v.card | objects | .form | strings) // null),
+        closed: (.gate != null and (.gate.task as $t | any($closed[]; . == $t))),
+        tasks: [.gate | select(. != null) | .task, (.also[]?.task)],
+        work: (.gate != null and (.gate.mode == "release" or any(.gate.also[]?; .mode == "release")))}]
   | sort_by(.at) | reverse;
 
 def before_lines:
@@ -536,13 +538,18 @@ def earlier_mode($since; $again):
   | if $bare then {error: "--again \($bare) needs a reason of 1 to 160 characters"}
     elif $bad then {error: $bad}
     else
+      # "Start this work?" is asked of many tasks, so an answer on a piece of
+      # work stops only a question on that same task. On a related task it is
+      # hinted like any other earlier answer.
       [select($card.form != "settled") | $cards[] | . as $c | ($c.question | plain) as $q
+       | [$c.gate | select(. != null) | .task, (.also[]?.task)] as $mine
        | ([$answers[] | select(.form != "settled" and .closed and (.at // "") >= $since
-                               and (.question | plain) == $q)] | .[0]) as $m
+                               and (.question | plain) == $q
+                               and ((.work | not) or any(.tasks[]; . as $t | any($mine[]; . == $t))))] | .[0]) as $m
        | select($m != null) | {key: $c.key, match: $m}] as $asked
       | ([$asked[] | select(.key as $k | any($again[]; .key == $k) | not)] | .[0]) as $refused
       | if $refused
-        then {error: "\($refused.key) was answered on \($refused.match.at[0:10]): \($refused.match.value). An answered question is not asked again; --again \($refused.key)=<reason> asks it anyway"}
+        then {error: "\($refused.key) was answered on \($refused.match.at[0:10]) (\($refused.match.ask) \($refused.match.key), task \($refused.match.tasks[0])): \($refused.match.value). An answered question is not asked again; --again \($refused.key)=<reason> asks it anyway"}
         else
           ([$named[] | . as $n
             | ([$asked[] | select(.match.ask == $n.ask and .match.key == $n.key) | .key] | .[0]) as $k
@@ -664,7 +671,7 @@ def card_view($r; $events; $said; $revised; $dropped; $now; $gates):
       matchable: ($state == "open" or ($state == "answered" and $c.gate != null and ($done | not)))
     }
   # Code wrote these choices, so a typed reply may spell them in any case.
-  + (if kinds[$r.card.form // ""].fixed != null then {spelled: true} else {} end);
+  + (if kinds[($r.card | objects | .form | strings) // ""].fixed != null then {spelled: true} else {} end);
 
 def record_state($cards):
   ($cards | map(select(.state == "open")) | length) as $open
@@ -732,7 +739,7 @@ def gate_mode($task; $rows; $choices_only):
      | map(. + {now: (if $kind[.task] then mode_for($kind[.task]) else .mode end)})) as $tasks
   | [$tasks[] | select(reworded($rows)) | .task] as $reworded
   | [$cards[] | select(.chosen == null) | .key] as $unlisted
-  | (kinds[.card.form // ""].fixed != null) as $fixed
+  | (kinds[(.card | objects | .form | strings) // ""].fixed != null) as $fixed
   | [$cards[] | select(any(.options[]?; .go == true)) | .key] as $go
   | [$cards[] | select(any(.options[]?; .go == true) and .chosen.go != true) | .key] as $go_missed
   | [$cards[] | select(.note != null) | .key] as $noted

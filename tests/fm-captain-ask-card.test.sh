@@ -404,6 +404,12 @@ test_an_answered_question_is_not_asked_again_without_a_reason() {
   assert_contains "$out" "Their words: the left one is slow" "and the note"
   assert_not_contains "$out" "no card store-old" "a row outside the family is not"
   assert_contains "$(ask "$home" before store-old)" "no card store-old: Keep the old one." "an answer without a card is shown"
+  hold "$home" store-new
+  printf 'Not yet.\n' > "$home/words.txt"
+  env_of "$home" "$ROOT/bin/fm-captain-hold.sh" answer store-new --decision-file "$home/words.txt" --release >/dev/null \
+    || fail "release failed"
+  hold "$home" store-new "ask again"
+  assert_not_contains "$(ask "$home" before store-new)" "no card store-new" "a call that is held again is not read"
   assert_equals right "$(ask "$home" before store --json | jq -r '.answers[0].value')" "as JSON too"
   assert_equals "" "$(ask "$home" before other)" "other work has none"
 
@@ -434,6 +440,45 @@ test_an_answered_question_is_not_asked_again_without_a_reason() {
     ".earlier = [{ask: \"$id\", key: \"Z9\", fit: \"keeps\", words: \"w\"}]") && fail "an answer that is not there is refused"
   assert_contains "$out" "has no recorded answer" "and says so"
   pass "before and open: an earlier answer is shown, filled in, and not asked again without a reason"
+}
+
+test_a_yes_on_one_piece_of_work_answers_no_other() {
+  local home out id
+  home=$(make_home parts)
+  hold_work "$home" imp-part1
+  hold_work "$home" imp-part2
+  env_of "$home" "$ROOT/bin/fm-captain-hold.sh" hold imp-part2 --reason "start it after imp-part1 or not" >/dev/null \
+    || fail "hold failed"
+  out=$(printf 'P1 | Start this work? | start* | no\n' \
+    | work_open "$home" --title "Part one" --short s --gate P1=imp-part1 --go P1=start 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+  printf 'P1=start\n' | ask "$home" answered >/dev/null 2>&1 || fail "answered failed"
+  out=$(printf 'P2 | Start this work? | start* | no\n' \
+    | work_open "$home" --title "Part two" --short s --gate P2=imp-part2 --go P2=start 2>&1) \
+    || fail "the sibling's question is asked: $out"
+  assert_contains "$out" "also answered on this work: $id P1" "and the leader is told of the sibling's answer"
+  assert_not_contains "$(ask "$home" show "$(id_of "$out")" --card)" "Your earlier answer" \
+    "the card shows no answer that was never given for this work"
+  pass "before and open: an answer on one piece of work does not stop the question for another"
+}
+
+test_a_record_with_a_card_of_the_wrong_shape_stops_no_command() {
+  local home out id shape n=0
+  for shape in '.card = "text"' '.card = ["a"]' '.card.form = 5' '.card.form = ["a"]'; do
+    n=$((n + 1))
+    home=$(make_home "shape$n")
+    hold "$home" store-two
+    out=$(open_store "$home" A1 store-two "Which store do we keep?" .) || fail "open failed: $out"
+    id=$(id_of "$out")
+    jq -c "$shape" "$(record_of "$home" "$id")" > "$home/bad.json" || fail "jq failed"
+    cp "$home/bad.json" "$(record_of "$home" "$id")"
+    ask "$home" list >/dev/null 2>"$home/err" || fail "list failed on $shape: $(cat "$home/err")"
+    assert_not_contains "$(cat "$home/err")" "jq: error" "list reads $shape"
+    ask "$home" missing >/dev/null 2>"$home/err" || fail "missing failed on $shape: $(cat "$home/err")"
+    ask "$home" before store-two >/dev/null 2>"$home/err" || fail "before failed on $shape: $(cat "$home/err")"
+    printf 'A1=left\n' | ask "$home" answered >/dev/null 2>"$home/err" || fail "answered failed on $shape: $(cat "$home/err")"
+  done
+  pass "list, missing, before and answered: a card of the wrong shape stops none"
 }
 
 test_what_counts_as_answered() {
@@ -474,6 +519,7 @@ test_what_counts_as_answered() {
     | work_open "$home" --title "Again" --short s --gate S2=importer --go S2=start 2>&1) \
     && fail "a no is an answer"
   assert_contains "$out" "S2 was answered on" "and is not asked again without a reason"
+  assert_contains "$out" "$id S1, task importer" "naming the card and the task"
 
   # The same words in another script.
   out=$(open_store "$home" V1 shop "$(printf '\304\220\303\263ng c\341\273\255a h\303\240ng?')" .) || fail "open failed: $out"
@@ -545,4 +591,6 @@ fm_test_run \
   test_pictures_are_kept_beside_the_record \
   test_a_card_record_may_be_twice_as_large \
   test_an_answered_question_is_not_asked_again_without_a_reason \
+  test_a_yes_on_one_piece_of_work_answers_no_other \
+  test_a_record_with_a_card_of_the_wrong_shape_stops_no_command \
   test_the_card_reads_as_text_before_it_exists
