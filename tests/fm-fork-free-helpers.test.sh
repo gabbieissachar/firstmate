@@ -384,6 +384,24 @@ SH
   pass "fm_read_file_to captures a file exactly as cat did, in the wake library and the classifier alone"
 }
 
+# A lock file can vanish between two lines of a `set -e` script: the reader has
+# to answer 1 then, not end the shell (bash 5.2 ends it on $(<missing)).
+test_file_read_helper_survives_a_missing_file_under_set_e() {
+  local script="$TMP_ROOT/readfile-set-e.sh"
+  cat > "$script" <<'SH'
+set -e
+. "$1/bin/fm-wake-lib.sh"
+text=stale
+fm_read_file_to text "$1/no/such/file" || printf 'missing rc=%s text=[%s]\n' "$?" "$text"
+printf 'alive\n'
+SH
+  out=$(FM_STATE_OVERRIDE="$TMP_ROOT/readfile-set-e-state" bash "$script" "$ROOT") \
+    || fail "a missing file ended the shell"
+  assert_equals 'missing rc=1 text=[]
+alive' "$out" "the reader answers 1 and the script goes on"
+  pass "fm_read_file_to answers 1 for a missing file under set -e"
+}
+
 test_lock_owner_helpers_match_readlink() {
   local script="$TMP_ROOT/lockowner.sh" shim="$TMP_ROOT/readlink-shim" log="$TMP_ROOT/readlink.log" dir="$TMP_ROOT/lockowner"
   mkdir -p "$shim" "$dir"
@@ -719,6 +737,7 @@ else
     test_classify_stat_helpers_read_the_kernel_name_once \
     test_status_identity_and_size_read_with_one_stat \
     test_file_read_helper_matches_cat_capture \
+    test_file_read_helper_survives_a_missing_file_under_set_e \
     test_lock_owner_helpers_match_readlink \
     test_backlog_path_helpers_match_perl_and_byte_validator \
     test_status_span_and_latest_line_match_the_perl_readers \

@@ -4450,9 +4450,9 @@ teardown_report_unread() {
   local out last
   [ -d "$STATE/$ID.inbox" ] || return 0
   # shellcheck disable=SC2016 # the child shell expands its own arguments
-  out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$BASH" -c \
-    '. "$1/fm-message-tell-lib.sh" && fm_message_report_unread "$2" "$3" "$4" "$5"' \
-    fm-teardown-unread "$SCRIPT_DIR" "$STATE" "$ID" "$DATA" "$FM_HOME") || true
+  out=$(export FM_HOME FM_STATE_OVERRIDE="$STATE"
+    "$BASH" -c '. "$1/fm-message-tell-lib.sh" && fm_message_report_unread "$2" "$3" "$4" "$5"' \
+      fm-teardown-unread "$SCRIPT_DIR" "$STATE" "$ID" "$DATA" "$FM_HOME") || true
   [ -n "$out" ] || return 0
   last=${out##*$'\n'}
   case "$last" in

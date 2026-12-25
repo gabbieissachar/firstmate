@@ -686,8 +686,8 @@ test_a_leader_is_told_whether_an_answer_is_needed() {
 Answer needed: bin/fm-inbox.sh reply <this note's id> -- \"<text>\", before you acknowledge it." \
     "$(body_of "$note")" "the last line names the command that records the reply"
   ledger="$ROOT_HOME/state/fm-ask/need-1.meta"
-  assert_grep '^needs_answer=yes$' "$ledger" "the ledger records that an answer is needed"
-  assert_grep '^sent_at=20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:]*Z$' "$ledger" "and when it was sent"
+  grep -qx 'needs_answer=yes' "$ledger" || fail "the ledger records that an answer is needed"
+  grep -q '^sent_at=20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:]*Z$' "$ledger" || fail "and when it was sent"
   status=$(boss_ask status need-1 --json 2>/dev/null)
   assert_equals yes "$(printf '%s' "$status" | json_get needs_answer)" "status carries it"
 
@@ -699,7 +699,7 @@ No answer needed." "$(body_of "$(only_note "$A_HOME")")" "a notice says that no 
   setup_fleet
   boss_ask leader-a --request-id need-3 -- 'as before' >/dev/null 2>&1 || fail "saved"
   assert_equals 'as before' "$(body_of "$(only_note "$A_HOME")")" "with neither option the text is untouched"
-  assert_grep '^needs_answer=$' "$ROOT_HOME/state/fm-ask/need-3.meta" "and nothing is marked"
+  grep -qx 'needs_answer=' "$ROOT_HOME/state/fm-ask/need-3.meta" || fail "and nothing is marked"
   status=$(boss_ask status need-3 --json 2>/dev/null)
   assert_equals None "$(printf '%s' "$status" | json_get needs_answer)" "status says so"
 
@@ -772,7 +772,7 @@ test_wait_for_an_answer_ignores_a_bare_acknowledgement() {
   out=$(boss_ask leader-a --request-id wait-3 --wait 1 -- 'colour?' 2>/dev/null) || rc=$?
   expect_code 3 "$rc" "sending with --wait waits for the answer"
   assert_contains "$out" 'timeout wait-3 state=' "and times out naming the state"
-  assert_grep '^needs_answer=yes$' "$ROOT_HOME/state/fm-ask/wait-3.meta" "--wait alone means an answer is needed"
+  grep -qx 'needs_answer=yes' "$ROOT_HOME/state/fm-ask/wait-3.meta" || fail "--wait alone means an answer is needed"
   assert_contains "$(body_of "$(grep -l 'colour' "$A_HOME/state/inbox"/*.note)")" 'Answer needed:' "and the receiver is told"
   pass "waiting for an answer is not ended by a bare acknowledgement"
 }
@@ -858,6 +858,46 @@ test_answer_and_overdue_are_not_role_names() {
   pass "answer and overdue cannot be taken as names"
 }
 
+test_a_copy_reply_answers_a_worker_of_the_same_home() {
+  setup_fleet
+  local copy status
+  printf 'kind=ship\nwindow=none\n' > "$A_HOME/state/task-c.meta"
+  env -u CLAUDE_CODE_SESSION_ID FM_HOME="$A_HOME" FM_MAIN_HOME="$ROOT_HOME" FM_TASK_ID=task-a \
+    FM_TASK_INBOX="$A_HOME/state/task-a.inbox" "$ROOT_BIN/fm-ask.sh" fm-task-c --request-id same-1 --answer -- 'colour?' \
+    >/dev/null 2>&1 || fail "saved"
+  copy=$(basename "$(grep -l 'request same-1 sent to' "$A_HOME/state/inbox"/*.note | head -n 1)" .note)
+  # The leader answers its copy; the reply stays in this home.
+  FM_HOME="$A_HOME" FM_STATE_OVERRIDE="$A_HOME/state" "$ROOT_BIN/fm-inbox.sh" reply "$copy" 'blue' >/dev/null \
+    || fail "the leader replies"
+  status=$(env -u CLAUDE_CODE_SESSION_ID FM_HOME="$A_HOME" FM_MAIN_HOME="$ROOT_HOME" FM_TASK_ID=task-a \
+    FM_TASK_INBOX="$A_HOME/state/task-a.inbox" "$ROOT_BIN/fm-ask.sh" status same-1 --json 2>/dev/null)
+  assert_equals replied "$(printf '%s' "$status" | json_get outcome)" "the sender sees an answer"
+  assert_equals blue "$(printf '%s' "$status" | json_get reply)" "and reads it"
+  pass "a reply to the leader's copy answers a worker of the same home"
+}
+
+test_a_bare_acknowledgement_keeps_the_sender_waiting_for_its_answer() {
+  setup_fleet
+  local registry
+  registry="$FLEET_DIR/sessions"
+  mkdir -p "$registry"
+  printf 'schema=fm-session.v1\nname=docs-bot\npid=%s\nharness=claude\n' "$$" > "$registry/docs-bot.meta"
+  ses_ask() {
+    env -u FM_HOME -u FM_TASK_ID -u FM_TASK_INBOX FM_MAIN_HOME="$ROOT_HOME" FM_SESSIONS_DIR="$registry" \
+      CLAUDE_CODE_SESSION_ID=send-1 "$ROOT_BIN/fm-ask.sh" "$@"
+  }
+  ses_ask docs-bot --request-id keep-1 --answer -- 'colour?' >/dev/null 2>&1 || fail "saved"
+  mkdir -p "$registry/docs-bot.inbox/handled"
+  mv "$registry/docs-bot.inbox"/001.msg "$registry/docs-bot.inbox/handled/"
+  ses_ask status keep-1 >/dev/null 2>&1 || fail "status runs"
+  assert_present "$registry/.awaiting/send-1/keep-1" "the sender still waits for the answer"
+  mkdir -p "$registry/docs-bot.replies"
+  printf 'id=keep-1\n--\nblue\n' > "$registry/docs-bot.replies/keep-1"
+  ses_ask status keep-1 >/dev/null 2>&1 || fail "status runs"
+  assert_present "$registry/.awaiting/send-1/.done/keep-1" "seeing the answer ends the wait"
+  pass "a bare acknowledgement keeps the sender waiting for its answer"
+}
+
 fm_test_run \
   test_leader_presence_and_notice \
   test_leader_is_listening_only_when_something_would_start_its_turn \
@@ -885,4 +925,6 @@ fm_test_run \
   test_a_long_reply_keeps_its_lines_and_status_keeps_the_ledger \
   test_a_worker_answers_and_the_sender_reads_the_whole_answer \
   test_an_answer_reaches_a_worker_that_asked \
-  test_answer_and_overdue_are_not_role_names
+  test_answer_and_overdue_are_not_role_names \
+  test_a_copy_reply_answers_a_worker_of_the_same_home \
+  test_a_bare_acknowledgement_keeps_the_sender_waiting_for_its_answer

@@ -566,7 +566,8 @@ for row in (data.get("pending", []) + data.get("handled", [])):
         status_value=unread
       fi
       # The sender has now seen the outcome: its hooks need not announce it again.
-      if [ "$status_value" != unread ]; then
+      # A question's sender is still waiting after a bare acknowledgement.
+      if [ "$status_value" = replied ] || { [ "$status_value" != unread ] && [ "$(meta_value "$path" needs_answer)" != yes ]; }; then
         fm_session_awaiting_done "$state_dir" "$(fm_session_current_session_id)" "$id"
       fi
       if [ "$status_value" = unread ] && [ "$(ledger_state "$path" || true)" = saved ]; then
@@ -705,7 +706,8 @@ cmd_answer() {
     || die "the sender's home of request $id is not there; the answer was not saved"
   label=$(worker_sender_label "$task")
   note_json=$(printf 'Peer reply to request %s:\n%s' "$id" "$text" \
-    | FM_HOME="$reply_home" FM_STATE_OVERRIDE="$reply_home/state" "$SCRIPT_DIR/fm-inbox.sh" note \
+    | env -u FM_DATA_OVERRIDE -u FM_CONFIG_OVERRIDE -u FM_ROOT_OVERRIDE \
+      FM_HOME="$reply_home" FM_STATE_OVERRIDE="$reply_home/state" "$SCRIPT_DIR/fm-inbox.sh" note \
       --request-id "$(fm_message_id reply "$id")" --from-kind peer-reply --from-ref "$label" --json -) || note_rc=$?
   { IFS= read -r outcome && IFS= read -r note_id; } <<<"$(printf '%s' "$note_json" \
     | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r.get("outcome", "")); print(r.get("id", ""))' 2>/dev/null)"
@@ -725,18 +727,20 @@ cmd_answer() {
   printf 'answered %s\n' "$id"
 }
 
-# Tell the sender of an unanswered request and settle its ledger. A failed tell
-# is recorded and not tried again.
+# Tell the sender of an unanswered request and settle its ledger. A tell that
+# ran out of time is tried again on the next run; one with no way to reach the
+# sender is recorded and not tried again.
 overdue_tell() {  # <noanswer|gone> <ledger> <home>
-  local kind=$1 ledger=$2 home=$3 id text sender_home
+  local kind=$1 ledger=$2 home=$3 id text sender_home rc=0
   id=$(meta_value "$ledger" request_id)
   sender_home=$(meta_value "$ledger" sender_home)
   text=$(fm_message_notice_text "$kind" "$id" "$(meta_value "$ledger" target_role)" "$(meta_value "$ledger" sent_at)")
-  if fm_message_tell "$kind" "$id" "$(meta_value "$ledger" sender_kind)" "$(meta_value "$ledger" sender_ref)" \
-    "${sender_home:-$home}" "$(meta_value "$ledger" sender_task)" "$text"; then
-    settle_ledger "$ledger"
-    return 0
-  fi
+  fm_message_tell "$kind" "$id" "$(meta_value "$ledger" sender_kind)" "$(meta_value "$ledger" sender_ref)" \
+    "${sender_home:-$home}" "$(meta_value "$ledger" sender_task)" "$text" || rc=$?
+  case "$rc" in
+    0) settle_ledger "$ledger"; return 0 ;;
+    2) return 1 ;;
+  esac
   fm_session_meta_set "$ledger" tell_failed yes || true
   settle_ledger "$ledger"
   return 1
@@ -751,9 +755,21 @@ cmd_overdue() {
   [ "$#" -eq 2 ] && [ "$1" = --home ] || usage
   home=$(CDPATH='' cd -- "$2" 2>/dev/null && pwd -P) || die "no home at $2"
   while IFS= read -r ledger; do
-    [ -f "$ledger" ] && [ -z "$(meta_value "$ledger" closed_at)" ] || continue
+    [ -f "$ledger" ] || continue
     checked=$((checked + 1))
     state=$(ledger_state "$ledger" || true)
+    case "$state" in
+      saved|delivered|handled)
+        # Inbox record names are reused once an inbox is gone: the record has to
+        # be this request's, or the request went away with the old inbox.
+        case "$(meta_value "$ledger" target_kind)" in
+          child|session)
+            find_task_request "$(meta_value "$ledger" target_state)/$(meta_value "$ledger" target_task).inbox" \
+              "$(meta_value "$ledger" request_id)" >/dev/null || state=
+            ;;
+        esac
+        ;;
+    esac
     case "$state" in
       answered)
         settle_ledger "$ledger"
@@ -783,7 +799,11 @@ cmd_overdue() {
         ;;
       *) waiting=$((waiting + 1)) ;;
     esac
-  done < <(grep -l '^needs_answer=yes' "$home/state/fm-ask"/*.meta 2>/dev/null || true)
+  done < <(find "$home/state/fm-ask" -maxdepth 1 -type f -name '*.meta' -exec awk '
+    FNR == 1 { if (yes && !closed) print file; file = FILENAME; yes = 0; closed = 0 }
+    $0 == "needs_answer=yes" { yes = 1 }
+    /^closed_at=./ { closed = 1 }
+    END { if (yes && !closed) print file }' {} + 2>/dev/null)
   printf '{"schema":"fm-ask-overdue.v1","checked":%d,"waiting":%d,"answered":%d,"noanswer":%d,"gone":%d,"failed":%d}\n' \
     "$checked" "$waiting" "$answered" "$noanswer" "$gone" "$failed"
 }
@@ -857,6 +877,9 @@ send_request() {
     existing=$(meta_value "$path" outcome)
     # An older ledger may say delivered or queued for what is only recorded.
     case "$existing" in ''|delivered|queued) existing=recorded ;; esac
+    if [ -n "$needs_answer" ] && [ "$needs_answer" != "$(meta_value "$path" needs_answer)" ]; then
+      printf 'fm-ask: request %s was already sent; a repeat does not change whether it needs an answer\n' "$request_id" >&2
+    fi
     if [ "$wait_seconds" -ge 0 ]; then
       if [ "$json_mode" -eq 1 ]; then
         cmd_wait "$request_id" --timeout "$wait_seconds" --json

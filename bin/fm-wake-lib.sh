@@ -104,10 +104,19 @@ fi
 # pid, owner, and cursor files per cycle, and on a loaded host every cat exec
 # costs a tenth of a second or more while the redirect costs none.
 fm_read_file_to() {  # <output-variable> <file>
-  local _fm_rf_text
+  local _fm_rf_text='' _fm_rf_part='' _fm_rf_opened=''
   # cat refuses a directory; the redirect would read it as empty and succeed.
   [ ! -d "$2" ] || { printf -v "$1" '%s' ''; return 1; }
-  { _fm_rf_text=$(<"$2"); } 2>/dev/null || { printf -v "$1" '%s' ''; return 1; }
+  # Not $(<file): under set -e, bash 5.2 ends the whole shell when that file is
+  # gone, even behind ||, and a lock file can vanish between two lines.
+  # Read in NUL-ended parts, which drops NUL bytes as the capture did.
+  { {
+    while IFS= read -r -d '' _fm_rf_part; do _fm_rf_text=$_fm_rf_text$_fm_rf_part; done
+    _fm_rf_text=$_fm_rf_text$_fm_rf_part
+    _fm_rf_opened=1
+  } < "$2"; } 2>/dev/null || :
+  [ -n "$_fm_rf_opened" ] || { printf -v "$1" '%s' ''; return 1; }
+  while [ "${_fm_rf_text%$'\n'}" != "$_fm_rf_text" ]; do _fm_rf_text=${_fm_rf_text%$'\n'}; done
   printf -v "$1" '%s' "$_fm_rf_text"
 }
 

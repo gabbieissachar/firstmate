@@ -243,6 +243,94 @@ test_a_sender_that_cannot_be_reached_is_recorded() {
   pass "a sender that cannot be reached is recorded and not retried"
 }
 
+test_a_repeat_with_other_words_is_still_one_notice() {
+  setup_fleet
+  mkdir -p "$FM_SESSIONS_DIR"
+  printf 'schema=fm-session.v1\nname=docs-bot\n' > "$FM_SESSIONS_DIR/docs-bot.meta"
+  local kind
+  for kind in 'is closed' 'is open but not listening'; do
+    tell late words-1 child fm-task-a "$A_HOME" task-a "your request $kind" || fail "a worker is told"
+    tell late words-1 session docs-bot "$ROOT_HOME" - "your request $kind" || fail "a session is told"
+    tell late words-1 leader big-boss "$ROOT_HOME" - "your request $kind" || fail "a leader is told"
+  done
+  assert_equals 1 "$(records "$A_HOME/state/task-a.inbox")" "one record for the worker"
+  assert_equals 1 "$(records "$FM_SESSIONS_DIR/docs-bot.inbox")" "one record for the session"
+  assert_equals 1 "$(notes "$ROOT_HOME")" "one note for the leader"
+  assert_grep 'your request is closed' "$A_HOME/state/task-a.inbox/001.msg" "the first words stand"
+  pass "a repeat whose words changed leaves one notice"
+}
+
+test_a_held_lock_does_not_hang_the_caller() {
+  setup_fleet
+  local holder held="$FLEET/held" rc=0 start took ledger out note
+  # shellcheck disable=SC2016 # the holder expands its own arguments
+  FM_STATE_OVERRIDE="$ROOT_HOME/state" bash -c \
+    '. "$1/fm-wake-lib.sh" && fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" && : > "$2" && exec sleep 60' \
+    _ "$ROOT_BIN" "$held" >/dev/null 2>&1 &
+  holder=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$held" ] && break; sleep 1; done
+  [ -e "$held" ] || fail "the lock was not taken"
+  start=$(date +%s)
+  FM_MESSAGE_TELL_TIMEOUT=3 tell gone held-1 leader big-boss "$ROOT_HOME" - 'gone' || rc=$?
+  took=$(($(date +%s) - start))
+  expect_code 2 "$rc" "it says to try again"
+  [ "$took" -lt 20 ] || fail "the call waited $took seconds"
+
+  ask leader-a --request-id held-2 --answer -- 'colour?' >/dev/null 2>&1 || fail "saved"
+  note=$(basename "$(find "$A_HOME/state/inbox" -maxdepth 1 -name '*.note' -print -quit)" .note)
+  FM_HOME="$A_HOME" FM_STATE_OVERRIDE="$A_HOME/state" "$ROOT_BIN/fm-inbox.sh" drain --ack "$note" >/dev/null || fail "handled"
+  ledger="$ROOT_HOME/state/fm-ask/held-2.meta"
+  overdue "$ROOT_HOME" >/dev/null || fail "overdue runs"
+  age_handled "$ledger"
+  out=$(FM_MESSAGE_TELL_TIMEOUT=3 overdue "$ROOT_HOME") || fail "overdue runs"
+  assert_equals 1 "$(printf '%s' "$out" | json_get failed)" "the tell did not finish"
+  assert_no_grep 'closed_at=' "$ledger" "the request stays open"
+  assert_no_grep 'tell_failed=' "$ledger" "and is not given up"
+
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  out=$(overdue "$ROOT_HOME") || fail "overdue runs"
+  assert_equals 1 "$(printf '%s' "$out" | json_get noanswer)" "the next run tells"
+  assert_equals 1 "$(grep -l 'request held-2' "$ROOT_HOME"/state/inbox/*.note | wc -l | tr -d ' ')" "once"
+  pass "another home's held lock bounds the call, and it is tried again"
+}
+
+test_an_answer_counts_only_for_its_own_request() {
+  setup_fleet
+  local out
+  printf 'Peer reply to request a:b:\nyes\n' | FM_HOME="$ROOT_HOME" FM_STATE_OVERRIDE="$ROOT_HOME/state" \
+    "$ROOT_BIN/fm-inbox.sh" note - >/dev/null || fail "an answer to a:b"
+  printf 'Peer reply to request x-1: done' | FM_HOME="$ROOT_HOME" FM_STATE_OVERRIDE="$ROOT_HOME/state" \
+    "$ROOT_BIN/fm-inbox.sh" note - >/dev/null || fail "an answer to x-1"
+  find_reply() {
+    FM_STATE_OVERRIDE="$ROOT_HOME/state" \
+      bash -c '. "$1/fm-message-tell-lib.sh"; fm_message_find_reply "$2" "$3"' _ "$ROOT_BIN" "$ROOT_HOME" "$1"
+  }
+  find_reply a >/dev/null && fail "a is not answered by a reply to a:b"
+  find_reply x.1 >/dev/null && fail "x.1 is not answered by a reply to x-1"
+  out=$(find_reply a:b) || fail "a:b is answered"
+  assert_equals yes "$out" "and only its text is returned"
+  out=$(find_reply x-1) || fail "x-1 is answered"
+  assert_equals ' done' "$out" "a one-line answer reads as before"
+  pass "an answer counts only for the request whose whole id it names"
+}
+
+test_a_reused_record_name_is_not_taken_for_the_old_request() {
+  setup_fleet
+  local out ledger
+  ask fm-task-b --request-id old-1 --answer -- 'colour?' >/dev/null 2>&1 || fail "saved"
+  # The inbox goes with its worker, and a later worker of the same name gets 001.msg.
+  rm -rf "$B_HOME/state/task-b.inbox"
+  ask fm-task-b --request-id new-1 -- 'something else' >/dev/null 2>&1 || fail "saved"
+  mkdir -p "$B_HOME/state/task-b.inbox/handled"
+  mv "$B_HOME/state/task-b.inbox/001.msg" "$B_HOME/state/task-b.inbox/handled/"
+  ledger="$ROOT_HOME/state/fm-ask/old-1.meta"
+  out=$(overdue "$ROOT_HOME") || fail "overdue runs"
+  assert_equals 1 "$(printf '%s' "$out" | json_get gone)" "the old request is gone, not handled"
+  assert_no_grep 'handled_seen_at=' "$ledger" "nothing waits on the new record"
+  pass "a reused record name is not taken for the old request"
+}
+
 fm_test_run \
   test_a_leader_is_told_once_by_a_note \
   test_a_text_without_the_opening_gets_it \
@@ -256,4 +344,8 @@ fm_test_run \
   test_only_requests_that_need_an_answer_are_looked_at \
   test_a_message_gone_with_its_receiver_is_told \
   test_a_worker_sender_is_told_in_its_inbox \
-  test_a_sender_that_cannot_be_reached_is_recorded
+  test_a_sender_that_cannot_be_reached_is_recorded \
+  test_a_repeat_with_other_words_is_still_one_notice \
+  test_a_held_lock_does_not_hang_the_caller \
+  test_an_answer_counts_only_for_its_own_request \
+  test_a_reused_record_name_is_not_taken_for_the_old_request

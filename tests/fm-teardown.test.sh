@@ -6472,6 +6472,9 @@ test_teardown_names_unread_messages_keeps_them_and_tells_the_peer_sender() {
   inbox_record "$case_dir" "$(printf 'please rebase before you finish\nsecond\tline\033[31m')"
   peer_record "$case_dir" peer-1 "$sender" 'which colour'
   peer_record "$case_dir" peer-2 "$case_dir" 'from my own leader'
+  mkdir -p "$sender/state/fm-ask"
+  printf 'request_id=peer-1\nneeds_answer=yes\nsender_kind=leader\nsender_ref=leader-z\nsender_home=%s\ntarget_role=fm-task-x1\n' \
+    "$sender" > "$sender/state/fm-ask/peer-1.meta"
   inbox_record "$case_dir" 'a notice nobody has to answer' fire-and-forget
   inbox_record "$case_dir" 'already taken'
   mkdir -p "$inbox/handled"
@@ -6480,20 +6483,17 @@ test_teardown_names_unread_messages_keeps_them_and_tells_the_peer_sender() {
   FM_HOME="$case_dir" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
 
   expect_code 0 "$rc" "unread-report: $(cat "$case_dir/stderr")"
-  assert_grep "unread message 001.msg (0m old, this home's own steer): please rebase before you finish second line" \
-    "$case_dir/stdout" "a steer is named with its age and first words"
-  assert_grep 'unread message 002.msg (0m old, from leader-z, request peer-1): which colour' \
-    "$case_dir/stdout" "a peer request is named with its sender"
-  assert_grep 'unread message 003.msg (0m old, from leader-z, request peer-2): from my own leader' \
-    "$case_dir/stdout" "a request from this home's leader is named too"
+  grep -q "^unread message 001.msg ([0-9]*m old, this home's own steer): please rebase before you finish second line" \
+    "$case_dir/stdout" || fail "a steer is named with its age and first words: $(cat "$case_dir/stdout")"
+  grep -q '^unread message 002.msg ([0-9]*m old, from leader-z, request peer-1): which colour' \
+    "$case_dir/stdout" || fail "a peer request is named with its sender"
+  grep -q '^unread message 003.msg ([0-9]*m old, from leader-z, request peer-2): from my own leader' \
+    "$case_dir/stdout" || fail "a request from this home's leader is named too"
   ! grep -q 'nobody has to answer\|already taken' "$case_dir/stdout" \
     || fail "fire-and-forget and handled records are not unread"
   ! grep -q "$(printf '\033')" "$case_dir/stdout" || fail "control characters are removed"
-  assert_grep '; 3 unread messages, kept in data/task-x1/unread-messages' "$case_dir/stdout" \
-    "the last line repeats the count"
-  [ "$(tail -n 1 "$case_dir/stdout" | grep -c 'unread messages, kept in')" -eq 1 ] \
-    || [ "$(grep -c '^teardown task-x1 complete.*3 unread messages' "$case_dir/stdout")" -eq 1 ] \
-    || fail "the count belongs to the completion line"
+  grep -q '^teardown task-x1 complete .*; 3 unread messages, kept in data/task-x1/unread-messages$' "$case_dir/stdout" \
+    || fail "the completion line repeats the count: $(cat "$case_dir/stdout")"
   kept="$case_dir/data/task-x1/unread-messages"
   assert_grep 'please rebase before you finish' "$kept/001.msg" "the steer is kept"
   assert_grep 'which colour' "$kept/002.msg" "the request is kept"
@@ -6502,8 +6502,9 @@ test_teardown_names_unread_messages_keeps_them_and_tells_the_peer_sender() {
   assert_equals 1 "$(find "$sender/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" \
     "the peer sender is told once"
   assert_grep 'from_kind=notice' "$sender"/state/inbox/*.note "as a notice"
-  assert_grep 'no answer came to your request peer-1 to fm-task-x1' "$sender"/state/inbox/*.note "naming the request"
-  assert_grep 'fm-task-x1 was cleaned up' "$sender"/state/inbox/*.note "and why"
+  assert_grep 'fm-task-x1 was cleaned up before it read your request peer-1' "$sender"/state/inbox/*.note \
+    "naming the request and why"
+  assert_grep 'closed_at=' "$sender/state/fm-ask/peer-1.meta" "the sender's ledger is settled, so it is not told again"
   assert_equals 0 "$(find "$case_dir/state/inbox" -maxdepth 1 -name '*.note' 2>/dev/null | wc -l | tr -d ' ')" \
     "the home's own leader reads the lines and gets no note"
   pass "cleanup names unread messages, keeps a copy and tells the peer sender"
@@ -6533,6 +6534,60 @@ test_teardown_unread_report_never_stops_cleanup() {
   assert_absent "$case_dir/state/task-x1.meta" "cleanup still finishes"
   assert_absent "$case_dir/state/task-x1.inbox" "and the inbox still goes"
   pass "a failing notice or copy never stops cleanup"
+}
+
+test_teardown_keeps_a_steer_that_arrives_while_senders_are_told() {
+  local case_dir rc=0
+  case_dir=$(make_case unread-late)
+  write_meta "$case_dir" local-only ship
+  land_wt_head_on_origin_main "$case_dir"
+  prepare_teardown_source_copy "$case_dir"
+  rm -f "$case_dir/test-root/bin/fm-inbox.sh"
+  # The stand-in for the notice writes one more steer while it is being called.
+  cat > "$case_dir/test-root/bin/fm-inbox.sh" <<SH
+#!/usr/bin/env bash
+printf 'schema=fm-task-inbox.v1\nat=2026-01-01T00:00:00Z\n--\nlate steer\n' > "$case_dir/state/task-x1.inbox/001.msg"
+SH
+  chmod +x "$case_dir/test-root/bin/fm-inbox.sh"
+  mkdir -p "$case_dir/sender/state/inbox"
+  peer_record "$case_dir" peer-1 "$case_dir/sender" 'which colour'
+
+  run_copied_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  expect_code 0 "$rc" "unread-late: $(cat "$case_dir/stderr")"
+  assert_grep "this home's own steer): late steer" "$case_dir/stdout" "the late steer is named"
+  assert_grep 'late steer' "$case_dir/data/task-x1/unread-messages/001.2.msg" "and kept beside the first"
+  assert_grep '; 2 unread messages, kept in' "$case_dir/stdout" "and counted"
+  pass "a steer that arrives during the report is not lost"
+}
+
+test_teardown_does_not_wait_on_a_sender_home_that_holds_its_lock() {
+  local case_dir rc=0 holder held start took
+  case_dir=$(make_case unread-locked)
+  write_meta "$case_dir" local-only ship
+  land_wt_head_on_origin_main "$case_dir"
+  mkdir -p "$case_dir/sender/state/inbox"
+  peer_record "$case_dir" peer-1 "$case_dir/sender" 'which colour'
+  held="$case_dir/held"
+  # shellcheck disable=SC2016 # the holder expands its own arguments
+  FM_STATE_OVERRIDE="$case_dir/sender/state" bash -c \
+    '. "$1/fm-wake-lib.sh" && fm_lock_try_acquire "$FM_WAKE_QUEUE_LOCK" && : > "$2" && exec sleep 120' \
+    _ "$ROOT/bin" "$held" >/dev/null 2>&1 &
+  holder=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$held" ] && break; sleep 1; done
+  [ -e "$held" ] || fail "the lock was not taken"
+  start=$(date +%s)
+
+  FM_MESSAGE_TELL_TIMEOUT=3 run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  took=$(($(date +%s) - start))
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  expect_code 0 "$rc" "unread-locked: $(cat "$case_dir/stderr")"
+  [ "$took" -lt 60 ] || fail "cleanup waited $took seconds"
+  assert_grep '(the sender could not be told): which colour' "$case_dir/stdout" "it says the sender was not told"
+  assert_absent "$case_dir/state/task-x1.meta" "cleanup finishes"
+  pass "a held lock in the sender's home does not hang cleanup"
 }
 
 test_teardown_with_nothing_unread_says_nothing_new() {
@@ -7049,6 +7104,8 @@ test_status_archive_opt_in
 test_record_hygiene_archive_survives_status_archive_prune
 test_teardown_names_unread_messages_keeps_them_and_tells_the_peer_sender
 test_teardown_unread_report_never_stops_cleanup
+test_teardown_keeps_a_steer_that_arrives_while_senders_are_told
+test_teardown_does_not_wait_on_a_sender_home_that_holds_its_lock
 test_teardown_with_nothing_unread_says_nothing_new
 test_record_export_config_absent_never_reads_the_exporter
 test_record_export_unopted_symlinked_config_does_not_block_teardown
