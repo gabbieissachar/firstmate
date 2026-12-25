@@ -537,6 +537,7 @@ When a terminal message says an instruction is waiting there - and at any natura
 Prefer the format-aware \`fm_task_inbox_body\` reader from \`bin/fm-task-inbox-lib.sh\` when it is available. If you read manually, a header line \`body-terminator=1\` means the writer added exactly one synthetic final newline to terminate the record file; that marked newline is not part of the logical message body, so remove only it and preserve any intentional trailing newlines. Legacy records without that marker may end without a newline; read them through the file end.
 The move IS the acknowledgement: without it firstmate rings again and eventually treats you as stuck. An empty or absent inbox needs no action.
 To reach another role use \`fm-ask <role> -- <text>\`; use this status file to reach your own supervisor, and accept new work only from your own leader.
+A record whose text starts \`fm-ask request-id=<id>\` is another role's request: answer it with \`fm-ask answer <id> -- "<answer>"\`, which also acknowledges it.
 EOF
 if [ -e "$CONFIG/wait-no-turns" ]; then
   INBOX_SECTION+="Do not poll or list the inbox while waiting; a waiting instruction rings."$'\n'

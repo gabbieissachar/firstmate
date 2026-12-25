@@ -653,6 +653,211 @@ test_a_leader_that_cannot_be_proven_closed_is_saved() {
   pass "a leader that cannot be proven closed is saved, not refused"
 }
 
+# The text below a record's first `--` line.
+body_of() { # <record>
+  awk 'body { print; next } $0 == "--" { body=1 }' "$1"
+}
+
+# The text a child or session record carries, below its own request header.
+request_text_of() { # <record>
+  body_of "$1" | awk 'body { print; next } $0 == "--" { body=1 }'
+}
+
+only_note() { # <home>
+  find "$1/state/inbox" -maxdepth 1 -name '*.note' -print -quit
+}
+
+boss_ask() { # <fm-ask args...>
+  env -u FM_TASK_ID -u FM_TASK_INBOX -u CLAUDE_CODE_SESSION_ID FM_HOME="$ROOT_HOME" FM_MAIN_HOME="$ROOT_HOME" \
+    "$ROOT_BIN/fm-ask.sh" "$@"
+}
+
+worker_b() { # <fm-ask args...>: as fm-task-b
+  env -u CLAUDE_CODE_SESSION_ID FM_HOME="$B_HOME" FM_MAIN_HOME="$ROOT_HOME" FM_TASK_ID=task-b \
+    FM_TASK_INBOX="$B_HOME/state/task-b.inbox" "$ROOT_BIN/fm-ask.sh" "$@"
+}
+
+test_a_leader_is_told_whether_an_answer_is_needed() {
+  setup_fleet
+  local note ledger status rc
+  boss_ask leader-a --request-id need-1 --answer -- 'which colour' >/dev/null 2>&1 || fail "saved"
+  note=$(only_note "$A_HOME")
+  assert_equals "which colour
+Answer needed: bin/fm-inbox.sh reply <this note's id> -- \"<text>\", before you acknowledge it." \
+    "$(body_of "$note")" "the last line names the command that records the reply"
+  ledger="$ROOT_HOME/state/fm-ask/need-1.meta"
+  assert_grep '^needs_answer=yes$' "$ledger" "the ledger records that an answer is needed"
+  assert_grep '^sent_at=20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:]*Z$' "$ledger" "and when it was sent"
+  status=$(boss_ask status need-1 --json 2>/dev/null)
+  assert_equals yes "$(printf '%s' "$status" | json_get needs_answer)" "status carries it"
+
+  setup_fleet
+  boss_ask leader-a --request-id need-2 --no-answer -- 'the build is green' >/dev/null 2>&1 || fail "saved"
+  assert_equals "the build is green
+No answer needed." "$(body_of "$(only_note "$A_HOME")")" "a notice says that no answer is needed"
+
+  setup_fleet
+  boss_ask leader-a --request-id need-3 -- 'as before' >/dev/null 2>&1 || fail "saved"
+  assert_equals 'as before' "$(body_of "$(only_note "$A_HOME")")" "with neither option the text is untouched"
+  assert_grep '^needs_answer=$' "$ROOT_HOME/state/fm-ask/need-3.meta" "and nothing is marked"
+  status=$(boss_ask status need-3 --json 2>/dev/null)
+  assert_equals None "$(printf '%s' "$status" | json_get needs_answer)" "status says so"
+
+  rc=0
+  boss_ask leader-a --request-id need-4 --answer --no-answer -- 'x' >/dev/null 2>&1 || rc=$?
+  expect_code 1 "$rc" "the two options cannot be combined"
+  pass "a leader is told whether an answer is needed, and only when the sender says"
+}
+
+test_a_worker_is_told_the_command_and_an_unmarked_record_is_unchanged() {
+  setup_fleet
+  local record
+  boss_ask fm-task-b --request-id cmd-1 --answer -- 'which colour' >/dev/null 2>&1 || fail "saved"
+  record="$B_HOME/state/task-b.inbox/001.msg"
+  assert_equals "fm-ask request-id=cmd-1
+from-kind=leader
+from-ref=big-boss
+reply-home=$ROOT_HOME
+needs-answer=yes
+--
+which colour
+Answer needed: fm-ask answer cmd-1 -- \"<text>\", before you acknowledge it." "$(body_of "$record")" \
+    "a worker gets the header line and the command"
+  boss_ask fm-task-b --request-id cmd-2 --no-answer -- 'fyi' >/dev/null 2>&1 || fail "saved"
+  assert_contains "$(body_of "$B_HOME/state/task-b.inbox/002.msg")" 'needs-answer=no' "a notice is marked too"
+  assert_contains "$(body_of "$B_HOME/state/task-b.inbox/002.msg")" 'No answer needed.' "and says so"
+  boss_ask fm-task-b --request-id cmd-3 -- 'as before' >/dev/null 2>&1 || fail "saved"
+  assert_equals "fm-ask request-id=cmd-3
+from-kind=leader
+from-ref=big-boss
+reply-home=$ROOT_HOME
+--
+as before" "$(body_of "$B_HOME/state/task-b.inbox/003.msg")" "with neither option the record is as before"
+  assert_equals 'which colour' "$(body_of "$(grep -l 'request cmd-1 sent to' "$B_HOME/state/inbox"/*.note)" | sed -n '2,$p')" \
+    "the leader copy keeps the plain text"
+  pass "a worker is told the answer command; an unmarked request is delivered as before"
+}
+
+test_a_session_gets_the_mark_in_the_header_only() {
+  setup_fleet
+  local registry record
+  registry="$FLEET_DIR/sessions"
+  mkdir -p "$registry"
+  printf 'schema=fm-session.v1\nname=docs-bot\npid=%s\nharness=claude\n' "$$" > "$registry/docs-bot.meta"
+  FM_SESSIONS_DIR="$registry" boss_ask docs-bot --request-id ses-1 --answer -- '{"do":"this"}' >/dev/null 2>&1 \
+    || fail "saved"
+  record=$(find "$registry/docs-bot.inbox" -maxdepth 1 -name '*.msg' -print -quit)
+  assert_present "$record" "the session has a record"
+  assert_contains "$(body_of "$record")" 'needs-answer=yes' "the header carries the mark"
+  assert_equals '{"do":"this"}' "$(request_text_of "$record")" "a program reading the text gets it unchanged"
+  pass "a session is marked in the header only"
+}
+
+test_wait_for_an_answer_ignores_a_bare_acknowledgement() {
+  setup_fleet
+  local rc out
+  boss_ask fm-task-b --request-id wait-1 --answer -- 'colour?' >/dev/null 2>&1 || fail "saved"
+  boss_ask fm-task-b --request-id wait-2 -- 'fyi' >/dev/null 2>&1 || fail "saved"
+  mkdir -p "$B_HOME/state/task-b.inbox/handled"
+  mv "$B_HOME/state/task-b.inbox"/*.msg "$B_HOME/state/task-b.inbox/handled/"
+  rc=0
+  out=$(boss_ask wait wait-1 --timeout 1 2>/dev/null) || rc=$?
+  expect_code 3 "$rc" "an acknowledgement is not an answer"
+  assert_equals 'timeout wait-1 state=handled' "$out" "the timeout names the state reached"
+  rc=0
+  boss_ask wait wait-2 --timeout 1 >/dev/null 2>&1 || rc=$?
+  expect_code 0 "$rc" "without the mark an acknowledgement still ends the wait"
+
+  rc=0
+  out=$(boss_ask leader-a --request-id wait-3 --wait 1 -- 'colour?' 2>/dev/null) || rc=$?
+  expect_code 3 "$rc" "sending with --wait waits for the answer"
+  assert_contains "$out" 'timeout wait-3 state=' "and times out naming the state"
+  assert_grep '^needs_answer=yes$' "$ROOT_HOME/state/fm-ask/wait-3.meta" "--wait alone means an answer is needed"
+  assert_contains "$(body_of "$(grep -l 'colour' "$A_HOME/state/inbox"/*.note)")" 'Answer needed:' "and the receiver is told"
+  pass "waiting for an answer is not ended by a bare acknowledgement"
+}
+
+test_a_long_reply_keeps_its_lines_and_status_keeps_the_ledger() {
+  setup_fleet
+  local note ledger before status reply
+  boss_ask leader-a --request-id lines-1 -- 'three lines please' >/dev/null 2>&1 || fail "saved"
+  note=$(only_note "$A_HOME")
+  reply='line one
+line two	with a tab
+line three'
+  FM_HOME="$A_HOME" FM_STATE_OVERRIDE="$A_HOME/state" "$ROOT_BIN/fm-inbox.sh" \
+    reply "$(basename "$note" .note)" "$reply" >/dev/null || fail "replied"
+  ledger="$ROOT_HOME/state/fm-ask/lines-1.meta"
+  before=$(cat "$ledger")
+  status=$(boss_ask status lines-1 --json 2>/dev/null)
+  assert_equals "$reply" "$(printf '%s' "$status" | json_get reply)" "status returns every line of the reply"
+  assert_equals "$before" "$(cat "$ledger")" "reading the status rewrites nothing in the ledger"
+  pass "a reply keeps all its lines and status leaves the ledger alone"
+}
+
+test_a_worker_answers_and_the_sender_reads_the_whole_answer() {
+  setup_fleet
+  local status out rc answer
+  boss_ask fm-task-b --request-id ans-1 --answer -- 'which colour' >/dev/null 2>&1 || fail "saved"
+  answer='blue
+and a second line'
+  out=$(worker_b answer ans-1 -- "$answer" 2>/dev/null) || fail "the worker can answer"
+  assert_equals 'answered ans-1' "$out" "it says so"
+  assert_present "$B_HOME/state/task-b.inbox/handled/001.msg" "answering acknowledges the request"
+  [ ! -e "$B_HOME/state/task-b.inbox/001.msg" ] || fail "no unread copy stays behind"
+  assert_grep 'from_kind=peer-reply' "$(only_note "$ROOT_HOME")" "the answer is a note in the sender's home"
+  assert_grep 'from_ref=fm-task-b' "$(only_note "$ROOT_HOME")" "from the worker"
+  status=$(boss_ask status ans-1 --json 2>/dev/null)
+  assert_equals answered "$(printf '%s' "$status" | json_get state)" "the request reads answered"
+  assert_equals replied "$(printf '%s' "$status" | json_get outcome)" "and replied"
+  assert_equals "$answer" "$(printf '%s' "$status" | json_get reply)" "with the whole answer"
+  out=$(boss_ask wait ans-1 --timeout 1 2>/dev/null) || fail "wait ends on the answer"
+  assert_contains "$out" 'and a second line' "and prints it"
+
+  out=$(worker_b answer ans-1 -- 'green' 2>/dev/null) || fail "a second answer is no error"
+  assert_equals 'already answered ans-1' "$out" "it says it was answered"
+  assert_equals 1 "$(notes_in "$ROOT_HOME")" "and sends nothing"
+  status=$(boss_ask status ans-1 --json 2>/dev/null)
+  assert_equals "$answer" "$(printf '%s' "$status" | json_get reply)" "the first answer stands"
+
+  rc=0
+  worker_b answer no-such-request -- 'x' >/dev/null 2>&1 || rc=$?
+  expect_code 1 "$rc" "an unknown request is refused"
+  rc=0
+  worker_b answer ans-1 -- '   ' >/dev/null 2>&1 || rc=$?
+  expect_code 1 "$rc" "an empty answer is refused"
+  rc=0
+  out=$(env -u FM_TASK_ID -u FM_TASK_INBOX FM_HOME="$ROOT_HOME" "$ROOT_BIN/fm-ask.sh" answer ans-1 -- 'x' 2>&1) || rc=$?
+  expect_code 1 "$rc" "outside a worker it is refused"
+  assert_contains "$out" "fm-inbox.sh reply" "and says what to use instead"
+  pass "a worker answers once and the sender reads the whole answer"
+}
+
+test_an_answer_reaches_a_worker_that_asked() {
+  setup_fleet
+  local status
+  env -u CLAUDE_CODE_SESSION_ID FM_HOME="$A_HOME" FM_MAIN_HOME="$ROOT_HOME" FM_TASK_ID=task-a \
+    FM_TASK_INBOX="$A_HOME/state/task-a.inbox" "$ROOT_BIN/fm-ask.sh" fm-task-b --request-id w2w-1 --answer -- 'colour?' \
+    >/dev/null 2>&1 || fail "saved"
+  worker_b answer w2w-1 -- 'blue' >/dev/null 2>&1 || fail "answered"
+  status=$(env -u CLAUDE_CODE_SESSION_ID FM_HOME="$A_HOME" FM_MAIN_HOME="$ROOT_HOME" FM_TASK_ID=task-a \
+    FM_TASK_INBOX="$A_HOME/state/task-a.inbox" "$ROOT_BIN/fm-ask.sh" status w2w-1 --json 2>/dev/null)
+  assert_equals blue "$(printf '%s' "$status" | json_get reply)" "the asking worker reads the answer"
+  pass "a worker's answer reaches a worker that asked"
+}
+
+test_answer_and_overdue_are_not_role_names() {
+  setup_fleet
+  local name rc
+  for name in answer overdue; do
+    rc=0
+    env -u FM_TASK_ID -u FM_TASK_INBOX -u FM_HOME FM_MAIN_HOME="$ROOT_HOME" FM_SESSIONS_DIR="$FLEET_DIR/sessions" \
+      CLAUDE_CODE_SESSION_ID=res-1 CLAUDE_PID="$$" "$ROOT_BIN/fm-session.sh" register "$name" >/dev/null 2>&1 || rc=$?
+    expect_code 1 "$rc" "$name is refused as a session name"
+  done
+  pass "answer and overdue cannot be taken as names"
+}
+
 fm_test_run \
   test_leader_presence_and_notice \
   test_leader_is_listening_only_when_something_would_start_its_turn \
@@ -672,4 +877,12 @@ fm_test_run \
   test_leader_to_child_and_child_to_leader \
   test_secondmate_sender_uses_leader_label \
   test_unavailable_child_can_be_handled_after_start \
-  test_large_reply_survives_fm_ask_status
+  test_large_reply_survives_fm_ask_status \
+  test_a_leader_is_told_whether_an_answer_is_needed \
+  test_a_worker_is_told_the_command_and_an_unmarked_record_is_unchanged \
+  test_a_session_gets_the_mark_in_the_header_only \
+  test_wait_for_an_answer_ignores_a_bare_acknowledgement \
+  test_a_long_reply_keeps_its_lines_and_status_keeps_the_ledger \
+  test_a_worker_answers_and_the_sender_reads_the_whole_answer \
+  test_an_answer_reaches_a_worker_that_asked \
+  test_answer_and_overdue_are_not_role_names

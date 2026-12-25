@@ -68,7 +68,7 @@ fm_session_request_id_valid() {  # <id>
 
 fm_session_name_reserved() {  # <name>
   case "$1" in
-    big-boss|firstmate|leader-*|leader_*|secondmate-*|secondmate_*|scout-*|scout_*|crewmate-*|crewmate_*|fm-*|session-*|status|wait|hook)
+    big-boss|firstmate|leader-*|leader_*|secondmate-*|secondmate_*|scout-*|scout_*|crewmate-*|crewmate_*|fm-*|session-*|status|wait|answer|overdue|hook)
       return 0 ;;
   esac
   return 1
