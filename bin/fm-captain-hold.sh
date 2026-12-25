@@ -2514,10 +2514,10 @@ command_open() {  # <task-id> [--identity] [--distinguish-absent]
         }
         show=$TASK_SHOW_OUTPUT
         shown_body=$(show_field "$show" body)
-        decoded=$(decode_shown_value "$shown_body") && records=$(resolution_record_count "$shown_body") || {
+        if ! decoded=$(decode_shown_value "$shown_body") || ! records=$(resolution_record_count "$shown_body"); then
           printf 'fm-captain-hold: captain call %s is open but its record could not be decoded\n' "$id" >&2
           exit 2
-        }
+        fi
         printf '%s#%s\n' "$(body_hold_set_timestamp "$decoded")" "$records"
       fi
       return 0
