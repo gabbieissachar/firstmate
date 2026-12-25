@@ -1052,6 +1052,201 @@ test_taking_back_refuses_when_the_work_it_released_asks_something_else() {
   pass "bring-back --card: refused when work named by --also asks something else now"
 }
 
+# Two cards, one a question and one that starts work, then one card that asks
+# all of it again in their place. Prints "<question card> <work card> <new card>".
+two_cards_become_one() {  # <home> <values for the new card>
+  local home=$1 out one two
+  out=$(printf 'A1 | Keep a backup? | yes -- y | no -- n\n' \
+    | compare_open "$home" --title "Backup" --short "Backup" --gate A1=ask-a 2>&1) || fail "open failed: $out"
+  one=$(id_of "$out")
+  out=$(printf '%s\n' 'C1 | Start the deletion? | yes* | no' 'C2 | Which day? | mo | tu' \
+    | work_open "$home" --title "Del" --short "Del" --gate C1=work-row --gate C2=work-row --go C1=yes 2>&1) \
+    || fail "open failed: $out"
+  two=$(id_of "$out")
+  press "$home" "$two" 'C1=yes' >/dev/null || fail "answered failed"
+  out=$(printf '%s\n' 'A1 | Keep a backup? | yes | no' 'C1 | Start the deletion? | yes* | no' 'C2 | Which day? | mo | tu' \
+    | work_open "$home" --title "All" --short "All" --gate A1=ask-a --gate C1=work-row --gate C2=work-row \
+      --go C1=yes --revises "$one#A1" --revises "$two#C1" --revises "$two#C2" 2>&1) || fail "open failed: $out"
+  out=$(id_of "$out")
+  press "$home" "$out" "$2" >/dev/null || fail "answered failed"
+  printf '%s %s %s\n' "$one" "$two" "$out"
+}
+
+test_taking_back_a_card_that_replaced_two_moves_no_answer() {
+  local home one two id out next day
+  home=$(chat_home merged)
+  read -r one two id <<< "$(two_cards_become_one "$home" 'A1=yes; C1=yes')"
+  out=$(ask "$home" bring-back "$two" --key C1 --card --json 2>/dev/null) || fail "bring-back failed: $out"
+  next=$(printf '%s\n' "$out" | tail -1 | jq -r .id)
+  assert_equals 'Start the deletion?=null,Which day?=null' \
+    "$(view_of "$home" "$next" '[.cards[] | "\(.question)=\(.value)"] | join(",")')" \
+    "the go taken back comes with no other question's answer"
+  assert_equals false "$(view_of "$home" "$next" 'any(.cards[]; .key == "A1")')" \
+    "nor under the key of a question the card had"
+  day=$(view_of "$home" "$next" '.cards[] | select(.question == "Which day?") | .key')
+  out=$(press "$home" "$next" "$day=tu") || fail "answered failed: $out"
+  assert_equals yes "$(task_held "$home" work-row)" "so the day alone starts nothing"
+  pass "bring-back --card: after two cards became one, no answer moves to another question"
+}
+
+test_taking_back_opens_the_question_answered_not_the_one_under_its_key() {
+  local home id out next
+  home=$(chat_home reused-key)
+  hold "$home" ask-c
+  out=$(printf '%s\n' 'A1 | Keep a backup? | yes -- y | no -- n' 'C1 | Delete the store? | yes -- y | no -- n' \
+    | compare_open "$home" --title "Two" --short "Two" --gate A1=ask-a --gate C1=ask-b 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+  out=$(press "$home" "$id" 'C1=no') || fail "answered failed: $out"
+  # The next card asks another question under the key that is free again.
+  out=$(printf '%s\n' 'A1 | Keep a backup? | yes -- y | no -- n' 'C1 | Delete the archive now? | yes -- y | no -- n' \
+    | compare_open "$home" --title "Next" --short "Next" --gate A1=ask-a --gate C1=ask-c --revises "$id#A1" 2>&1) \
+    || fail "open failed: $out"
+  next=$(id_of "$out")
+  out=$(press "$home" "$next" 'C1=yes') || fail "answered failed: $out"
+  out=$(ask "$home" bring-back "$id" --key C1 --card --json 2>/dev/null) || fail "bring-back failed: $out"
+  next=$(printf '%s\n' "$out" | tail -1 | jq -r .id)
+  assert_equals 'Delete the store?=null@ask-b-back' \
+    "$(view_of "$home" "$next" '[.cards[] | select(.question != "Keep a backup?") | "\(.question)=\(.value)@\(.gate.task)"] | join(",")')" \
+    "the question whose answer was taken back is open again"
+  assert_equals "done" "$(task_state "$home" ask-c)" "and the other call stays closed"
+
+  # The other question still waits for an answer: two questions, one key.
+  home=$(chat_home reused-key-live)
+  hold "$home" ask-c
+  out=$(printf '%s\n' 'A1 | Keep a backup? | yes -- y | no -- n' 'C1 | Delete the store? | yes -- y | no -- n' \
+    | compare_open "$home" --title "Two" --short "Two" --gate A1=ask-a --gate C1=ask-b 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+  out=$(press "$home" "$id" 'C1=no') || fail "answered failed: $out"
+  out=$(printf '%s\n' 'C1 | Delete the archive now? | yes -- y | no -- n' \
+    | compare_open "$home" --title "Next" --short "Next" --gate C1=ask-c --revises "$id#A1" 2>&1) \
+    || fail "open failed: $out"
+  out=$(ask "$home" bring-back "$id" --key C1 --card 2>&1) && fail "one card cannot hold both: $out"
+  assert_contains "$out" "bring-back $id --gate ask-b" "and the way on is named"
+  assert_equals "done" "$(task_state "$home" ask-b)" "nothing was held again"
+  pass "bring-back --card: the question taken back is the one answered, not one that reused its key"
+}
+
+test_taking_back_follows_a_question_to_its_new_key() {
+  local home id out again
+  home=$(chat_home moved-key)
+  hold "$home" ask-c
+  out=$(printf '%s\n' 'C1 | Delete the store? | yes -- y | no -- n' 'C2 | Which day? | mo -- m | tu -- t' \
+    | compare_open "$home" --title "Two" --short "Two" --gate C1=ask-a --gate C2=ask-a 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+  out=$(press "$home" "$id" 'C1=yes; C2=mo') || fail "answered failed: $out"
+  out=$(printf 'C1 | Elsewhere? | yes -- y | no -- n\n' \
+    | compare_open "$home" --title "Else" --short "Else" --gate C1=ask-c 2>&1) || fail "open failed: $out"
+  # Taking the day back reopens the call, and the other question takes a new key.
+  out=$(ask "$home" bring-back "$id" --key C2 --card --json 2>/dev/null) || fail "bring-back failed: $out"
+  out=$(ask "$home" bring-back "$id" --key C1 --card --json 2>/dev/null) || fail "bring-back failed: $out"
+  again=$(printf '%s\n' "$out" | tail -1 | jq -r .id)
+  assert_equals 'Delete the store?=null,Which day?=null' \
+    "$(view_of "$home" "$again" '[.cards[] | "\(.question)=\(.value)"] | sort | join(",")')" \
+    "each question is asked once"
+  pass "bring-back --card: a question that moved to another key is not asked twice"
+}
+
+test_a_brought_back_row_held_for_something_else_takes_no_old_question() {
+  local home id out before next
+  home=$(chat_home reheld)
+  out=$(printf 'B1 | Keep the store? | yes -- y | no -- n\n' \
+    | compare_open "$home" --title "One" --short "One" --gate B1=ask-b 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+  out=$(press "$home" "$id" 'B1=yes') || fail "answered failed: $out"
+  out=$(ask "$home" bring-back "$id" --gate ask-b 2>&1) || fail "bring-back failed: $out"
+  env_of "$home" "$ROOT/bin/fm-captain-hold.sh" hold ask-b-back --reason "may we drop the old table" >/dev/null \
+    || fail "hold failed"
+  before=$(records_in "$home")
+  out=$(ask "$home" bring-back "$id" --key B1 --card 2>&1) && fail "the old question cannot close it: $out"
+  assert_contains "$out" "ask-b-back is now held for another reason" "and names the row"
+  assert_equals "$before" "$(records_in "$home")" "no new card"
+  assert_equals yes "$(task_held "$home" ask-b-back)" "the new question stays held"
+
+  # The same for a row a run cut before its event left behind.
+  grep -v '"event":"brought_back"' "$home/state/ask-records/$id.events" > "$home/cut"
+  cat "$home/cut" > "$home/state/ask-records/$id.events"
+  out=$(ask "$home" bring-back "$id" --key B1 --card --json 2>/dev/null) || fail "bring-back failed: $out"
+  next=$(printf '%s\n' "$out" | tail -1 | jq -r .id)
+  assert_equals 'ask-b-back2' "$(view_of "$home" "$next" '.cards[0].gate.task')" "the old question takes a row of its own"
+  pass "bring-back --card: a row held again for something else never takes the old question"
+}
+
+test_words_close_no_call_past_what_the_captain_said_since() {
+  local home id out
+  home=$(chat_home words-stale)
+  out=$(printf '%s\n' 'C1 | Which one? | one -- first | two -- second' 'C2 | Which day? | mo -- m | tu -- t' \
+    | compare_open "$home" --title "One" --short "One" --gate C1=ask-b --gate C2=ask-b 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+  send_chat "$home" "$id" r1 "$(message 'one')" >/dev/null || fail "chat failed"
+  say_to "$home" "$id" 1 "One." --settles C1=one >/dev/null || fail "settle failed"
+  send_chat "$home" "$id" r2 "$(message 'no wait, not one, the second')" >/dev/null || fail "chat failed"
+  out=$(say_to "$home" "$id" 4 "Press it, then." ) || fail "say failed: $out"
+  send_chat "$home" "$id" r3 "$(message 'and monday')" >/dev/null || fail "chat failed"
+  out=$(say_to "$home" "$id" 6 "Monday." --settles C2=mo) && fail "words close nothing past what was said: $out"
+  assert_contains "$out" "presses the button" "and says the way on"
+  out=$(say_to "$home" "$id" 6 "Monday, press both.") || fail "a plain answer goes on: $out"
+  out=$(printf 'C2=mo\n' | ask "$home" answered "$id" 2>&1) && fail "nor does a keyed reply: $out"
+  assert_contains "$out" "presses the button" "and says why"
+  assert_equals yes "$(task_held "$home" ask-b)" "the call stays held"
+  out=$(printf 'C1=two; C2=mo\n' | ask "$home" answered "$id" 2>&1) || fail "a reply naming both is taken: $out"
+  assert_contains "$out" "gate ask-b: closed" "and closes it"
+
+  # Each message picking one question still closes the call, also over three.
+  home=$(chat_home words-in-turn)
+  out=$(printf '%s\n' 'C1 | Which one? | one -- first | two -- second' 'C2 | Which day? | mo -- m | tu -- t' \
+    'C3 | How long? | short -- s | long -- l' \
+    | compare_open "$home" --title "All" --short "All" --gate C1=ask-b --gate C2=ask-b --gate C3=ask-b 2>&1) \
+    || fail "open failed: $out"
+  id=$(id_of "$out")
+  send_chat "$home" "$id" r1 "$(message 'one')" >/dev/null || fail "chat failed"
+  say_to "$home" "$id" 1 "One." --settles C1=one >/dev/null || fail "settle failed"
+  send_chat "$home" "$id" r2 "$(message 'and monday')" >/dev/null || fail "chat failed"
+  say_to "$home" "$id" 4 "Monday." --settles C2=mo >/dev/null || fail "settle failed"
+  send_chat "$home" "$id" r3 "$(message 'long, please')" >/dev/null || fail "chat failed"
+  out=$(say_to "$home" "$id" 7 "Long." --settles C3=long) || fail "settle failed: $out"
+  assert_contains "$out" "gate ask-b: closed" "the call closes"
+  pass "words: a call is never closed with a choice the captain wrote again after"
+}
+
+test_close_waits_while_the_captain_wrote_after_the_words() {
+  local home id out
+  home=$(chat_home close-stale)
+  id=$(cut_settle "$home")
+  send_chat "$home" "$id" r2 "$(message 'no wait, not one, two')" >/dev/null || fail "chat failed"
+  say_to "$home" "$id" 2 "Press two, then." >/dev/null || fail "say failed"
+  out=$(ask "$home" close "$id" --gate ask-b 2>&1) && fail "close finishes nothing the captain took back: $out"
+  assert_contains "$out" "presses the button" "and says the way on"
+  assert_equals yes "$(task_held "$home" ask-b)" "the call stays held"
+  # With nothing said since, the leader's close still finishes it.
+  home=$(chat_home close-fresh)
+  id=$(cut_settle "$home")
+  out=$(ask "$home" close "$id" --gate ask-b 2>&1) || fail "close failed: $out"
+  assert_equals "done" "$(task_state "$home" ask-b)" "the call is closed"
+  pass "close: an answer by words the captain wrote after is left to the button"
+}
+
+test_words_naming_a_questions_earlier_key_never_stand_for_a_press() {
+  local home id out next key
+  home=$(chat_home renamed-guard)
+  hold "$home" ask-c
+  out=$(printf 'E1 | Start it? | yes* | no\n' | work_open "$home" --title "Work" --short "Work" --gate E1=work-row \
+    --go E1=yes 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+  send_chat "$home" "$id" r1 "$(message 'would E1=yes cost much?')" >/dev/null || fail "chat failed"
+  say_to "$home" "$id" 1 "A little." >/dev/null || fail "say failed"
+  out=$(press "$home" "$id" 'E1=yes') || fail "answered failed: $out"
+  out=$(printf 'E1 | Elsewhere? | yes -- y | no -- n\n' \
+    | compare_open "$home" --title "Else" --short "Else" --gate E1=ask-c 2>&1) || fail "open failed: $out"
+  out=$(ask "$home" bring-back "$id" --key E1 --card --json 2>/dev/null) || fail "bring-back failed: $out"
+  next=$(printf '%s\n' "$out" | tail -1 | jq -r .id)
+  key=$(view_of "$home" "$next" '.cards[0].key')
+  assert_equals false "$([ "$key" = E1 ] && echo true || echo false)" "the question has a new key"
+  out=$(printf '%s=yes\n' "$key" | ask "$home" answered "$next" 2>&1) && fail "the old words start nothing: $out"
+  assert_contains "$out" "presses the button" "and says why"
+  assert_equals yes "$(task_held "$home" work-row)" "the work stays held"
+  pass "answered: words naming the key a question had before never stand for a press"
+}
+
 test_guide_notes_list_what_a_card_missed() {
   local home id out
   home=$(chat_home guide-notes)
@@ -1793,6 +1988,13 @@ test_line_and_direction_marks_do_not_reach_the_note() {
 }
 
 fm_test_run \
+  test_words_naming_a_questions_earlier_key_never_stand_for_a_press \
+  test_taking_back_a_card_that_replaced_two_moves_no_answer \
+  test_taking_back_opens_the_question_answered_not_the_one_under_its_key \
+  test_taking_back_follows_a_question_to_its_new_key \
+  test_a_brought_back_row_held_for_something_else_takes_no_old_question \
+  test_words_close_no_call_past_what_the_captain_said_since \
+  test_close_waits_while_the_captain_wrote_after_the_words \
   test_a_taken_back_question_never_gets_a_key_its_card_had \
   test_chat_words_never_complete_the_answers_that_start_work \
   test_taking_back_refuses_when_the_work_it_released_asks_something_else \

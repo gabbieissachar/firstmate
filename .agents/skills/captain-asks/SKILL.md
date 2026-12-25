@@ -41,6 +41,7 @@ Write the card as above, or record why it needs none with `skip <task> --reason 
 4. When `answered` says a gate is waiting on you, act on the captain's words and then finish it with `close <ask-id> --gate <task>`.
    For a piece of work add `--go` only when the captain took the go choice, and `--no-start` otherwise.
    When it says the task is now held for another reason than the card asked about, open a new card instead.
+   When it, `say` or `answered` says the captain wrote again after an answer by words, stop: only the captain's button closes that call.
 5. Undo a wrong close with `bring-back <ask-id> --gate <task>`, or with `bring-back <ask-id> --key <KEY> --card`, which also puts the question back on the captain's card and tells the author to stop.
    A question whose call now asks something else is left off that card and named on stderr: open a new card on that call.
 6. A reply that answers an earlier ask under the same key goes to the record that is still open; name the record with `answered <ask-id>` when two are open.

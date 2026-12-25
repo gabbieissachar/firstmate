@@ -50,6 +50,15 @@
 #   changed-words those names on stdin: the same in words
 #   carried       {old, new, rename, skip} on stdin, --argjson all: the answers
 #                 that go along to the next version, as events
+#   keys-had      derived records on stdin, --arg id, --arg key: that key and
+#                 the ones its question had before, joined with "|"
+#   lineage       derived records on stdin, --arg id, --arg to: {ids, keys} of
+#                 the card, every record joined to these two by `revises`
+#   taken-back    derived records on stdin, --arg of, --arg key, --arg newest:
+#                 {gate, was, live, base} of "Not what I meant"
+#   stale-words   [derived records, chat lines] on stdin (-s), --arg id, --arg
+#                 task, --argjson n, --argjson named: the keys answered by words
+#                 the captain wrote again after
 #   text-out      {views, gates, revised, allow} on stdin: why a message is out,
 #                 or ""
 #   texts-out     derived records on stdin, --argjson now: texts taken with
@@ -1211,14 +1220,17 @@ def stands_on($card; $options; $key; $value; $pictures):
 # question or what the answer stands on changed. When every question of a gate
 # has its answer, all start open. $all carries every answer ($skip aside), as a
 # taken-back one needs.
-# {old, new: {cards, card}, rename, skip, pictures} with --argjson all
+# {old, new: {cards, card, revises}, rename, skip, pictures} with --argjson all
 def carried($all):
   .old as $old | .new as $new | .rename as $rename | .skip as $skip | .pictures as $pictures
   | ($old.card.form == "words" and $old.card.message != ($new.card.message | del(.draft))) as $reworded
   | ($old.card.work != $new.card.work) as $reworked
   | [$old.cards[] | . as $c | ($rename[$c.key] // $c.key) as $key
      | ([$new.cards[] | select(.key == $key)] | .[0]) as $now
-     | select($now != null) | {c: $c, now: $now, key: $key}] as $pairs
+     # Only along `revises`: a question that stays behind gives no answer to
+     # another one that took its key.
+     | select($now != null and any($new.revises[]?; .key == $c.key and .id == ($c.src // $old.id)))
+     | {c: $c, now: $now, key: $key}] as $pairs
   | [$pairs[] | . as $p
      | $p.c as $c | $p.now as $now
      | select($c.value != null and (any($skip[]; . == $c.key) | not))
@@ -1310,6 +1322,94 @@ def guide_notes:
      | . + {title: $by[.card].title}]
   | sort_by([.at, .seq]) | reverse;
 
+# --- "not what I meant" ------------------------------------------------------
+# The records of one card: <ids> and every record joined to them by `revises`,
+# either way. A card that replaced two is joined to both.
+def lineage($ids):
+  . as $views
+  | ($ids
+     + [$views[] | select(.id as $i | $ids | index($i) != null) | .revises[]?.id]
+     + [$views[] | select(any(.revises[]?; .id as $r | $ids | index($r) != null)) | .id]
+     | unique) as $more
+  | if ($more | length) == ($ids | unique | length) then $more else lineage($more) end;
+
+# The key the question <key> of record <id> has, and every key it had before a
+# version renamed it.
+def keys_had($by; $id; $key):
+  ((($by[$id].revision.renamed? // {}) | [to_entries[] | select(.value == $key) | .key] | .[0]) // $key) as $old
+  | $key, ($by[$id].revises[]? | select(.key == $old) | keys_had($by; .id; $old));
+
+# The key the question <key> of record <id> has on record <to>, followed through
+# `revises` and each version's renames; nothing when no version leads there. A
+# card `open` wrote names no new key, so it counts only when it keeps the call
+# or the words.
+def key_on($by; $id; $key; $to; $seen):
+  if $id == $to then $key
+  else ($by[$id].cards[]? | select(.key == $key)) as $was
+    | first($by[]
+        | select(.withdrawn_reason == null and any(.revises[]?; .id == $id and .key == $key))
+        | . as $next | select($seen | index($next.id) | not)
+        | (($next.revision.renamed? // {})[$key] // $key) as $k
+        | ($next.cards[] | select(.key == $k)) as $now
+        | select($next.revision != null or $now.gate.task == $was.gate.task or $now.question == $was.question)
+        | key_on($by; $next.id; $k; $to; $seen + [$next.id]))
+  end;
+
+# "Not what I meant" on <key> of record <of>: the newest version with the
+# questions of the taken-back call that it no longer carries. A question is told
+# by where it came from, not by its key: the newest version may ask another one
+# under a key that is free again, or the same one under a new key. `was` is the
+# taken-back question's key on `base`, and `live` the other questions under its
+# call's keys that still wait, which one card cannot hold beside them.
+def taken_back($of; $key; $newest):
+  . as $views
+  | INDEX($views[]; .id) as $by
+  | $by[$of] as $v | $by[$newest] as $n
+  | def on_newest($c):
+      [key_on($by; $of; $c.key; $newest; [$of]),
+       ($n.cards[] | select(.key == $c.key and .gate != null and .gate.identity == $c.gate.identity) | .key)]
+      | .[0];
+    ([$v.cards[] | select(.key == $key)] | .[0]) as $taken
+  | on_newest($taken) as $there
+  | (([$n.cards[] | select(.key == $there) | .gate.task // empty] | .[0]) // $taken.gate.task) as $gate
+  | [$v.cards[] | select(.gate != null and .gate.task == $gate) | . as $c
+     | select(on_newest($c) == null) | . + {src: $of}] as $old
+  | [$old[].key] as $keys
+  | {gate: $gate, was: ($there // $key),
+     live: [$n.cards[] | select(.matchable and (.key as $k | $keys | index($k) != null)) | .key],
+     base: ($n
+       | .cards = ([.cards[] | select(.key as $k | $keys | index($k) | not)] + $old)
+       | if ($old | length) > 0 then .replies = ($v.replies + .replies | unique) else . end
+       | if .card and (.card.q != null or $v.card.q != null) then
+           .card.q = (((.card.q // {}) | with_entries(select(.key as $k | $keys | index($k) | not)))
+                      + (($v.card.q // {}) | with_entries(select(.key as $k | $keys | index($k) != null))))
+         else . end)};
+
+# --- words the captain wrote again after ------------------------------------
+# The answers by words on the call <task> of card <id> that the captain wrote
+# again after: a message later than the answer's own one that answered no
+# question of that call by words. A comment for the next card is no message
+# here, <n> is the one about to settle a question, and the keys <named> are
+# given again by the reply at hand.
+def stale_words($id; $task; $n; $named):
+  . as [$views, $lines]
+  | INDEX($views[]; .id) as $by
+  | talk_root($by; $id) as $root
+  | [$by[$id].cards[] | select(.gate != null and .gate.task == $task and .answer_event.by == "words")
+     | {key, root: talk_root($by; .answer_event.from // $id), seq: .answer_event.re}] as $words
+  | [$lines[] | select(.event == "chat" and .who == "owner" and (guide_only | not))] as $mine
+  | [$words[] | select(.key as $k | $named | index($k) | not)
+     | . as $w
+     | (([$mine[] | select(.root == $w.root and .seq == $w.seq) | .at] | .[0]) // "") as $when
+     # A version that replaced two cards keeps one talk; there, later is by time.
+     | select(any($mine[]; . as $m
+         | (($m.root == $w.root and $m.seq > $w.seq)
+            or ($w.root != $root and $m.root == $root and $m.at >= $when))
+           and ($m.root != $root or $m.seq != $n)
+           and (any($words[]; .root == $m.root and .seq == $m.seq) | not)))
+     | .key]
+  | join(",");
+
 $ARGS.named as $a
 | if $a.mode == "cards" then cards_mode
   elif $a.mode == "card" then card_mode($a.file; $a.flags)
@@ -1340,6 +1440,11 @@ $ARGS.named as $a
   elif $a.mode == "changed" then changed_names
   elif $a.mode == "changed-words" then changed_words
   elif $a.mode == "carried" then carried($a.all)
+  elif $a.mode == "lineage" then lineage([$a.id, $a.to]) as $ids
+    | {ids: $ids, keys: ([.[] | select(.id as $i | $ids | index($i) != null) | .cards[]?.key] | unique)}
+  elif $a.mode == "keys-had" then INDEX(.[]; .id) as $by | [keys_had($by; $a.id; $a.key)] | unique | join("|")
+  elif $a.mode == "taken-back" then taken_back($a.of; $a.key; $a.newest)
+  elif $a.mode == "stale-words" then stale_words($a.id; $a.task; $a.n; $a.named)
   elif $a.mode == "text-out" then text_out
   elif $a.mode == "texts-out" then texts_out($a.now)
   elif $a.mode == "drafted-since" then drafted_since(.; $a.id)
