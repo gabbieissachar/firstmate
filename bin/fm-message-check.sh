@@ -34,15 +34,29 @@
 # A message is rung once, between 10 and 60 minutes old. A pass looks up at most
 # 3 receivers and starts no lookup after 45 seconds: first for the one-time
 # notices, then for the rings, the receiver looked at longest ago first, so one
-# that cannot be rung starves no other. The rest wait for the next pass.
+# that cannot be rung starves no other. The rest wait for the next pass. What can
+# change while a receiver is looked at - the message being read, the home going
+# away, the watcher coming back - is read again just before anything is typed.
+#
+# Nothing waits for ever, because launchd starts no second run while one hangs: a
+# lookup and a ring get 30 seconds each, a home's `overdue` 60, a sender's notice
+# FM_MESSAGE_TELL_TIMEOUT, and the whole pass 240. A sender's home that did not
+# take its notice in time is left alone for 15 minutes.
+#
+# A message can say anything, and a notice is read as its receiver's own leader's
+# word, so none of a message's words reach one: a request id or sender name that
+# is not a plain name is ignored, and a sender whose home is not one of the
+# listed homes is not told.
 #
 # Never rung, told or listed: a message from before the install (the baseline), a
-# fire-and-forget record, a notice, a leader's copy of a worker's request, and a
-# request sent with --keep to a closed leader. `status` counts them.
+# fire-and-forget record, a notice, a leader's copy of a worker's request, a
+# request sent with --keep to a closed leader, and a message in an inbox or
+# record whose name is not a plain name. `status` counts them.
 #
 # Memory: ${XDG_STATE_HOME:-~/.local/state}/firstmate/message-check/state.json
-# holds the baseline, when each message was rung and told, and the last pass. A
-# pass that finds no baseline sets it to now and leaves everything older alone.
+# holds the baseline, when each message was rung and told, the sender homes left
+# alone for now, and the last pass. A pass that finds no baseline takes the time
+# the job was installed, else now, and leaves everything older alone.
 #
 # The stuck list, for Conn: ~/.config/firstmate/stuck-messages.json (folder 0700,
 # file 0600; FM_STUCK_FILE moves it), written whole on every pass:
@@ -57,10 +71,13 @@
 # Remote homes and a second root home are not checked.
 #
 # Environment: FM_HOME (any home of the fleet; its root is used), FM_SESSIONS_DIR,
-# XDG_STATE_HOME, FM_STUCK_FILE, FM_MESSAGE_TELL_TIMEOUT.
+# XDG_STATE_HOME, FM_STUCK_FILE, FM_MESSAGE_TELL_TIMEOUT,
+# FM_MESSAGE_CHECK_CALL_TIMEOUT (30) and FM_MESSAGE_CHECK_TIMEOUT (240).
 set -u
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+# Whether a task's worker runs this: `install` refuses one.
+IN_TASK=${FM_TASK_ID:-}${FM_TASK_INBOX:-}
 # A pass speaks for no task and reads each home's own records.
 unset FM_TASK_ID FM_TASK_INBOX FM_STATE_OVERRIDE FM_DATA_OVERRIDE FM_CONFIG_OVERRIDE
 
@@ -72,6 +89,9 @@ TELL_AFTER=3600
 HEARTBEAT_SECS=300
 LOOKUP_MAX=3
 LOOKUP_BUDGET_SECS=45
+CALL_SECS=${FM_MESSAGE_CHECK_CALL_TIMEOUT:-30}
+PASS_SECS=${FM_MESSAGE_CHECK_TIMEOUT:-240}
+SLOW_HOME_SECS=900
 SEP=$'\037'
 
 die() {
@@ -120,7 +140,8 @@ add_registered_homes() {
   while [ "$i" -lt "${#HSTATE[@]}" ]; do
     home=${HSTATE[i]%/state}
     i=$((i + 1))
-    [ -f "$home/data/secondmates.md" ] || continue
+    # A link is what the shared list calls unsafe.
+    [ -f "$home/data/secondmates.md" ] && [ ! -L "$home/data/secondmates.md" ] || continue
     while IFS= read -r line || [ -n "$line" ]; do
       case "$line" in "- "*) ;; *) continue ;; esac
       secondmate_registry_parse_line "$line" && [ "$SECONDMATE_REGISTRY_REMOTE" -eq 0 ] || continue
@@ -218,8 +239,9 @@ receiver_role() {  # <leader|child|mate|session> <home-index> <receiver>
 # --- the scan ----------------------------------------------------------------
 
 # One process reads every inbox. It prints, separated by \037:
-#   base <epoch> <new: yes|no>
+#   base <epoch> <from: memory|install|now>
 #   skip <reason> <count>
+#   slow <home>                 its sender notices are left alone for now
 #   overdue <home-index>        a ledger there still waits for an answer
 #   msg <kind> <home-index> <receiver> <path> <record> <age> <at> <from-kind>
 #       <from-ref> <request-id> <key> <rung> <told> <sender-kind> <sender-ref>
@@ -227,21 +249,27 @@ receiver_role() {  # <leader|child|mate|session> <home-index> <receiver>
 # for each unread message older than <min-age>: receivers never looked up first,
 # then the one looked up longest ago, each oldest first.
 scan() {  # <now> <min-age> <registry> <state-dir>...
+  job_paths
   # shellcheck disable=SC2016 # Python, not the shell, reads the quoted text.
   python3 -I -c '
-import calendar, json, os, sys, time
+import calendar, json, os, re, sys, time
 
 now, min_age = int(sys.argv[1]), int(sys.argv[2])
-mem_path, root, registry, states = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]
+mem_path, root, registry, plist, slow_secs = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], int(sys.argv[7])
+states = sys.argv[8:]
 try:
     memory = json.load(open(mem_path))
     assert isinstance(memory, dict)
 except Exception:
     memory = {}
 baseline = memory.get("baseline")
-fresh = not isinstance(baseline, int)
-if fresh:
-    baseline = now
+source = "memory"
+if not isinstance(baseline, int):
+    # The memory is new or lost: an installed job dates from its property list.
+    try:
+        baseline, source = min(int(os.stat(plist).st_mtime), now), "install"
+    except OSError:
+        baseline, source = now, "now"
 seen = memory.get("messages") if isinstance(memory.get("messages"), dict) else {}
 skipped, rows, looked = {}, [], {}
 
@@ -282,6 +310,15 @@ def skip(reason):
 def sender_home_of(value):
     return value if value not in (None, "", "-") else os.environ.get("FM_ASK_HOME") or root
 
+homes = {os.path.realpath(os.path.dirname(state)) for state in states}
+
+def listed(home):
+    return os.path.realpath(home) in homes
+
+# What may be repeated in a notice or in the list: a name, never a sentence.
+def plain(value):
+    return re.fullmatch(r"[A-Za-z0-9_:-][A-Za-z0-9._:-]{0,127}", value) is not None
+
 def message(entry, kind, index, receiver, record):
     try:
         with open(entry.path, "rb") as handle:
@@ -305,6 +342,8 @@ def message(entry, kind, index, receiver, record):
         return skip("notice")
     if request.endswith("-target-leader") or request.endswith("-sender-leader"):
         return skip("leader-copy")
+    if not (plain(record) and (receiver == "-" or plain(receiver))):
+        return skip("unusable-name")
     try:
         sent = calendar.timegm(time.strptime(meta["at"], "%Y-%m-%dT%H:%M:%SZ"))
     except (KeyError, ValueError):
@@ -312,10 +351,13 @@ def message(entry, kind, index, receiver, record):
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(sent))
     if sent < baseline:
         return skip("before-install")
-    peer = from_kind in ("leader", "child", "session") and request not in ("", ".", "..") and "/" not in request
+    if not plain(request):
+        request = ""
+    peer = from_kind in ("leader", "child", "session") and request != ""
     ledger = None
     if peer:
-        ledger = read_pairs(os.path.join(sender_home_of(reply_home), "state", "fm-ask", request + ".meta"))
+        ledger_home = sender_home_of(reply_home)
+        ledger = read_pairs(os.path.join(ledger_home, "state", "fm-ask", request + ".meta"))
         if ledger is not None and ledger.get("kept") == "1":
             return skip("kept")
     age = now - sent
@@ -329,6 +371,11 @@ def message(entry, kind, index, receiver, record):
                   sender_home_of(ledger.get("sender_home") or reply_home),
                   ledger.get("sender_task") or "-",
                   ledger.get("target_copy_note_id", "")]
+        if not plain(sender[3]):
+            sender[3] = "-"
+        # A made-up reply home would otherwise choose where the notice is written.
+        if not (listed(ledger_home) and listed(sender[2])):
+            sender = ["", "", "", "-", ""]
     key = "%s|%s" % (entry.path, at)
     was = seen.get(key) if isinstance(seen.get(key), dict) else {}
     who = (kind, index, receiver)
@@ -361,18 +408,22 @@ for entry in entries(registry):
     if entry.name.endswith(".inbox") and entry.is_dir(follow_symlinks=False):
         records(entry.path, "session", -1, entry.name[:-len(".inbox")])
 
-out("base", baseline, "yes" if fresh else "no")
+out("base", baseline, source)
+slow = memory.get("slow") if isinstance(memory.get("slow"), dict) else {}
+for home, since in sorted(slow.items()):
+    if isinstance(since, int) and now - since < slow_secs:
+        out("slow", home)
 for reason in sorted(skipped):
     out("skip", reason, skipped[reason])
 for _, _, fields in sorted(rows, key=lambda row: (looked[row[0]], row[1], row[2][4])):
     out(*fields)
-' "$1" "$2" "$MEM_FILE" "$ROOT" "$3" "${@:4}"
+' "$1" "$2" "$MEM_FILE" "$ROOT" "$3" "$PLIST" "$SLOW_HOME_SECS" "${@:4}"
 }
 
 # --- writing -----------------------------------------------------------------
 
 # Publish the memory and the stuck list from the pass's event lines, separated by
-# \037: rung <key> | told <key> | looked <key> |
+# \037: rung <key> | told <key> | looked <key> | slow <home> |
 # stuck <to> <from> <id> <since> <state> | skip <reason> <count> | ring <status>
 publish() {  # <now> <baseline> <seconds> <homes> <homes-error> <events-file>
   python3 -I -c '
@@ -380,6 +431,7 @@ import json, os, sys, tempfile, time
 
 now, baseline, seconds, homes = (int(v) for v in sys.argv[1:5])
 error, events, mem_path, stuck_path, default_dir = sys.argv[5:10]
+slow_secs = int(sys.argv[10])
 try:
     memory = json.load(open(mem_path))
     assert isinstance(memory, dict)
@@ -388,11 +440,15 @@ except Exception:
 messages = memory.get("messages") if isinstance(memory.get("messages"), dict) else {}
 # A row goes with its message, never only because a home was not listed.
 messages = {key: value for key, value in messages.items() if os.path.exists(key.rsplit("|", 1)[0])}
+slow = memory.get("slow") if isinstance(memory.get("slow"), dict) else {}
+slow = {home: since for home, since in slow.items() if isinstance(since, int) and now - since < slow_secs}
 stuck, skipped, rings = [], {}, {}
 for line in open(events, encoding="utf-8", errors="replace"):
     fields = line.rstrip("\n").split("\x1f")
     if fields[0] in ("rung", "told", "looked"):
         messages.setdefault(fields[1], {})[fields[0] + "_at"] = now
+    elif fields[0] == "slow":
+        slow[fields[1]] = now
     elif fields[0] == "stuck":
         stuck.append({"to": fields[1], "from": fields[2] or None, "id": fields[3],
                       "since": fields[4], "state": fields[5]})
@@ -419,10 +475,10 @@ stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
 shown = sorted(stuck, key=lambda row: row["since"])[:200]
 publish(stuck_path, {"schema": "stuck.v1", "at": stamp, "stuck": shown},
         os.path.dirname(os.path.abspath(stuck_path)) == default_dir)
-publish(mem_path, {"schema": "message-check.v1", "baseline": baseline, "messages": messages,
+publish(mem_path, {"schema": "message-check.v1", "baseline": baseline, "messages": messages, "slow": slow,
                    "last": {"at": now, "seconds": seconds, "homes": homes, "homes_error": error or None,
                             "stuck": len(stuck), "skipped": skipped, "rings": rings}}, True)
-' "$1" "$2" "$3" "$4" "$5" "$6" "$MEM_FILE" "$STUCK_FILE" "$CONFIG_DIR"
+' "$1" "$2" "$3" "$4" "$5" "$6" "$MEM_FILE" "$STUCK_FILE" "$CONFIG_DIR" "$SLOW_HOME_SECS"
 }
 
 # --- looking up a receiver ---------------------------------------------------
@@ -457,7 +513,8 @@ lookup() {  # <leader|child> <home-index> <receiver>
   may_look "$@" || return 1
   home=${HSTATE[$2]%/state}
   receiver_role "$1" "$2" "$3"
-  WHO=$(cd / && FM_HOME="$home" FM_MAIN_HOME="$ROOT" "$SCRIPT_DIR/fm-who.sh" --json --no-sessions "$ROLE" 2>/dev/null) \
+  WHO=$(cd / && export FM_HOME="$home" FM_MAIN_HOME="$ROOT" \
+    && fm_run_timed "$CALL_SECS" "$SCRIPT_DIR/fm-who.sh" --json --no-sessions "$ROLE" 2>/dev/null) \
     || WHO=
   LK_KEY[LOOKUPS]="$1$SEP$2$SEP$3"
   LK_WHO[LOOKUPS]=$WHO
@@ -501,6 +558,37 @@ watcher_dead() {  # <state-dir>
   [ "$(fm_path_age "$1/.last-watcher-beat")" -gt "$HEARTBEAT_SECS" ]
 }
 
+# --- one ring ----------------------------------------------------------------
+
+# Read again as the last thing before a line is typed: the lookup and the idle
+# proof take seconds, and each of these can change in them.
+still_wanted() {
+  [ -f "$RING_MESSAGE" ] || return 1
+  case "$RING_KIND" in
+    # A typed line in an away leader's tab reads as the owner coming back.
+    leader) ! _fm_roll_home_away "$RING_STATE" ;;
+    child) watcher_dead "$RING_STATE" ;;
+  esac
+}
+
+# `_ring`, one receiver's ring in its own process so that a tool that hangs costs
+# only that receiver. Prints the ring-idle status word and returns its status;
+# returns 3 when nothing names the receiver's tab.
+cmd_ring() {  # <leader|child> <state-dir> <fm-who-json> <meta|-> <message-path>
+  local who=$3 record=$4 rc=0
+  [ "$#" -eq 5 ] || usage
+  RING_KIND=$1
+  RING_STATE=$2
+  RING_MESSAGE=$5
+  load_libs
+  [ "$RING_KIND" != leader ] || record=$(fm_ring_idle_leader_record "$record" "${RING_STATE%/state}")
+  [ -n "$record" ] || return 3
+  FM_HOME="${RING_STATE%/state}" FM_RING_IDLE_LAST_CHECK=still_wanted \
+    fm_ring_idle_wake "$RING_KIND" "$who" "$record" "$RING_MESSAGE" || rc=$?
+  printf '%s' "$FM_RING_IDLE_STATUS"
+  return "$rc"
+}
+
 # --- the pass ----------------------------------------------------------------
 
 split_row() {  # <row>
@@ -526,7 +614,7 @@ mark_receiver() {  # <event> <kind:home:receiver>
 # Ring each receiver that has a message between 10 and 60 minutes old and no ring
 # yet, once, when its own loop will not.
 ring_pass() {
-  local i=0 done_keys='|' receiver state meta record ring_record oldest rc verdict
+  local i=0 done_keys='|' receiver state meta record oldest rc verdict status
   while [ "$i" -lt "$ROW_COUNT" ]; do
     split_row "${ROWS[i]}"
     i=$((i + 1))
@@ -545,8 +633,9 @@ ring_pass() {
     else
       meta="$state/$M_WHO.meta"
       { [ -f "$meta" ] && watcher_dead "$state"; } || continue
-      # The watcher gave up on this record.
-      [ "$(cat "$state/$M_WHO.inbox/.escalated" 2>/dev/null || true)" != "$M_RECORD" ] || continue
+      # The watcher gave up on this inbox: it names the oldest unhandled record.
+      oldest=$(fm_task_inbox_oldest_unhandled "$state" "$M_WHO") || oldest=$M_PATH
+      [ "$(cat "$state/$M_WHO.inbox/.escalated" 2>/dev/null || true)" != "${oldest##*/}" ] || continue
     fi
     done_keys="$done_keys$receiver|"
     receiver_role "$M_KIND" "$M_HOME" "$M_WHO"
@@ -561,20 +650,19 @@ ring_pass() {
     fi
     if [ "$M_KIND" = leader ]; then
       resolve_home "$M_HOME"
-      ring_record=$(fm_ring_idle_leader_record "${HMETA[M_HOME]}" "${state%/state}")
-    else
-      ring_record=$meta
-      # The watcher may be back since the scan.
-      watcher_dead "$state" || continue
+      meta=${HMETA[M_HOME]}
     fi
-    [ -n "$ring_record" ] || continue
     rc=0
-    FM_HOME="${state%/state}" fm_ring_idle_wake "$M_KIND" "$WHO" "$ring_record" "$record" || rc=$?
-    printf 'ring%s%s\n' "$SEP" "$FM_RING_IDLE_STATUS" >> "$EVENTS"
+    status=$(cd / && fm_run_timed "$CALL_SECS" "$BASH" "$SCRIPT_DIR/fm-message-check.sh" \
+      _ring "$M_KIND" "$state" "$WHO" "$meta" "$record" </dev/null 2>/dev/null) || rc=$?
     mark_receiver looked "$receiver"
     split_row "${ROWS[i - 1]}"
     receiver_role "$M_KIND" "$M_HOME" "$M_WHO"
-    say "ring $ROLE: $FM_RING_IDLE_STATUS"
+    [ "$rc" -ne 3 ] || continue
+    ! fm_timed_out "$rc" || status=timed-out
+    status=${status:-failed}
+    printf 'ring%s%s\n' "$SEP" "$status" >> "$EVENTS"
+    say "ring $ROLE: $status"
     [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || continue
     printf '%s\n' "$ROLE" >> "$RUNG_LIST"
     if [ "$M_KIND" = child ]; then
@@ -606,6 +694,9 @@ tell_pass() {
       say "would tell $M_S_REF that request $M_REQUEST to $ROLE is unread"
       continue
     fi
+    # A home that did not take a notice in time is not asked again for a while,
+    # so it cannot use up the lookups other senders and the rings need.
+    case "$SLOW_HOMES" in *"|$M_S_HOME|"*) continue ;; esac
     # The notice is written once, so it waits for a pass that can name the state.
     case "$M_KIND" in
       leader) may_look "$M_KIND" "$M_HOME" "$M_WHO" || continue ;;
@@ -615,11 +706,18 @@ tell_pass() {
     esac
     receiver_state "$M_KIND" "$M_HOME" "$M_WHO"
     receiver_role "$M_KIND" "$M_HOME" "$M_WHO"
+    # It may have been read during the lookup.
+    [ -f "$M_PATH" ] || continue
     text="Notice, not a request: your request $M_REQUEST to $ROLE is still unread after 1 hour. $ROLE is $STATE_WORD. It stays saved; do not send it again."
     rc=0
     fm_message_tell late "$M_REQUEST" "$M_S_KIND" "$M_S_REF" "$M_S_HOME" "$M_S_TASK" "$text" || rc=$?
-    # 2: the sender's home did not answer in time, so the next pass tries again.
-    [ "$rc" -ne 2 ] || { say "request $M_REQUEST: its sender could not be told yet"; continue; }
+    # 2: the sender's home did not answer in time, so a later pass tries again.
+    if [ "$rc" -eq 2 ]; then
+      say "request $M_REQUEST: its sender could not be told yet"
+      SLOW_HOMES="$SLOW_HOMES$M_S_HOME|"
+      printf 'slow%s%s\n' "$SEP" "$M_S_HOME" >> "$EVENTS"
+      continue
+    fi
     if [ "$rc" -eq 0 ]; then
       say "told $M_S_REF that request $M_REQUEST to $ROLE is unread"
       printf '%s\n' "$M_REQUEST" >> "$TOLD_LIST"
@@ -655,6 +753,7 @@ stuck_pass() {
         from=$LABEL_OUT
         ;;
     esac
+    case "$from" in *[!A-Za-z0-9._:-]*) from= ;; esac
     receiver_role "$M_KIND" "$M_HOME" "$M_WHO"
     id=${M_REQUEST:-$M_RECORD}
     printf 'stuck%s%s%s%s%s%s%s%s%s%s\n' "$SEP" "$ROLE" "$SEP" "$from" "$SEP" "$id" "$SEP" "$M_AT" "$SEP" "$word" >> "$EVENTS"
@@ -665,7 +764,9 @@ stuck_pass() {
 overdue_pass() {
   local i counts
   for i in $OVERDUE_HOMES; do
-    counts=$(FM_HOME="${HSTATE[i]%/state}" "$SCRIPT_DIR/fm-ask.sh" overdue --home "${HSTATE[i]%/state}" 2>/dev/null </dev/null) || counts=
+    counts=$(export FM_HOME="${HSTATE[i]%/state}" \
+      && fm_run_timed "$((CALL_SECS * 2))" "$SCRIPT_DIR/fm-ask.sh" overdue --home "${HSTATE[i]%/state}" \
+        2>/dev/null </dev/null) || counts=
     resolve_home "$i"
     case "$counts" in
       '') say "overdue: ${HLABEL[i]} could not be checked" ;;
@@ -684,8 +785,24 @@ cleanup() {
   [ "$LOCKED" -eq 0 ] || fm_lock_release "$MEM_DIR/.lock"
 }
 
+# The whole pass as a child with a time limit: a hung pass would keep the lock
+# and keep launchd from starting the next one.
+run_bounded() {
+  local rc=0
+  # shellcheck source=/dev/null
+  . "$SCRIPT_DIR/fm-timeout-lib.sh" || die "cannot load fm-timeout-lib.sh"
+  FM_MESSAGE_CHECK_BOUNDED=1 fm_run_timed "$PASS_SECS" "$BASH" "$SCRIPT_DIR/fm-message-check.sh" run "$@" || rc=$?
+  ! fm_timed_out "$rc" \
+    || printf 'message-check: the pass did not end within %s seconds and was stopped\n' "$PASS_SECS" >&2
+  return "$rc"
+}
+
 cmd_run() {
-  local now line tag a b base_new homes_word
+  local now line tag a b homes_word
+  if [ -z "${FM_MESSAGE_CHECK_BOUNDED:-}" ]; then
+    run_bounded "$@"
+    return
+  fi
   DRY=0
   JSON=0
   while [ "$#" -gt 0 ]; do
@@ -723,6 +840,7 @@ cmd_run() {
   ROWS=()
   ROW_COUNT=0
   OVERDUE_HOMES=
+  SLOW_HOMES='|'
   BASELINE=$now
   while IFS= read -r line; do
     IFS=$SEP read -r tag a b <<<"$line"
@@ -732,10 +850,13 @@ cmd_run() {
         ROW_COUNT=$((ROW_COUNT + 1))
         ;;
       overdue) OVERDUE_HOMES="$OVERDUE_HOMES $a" ;;
+      slow) SLOW_HOMES="$SLOW_HOMES$a|" ;;
       base)
         BASELINE=$a
-        base_new=$b
-        [ "$base_new" != yes ] || say "no baseline yet: messages from before now are left alone"
+        case "$b" in
+          now) say "no baseline yet: messages from before now are left alone" ;;
+          install) say "no baseline: messages from before the install are left alone" ;;
+        esac
         ;;
       skip) printf '%s\n' "$line" >> "$EVENTS" ;;
     esac
@@ -789,6 +910,11 @@ job_paths() {
   LOG="$LOG_DIR/$LABEL.log"
 }
 
+# The job reads the same memory and session registry as the shell that installed it.
+plist_extra() {  # <key> <value>
+  [ -z "$2" ] || printf '\n\t\t<key>%s</key>\n\t\t<string>%s</string>' "$1" "$2"
+}
+
 render_plist() {  # <script> <root> <path-variable>
   cat <<XML
 <?xml version="1.0" encoding="UTF-8"?>
@@ -809,7 +935,7 @@ render_plist() {  # <script> <root> <path-variable>
 		<key>FM_HOME</key>
 		<string>$2</string>
 		<key>PATH</key>
-		<string>$3</string>
+		<string>$3</string>$(plist_extra XDG_STATE_HOME "${XDG_STATE_HOME:-}")$(plist_extra FM_SESSIONS_DIR "${FM_SESSIONS_DIR:-}")
 	</dict>
 	<key>StartInterval</key>
 	<integer>$INTERVAL</integer>
@@ -835,6 +961,8 @@ cmd_install() {
     1:--print) print=1 ;;
     *) usage ;;
   esac
+  [ "$print" -eq 1 ] || [ -z "$IN_TASK" ] \
+    || die "a worker may not install the job: the owner runs this from a shell of their own"
   for tool in claude herdr jq python3 launchctl; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
   done
@@ -846,14 +974,19 @@ cmd_install() {
   script="$SCRIPT_DIR/fm-message-check.sh"
   # shellcheck source=/dev/null
   . "$SCRIPT_DIR/fm-remote-job-lib.sh" || die "cannot load fm-remote-job-lib.sh"
-  for tool in "$script" "$ROOT" "$HOME" "$PATH" "$LOG"; do
+  for tool in "$script" "$ROOT" "$HOME" "$PATH" "$LOG" "${XDG_STATE_HOME:-/}" "${FM_SESSIONS_DIR:-/}"; do
     fm_remote_job_plist_safe_path "$tool" || die "cannot put this safely in a property list: $tool"
   done
   plist=$(render_plist "$script" "$ROOT" "$PATH")
   now=$(date +%s)
   old=$(scan "$now" "$RING_AFTER" "$REGISTRY" "${HSTATE[@]}" \
-    | awk -F "$SEP" '$1 == "skip" && $2 == "before-install" { n = $3 } END { print n + 0 }') \
+    | awk -F "$SEP" '$1 == "skip" && $2 == "before-install" { n = $3 }
+        $1 == "base" { base = $2 }
+        END { print base, n + 0 }') \
     || die "the scan failed"
+  # The baseline the scan used: the memory's, else the earlier install's, else now.
+  now=${old%% *}
+  old=${old#* }
 
   printf '%s\n\n' "$plist"
   printf 'plist: %s\n' "$PLIST"
@@ -951,6 +1084,7 @@ command=$1
 shift
 case "$command" in
   run) cmd_run "$@" ;;
+  _ring) cmd_ring "$@" ;;
   install) cmd_install "$@" ;;
   uninstall) cmd_uninstall "$@" ;;
   status) cmd_status "$@" ;;

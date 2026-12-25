@@ -93,6 +93,11 @@
 #                     established, or no one-row line fits
 #   failed            typing was attempted and not confirmed
 #   not-applicable    the record is not a Herdr-hosted Claude session
+#   skipped-withdrawn the caller's last check failed (below)
+#
+# A caller whose reason to ring can end while the proof runs sets
+# FM_RING_IDLE_LAST_CHECK to the name of a function. It runs as the last thing
+# before the typing, and when it fails nothing is typed (skipped-withdrawn).
 #
 # Accepted residual race: two senders that both pass the proof for the same tab
 # within one submit can type into one input line. The submit proof then sees
@@ -131,6 +136,8 @@ FM_RING_IDLE_REASON=
 FM_RING_IDLE_LINE=
 FM_RING_IDLE_TARGET=
 FM_RING_IDLE_LOCATED=
+# Only a caller in this shell names a last check, never the environment.
+FM_RING_IDLE_LAST_CHECK=
 
 _fm_ring_idle_refuse() {  # <status> <reason>
   FM_RING_IDLE_STATUS=$1
@@ -375,6 +382,11 @@ fm_ring_idle_wake() {  # <leader|child|rollover> <fm-who-json> <record> [<inbox-
     pending|pending-unproven) _fm_ring_idle_refuse skipped-pending "its input line holds text"; return 1 ;;
     *) _fm_ring_idle_refuse skipped-unproven "its input line reads '$cstate', not proven empty"; return 1 ;;
   esac
+
+  if [ -n "${FM_RING_IDLE_LAST_CHECK:-}" ] && ! "$FM_RING_IDLE_LAST_CHECK"; then
+    _fm_ring_idle_refuse skipped-withdrawn "the reason to ring $target ended while it was being proven idle"
+    return 1
+  fi
 
   # 7. The verified submit.
   notes=$(mktemp "${TMPDIR:-/tmp}/fm-ring-idle-note.XXXXXX" 2>/dev/null) || notes=

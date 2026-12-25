@@ -32,7 +32,9 @@
 # notice even when its words differ, also after a crash between telling and
 # marking. A text names the request id, the receiver and when the request was
 # sent, never the message's own words. A notice is not a request: nothing tracks
-# it, and nothing here types into a pane.
+# it, and nothing here types into a pane. The words come from records anyone on
+# this account can write, so only a path-safe request id is told at all, and a
+# role or a time that is not a plain name or a time stamp is left out.
 #
 # Also:
 #   fm_message_id <prefix> <id>      <prefix>-<id>, the id part hashed when the
@@ -75,7 +77,11 @@ fm_message_id() {  # <prefix> <id>
 }
 
 fm_message_notice_text() {  # <noanswer|gone|unread> <request-id> <role> <sent-at>
-  local kind=$1 id=$2 role=$3 sent=${4:+, sent $4}
+  local kind=$1 id=$2 role=$3 sent=
+  case "$role" in ''|*[!A-Za-z0-9._:-]*) role='the receiver' ;; esac
+  case "${4:-}" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) sent=", sent $4" ;;
+  esac
   case "$kind" in
     noanswer)
       printf 'Notice, not a request: no answer came to your request %s to %s%s. %s took it and recorded no answer. A later answer still shows in: fm-ask status %s' \
@@ -143,6 +149,7 @@ _fm_message_tell_now() {  # <kind> <request-id> <sender-kind> <sender-ref> <send
 fm_message_tell() {  # <kind> <request-id> <sender-kind> <sender-ref> <sender-home> <sender-task> <text>
   local rc=0
   case "$1" in late|noanswer|gone) ;; *) return 1 ;; esac
+  fm_session_request_id_valid "$2" || return 1
   # shellcheck disable=SC2016 # the child shell expands its own arguments
   fm_run_timed "${FM_MESSAGE_TELL_TIMEOUT:-20}" "$BASH" -c \
     '. "$1/fm-message-tell-lib.sh" && shift && _fm_message_tell_now "$@"' \
