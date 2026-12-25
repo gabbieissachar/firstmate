@@ -258,12 +258,14 @@ def pairs(lines):
             found.setdefault(key, value)
     return found
 
+# A ledger or a task record: its owners take the last value of a key.
 def read_pairs(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
-            return pairs(handle.read(16384).split("\n"))
+            lines = handle.read(16384).split("\n")
     except OSError:
         return None
+    return dict(line.split("=", 1) for line in lines if "=" in line)
 
 def entries(path):
     try:
@@ -273,6 +275,11 @@ def entries(path):
 
 def skip(reason):
     skipped[reason] = skipped.get(reason, 0) + 1
+
+# A plain session has no home (`-`): its ledger and its replies are kept where
+# bin/fm-ask.sh keeps them.
+def sender_home_of(value):
+    return value if value not in (None, "", "-") else os.environ.get("FM_ASK_HOME") or root
 
 def message(entry, kind, index, receiver, record):
     try:
@@ -307,8 +314,7 @@ def message(entry, kind, index, receiver, record):
     peer = from_kind in ("leader", "child", "session") and request not in ("", ".", "..") and "/" not in request
     ledger = None
     if peer:
-        where = reply_home if reply_home not in ("", "-") else os.environ.get("FM_ASK_HOME") or root
-        ledger = read_pairs(os.path.join(where, "state", "fm-ask", request + ".meta"))
+        ledger = read_pairs(os.path.join(sender_home_of(reply_home), "state", "fm-ask", request + ".meta"))
         if ledger is not None and ledger.get("kept") == "1":
             return skip("kept")
     age = now - sent
@@ -319,7 +325,7 @@ def message(entry, kind, index, receiver, record):
     if peer:
         sender = [ledger.get("sender_kind") or from_kind,
                   ledger.get("sender_ref") or from_ref,
-                  ledger.get("sender_home") or (reply_home if reply_home not in ("", "-") else root),
+                  sender_home_of(ledger.get("sender_home") or reply_home),
                   ledger.get("sender_task") or "-",
                   ledger.get("target_copy_note_id", "")]
     key = "%s|%s" % (entry.path, at)
@@ -537,7 +543,7 @@ ring_pass() {
       fi
     else
       meta="$state/$M_WHO.meta"
-      [ -f "$meta" ] && watcher_dead "$state" || continue
+      { [ -f "$meta" ] && watcher_dead "$state"; } || continue
       # The watcher gave up on this record.
       [ "$(cat "$state/$M_WHO.inbox/.escalated" 2>/dev/null || true)" != "$M_RECORD" ] || continue
     fi

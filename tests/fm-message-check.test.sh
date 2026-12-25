@@ -273,13 +273,13 @@ test_a_broken_home_list_checks_the_homes_it_found() {
 
 test_a_second_run_does_nothing_while_one_holds_the_lock() {
   fleet locked
-  local holder held="$D/held" i
+  local holder held="$D/held"
   request_note "$A_HOME" lock-1 7200
   bash -c 'FM_HOME="$3" . "$1/fm-wake-lib.sh" && fm_lock_try_acquire "$2" && : > "$4" && exec sleep 60' \
     _ "$ROOT_BIN" "${MEM%/*}/.lock" "$ROOT_HOME" "$held" >/dev/null 2>&1 &
   holder=$!
   LIVE_PIDS="$LIVE_PIDS $holder"
-  for i in 1 2 3 4 5 6 7 8 9 10; do [ -e "$held" ] && break; sleep 1; done
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$held" ] && break; sleep 1; done
   [ -e "$held" ] || fail "the lock was not taken"
   check run >/dev/null || fail "the second run exits 0"
   assert_absent "$LIST" "it wrote no list"
@@ -533,6 +533,26 @@ test_reply_copies_answered_requests_and_plain_notes_tell_nobody() {
   pass "a reply copy, an answered request and a plain note tell nobody"
 }
 
+# A plain session has no home of its own: its ledger names `-`, and its answer
+# is kept in the root home.
+test_a_plain_sessions_request_is_told_only_while_it_is_unanswered() {
+  fleet session-sender
+  local out
+  mkdir -p "$D/sessions/docs-bot.inbox"
+  printf 'schema=fm-session.v1\nname=docs-bot\n' > "$D/sessions/docs-bot.meta"
+  note "$A_HOME" from-session 7200 "request_id=sess-1" "from_kind=session" "from_ref=docs-bot"
+  note "$A_HOME" from-session-2 7200 "request_id=sess-2" "from_kind=session" "from_ref=docs-bot"
+  ledger "$ROOT_HOME" sess-1 sender_home=- sender_kind=session sender_ref=docs-bot
+  ledger "$ROOT_HOME" sess-2 sender_home=- sender_kind=session sender_ref=docs-bot
+  printf 'id=answer-2\nat=%s\nfrom_kind=peer-reply\nfrom_ref=%s\n--\nPeer reply to request sess-2:\nblue\n' \
+    "$(ago 60)" "$A_HOME" > "$ROOT_HOME/state/inbox/answer-2.note"
+  out=$(check run --json) || fail "the check runs: $out"
+  assert_equals "['sess-1']" "$(printf '%s' "$out" | json 'd["told"]')" "only the unanswered one is told"
+  assert_grep 'your request sess-1 to leader-a is still unread' "$D"/sessions/docs-bot.inbox/*.msg "in the session's inbox"
+  assert_no_grep 'sess-2' "$D"/sessions/docs-bot.inbox/*.msg "and nothing about the answered one"
+  pass "a plain session is told about its own request only while it has no answer"
+}
+
 # --- 4. the stuck list -------------------------------------------------------
 
 test_the_stuck_list_is_exact_private_and_written_every_pass() {
@@ -630,5 +650,6 @@ fm_test_run \
   test_a_sender_is_told_once_after_an_hour \
   test_a_closed_receiver_is_named_closed \
   test_reply_copies_answered_requests_and_plain_notes_tell_nobody \
+  test_a_plain_sessions_request_is_told_only_while_it_is_unanswered \
   test_the_stuck_list_is_exact_private_and_written_every_pass \
   test_install_status_and_uninstall
