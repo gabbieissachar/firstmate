@@ -28,6 +28,7 @@
 #   fm_ask_write_line <file> <line>         append one JSONL line; the caller holds the lock
 #   fm_ask_append <file> <lock> <line>      append one JSONL line under <lock>
 #   fm_ask_event <state> <id> <event> [<field> <value>]...   append one event line under the record's lock
+#   fm_ask_event_line <state> <id> <line>   the same for a line made already
 #   fm_ask_local_homes <home> <data>        this home, then each local registered secondmate home
 #   fm_ask_chat_lines <events-file>         the chat and chat_sent lines of one events file
 #   fm_ask_chat_append <state> <root> <message-json>
@@ -199,7 +200,13 @@ fm_ask_event() {  # <state> <id> <event> [<field> <value>]...
   line=$(jq -n -c --arg at "$(fm_ask_now)" --arg event "$event" \
     '$ARGS.positional as $p | {at: $at, event: $event}
      + ([range(0; ($p | length); 2) | {($p[.]): $p[. + 1]}] | add // {})' --args -- "$@") || return 1
-  fm_ask_append "$state/ask-records/$id.events" "$state/.ask-record-$id.lock" "$line"
+  fm_ask_event_line "$state" "$id" "$line"
+}
+
+# Append one event line made already, for one that holds numbers or a message.
+fm_ask_event_line() {  # <state> <id> <line-json>
+  local state=${1%/}
+  fm_ask_append "$state/ask-records/$2.events" "$state/.ask-record-$2.lock" "$3"
 }
 
 # This home first, then every local secondmate home its registry names. A remote

@@ -785,12 +785,17 @@ print_calls_without_card_section() {
 print_card_questions_section() {
   local dir="$STATE/ask-records" listed line
   [ -d "$dir" ] || return 0
-  [ -n "$(printf '%s\0' "$dir"/ask-*.events | xargs -0 grep -lE '"event":"chat"' 2>/dev/null | head -n 1)" ] || return 0
+  [ -n "$(printf '%s\0' "$dir"/ask-*.events | xargs -0 grep -lE '"event":"(chat|text_taken)"' 2>/dev/null | head -n 1)" ] || return 0
   listed=$(fm_run_timed 5 env -u FM_TASK_ID -u FM_TASK_INBOX FM_HOME="$FM_HOME" \
     "$SCRIPT_DIR/fm-captain-ask.sh" waiting --peek --json 2>/dev/null) || return 0
-  line=$(printf '%s' "$listed" | jq -r '[.[] | select(.minutes >= 15)]
+  line=$(printf '%s' "$listed" | jq -r '[.[] | select(.minutes >= 15 and .kind != "text")] as $asked
+    | [.[] | select(.kind == "text")] as $texts
+    | [(if ($asked | length) > 0
+        then "\($asked | length) waiting for an answer, oldest \($asked[0].minutes) min on \($asked[0].card)" else empty end),
+       (if ($texts | length) > 0
+        then "\($texts | length) message text taken with nothing recorded, oldest \($texts[0].minutes) min on \($texts[0].card)" else empty end)]
     | if length == 0 then empty
-      else "CARD QUESTIONS: \(length) waiting for an answer, oldest \(.[0].minutes) min on \(.[0].card). List them with bin/fm-captain-ask.sh waiting" end' 2>/dev/null) || return 0
+      else "CARD QUESTIONS: \(join("; ")). List them with bin/fm-captain-ask.sh waiting" end' 2>/dev/null) || return 0
   [ -n "$line" ] || return 0
   fm_cap_line_var "$line" 299
   printf '%s\n' "$FM_LINE_CAP_LINE" || true

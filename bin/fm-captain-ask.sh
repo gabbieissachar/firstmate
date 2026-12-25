@@ -18,9 +18,16 @@
 #   fm-captain-ask.sh guide
 #   fm-captain-ask.sh template decision|compare|work|settled|words|live|you
 #   fm-captain-ask.sh before <task-id> [--json]
-#   fm-captain-ask.sh answered [<ask-id>] [--choices-only]  (the captain's reply on stdin)
+#   fm-captain-ask.sh revise <ask-id> [--re <seq> --say <text>] [--title <text>]
+#       [--card-file <changes.json>] [-]  (replaced card lines on stdin with -)
+#   fm-captain-ask.sh answered [<ask-id>] [--choices-only [--words-file <path>]]
+#       (the captain's reply on stdin)
 #   fm-captain-ask.sh close <ask-id> --gate <task-id> [--go|--no-start]
+#   fm-captain-ask.sh take-text <ask-id> [--not-sent <where you looked>]
+#   fm-captain-ask.sh drafted <ask-id> --link <https address>
+#   fm-captain-ask.sh sent <ask-id> [--link <https address>]
 #   fm-captain-ask.sh bring-back <ask-id> --gate <task-id>
+#   fm-captain-ask.sh bring-back <ask-id> --key <KEY> --card [--json]
 #   fm-captain-ask.sh missing [--json] [--new] [--task <task-id>]
 #   fm-captain-ask.sh skip <task-id> (--reason <text> | --off)
 #   fm-captain-ask.sh free-keys <n>
@@ -28,6 +35,7 @@
 #   fm-captain-ask.sh chat <ask-id> --request <id> [--json]  (the message as JSON on stdin)
 #   fm-captain-ask.sh say <ask-id> --re <seq> [--settles KEY=<value>] -  (the answer on stdin)
 #   fm-captain-ask.sh waiting [--json] [--peek]
+#   fm-captain-ask.sh guide-notes [--json]
 #   fm-captain-ask.sh show <ask-id> [--json] [--markdown] [--card]
 #   fm-captain-ask.sh list [--open] [--all-homes] [--json] [--resolve]
 #   fm-captain-ask.sh check <ask-id> [--printed-sha <sha>]
@@ -108,13 +116,15 @@
 #   <id>.events  append-only JSONL under a per-record lock: opened, replied,
 #                card_answered, gate_closed (outcome no-start from `close
 #                --no-start`), gate_later, brought_back, withdrawn, chat,
-#                chat_sent.
+#                chat_sent, text_taken, text_not_sent, sent.
 # <id> is ask-<UTC yyyymmddThhmmssZ>-<4 hex>. The record holds schema, id,
 # created_at, home {path, label, role main|leader}, writer {session_id, harness,
 # pane, task_id, role leader|worker, captain_driven}, title, kind, cards [{key,
 # question, options [{value, note, recommended, go}], recommended, gate {task, mode
 # done|release, identity, computed, also [{task, identity, mode}]}}], card,
-# revises [{id, key}], expires_at and optional origin {task, report}. The origin
+# revises [{id, key}], expires_at, optional origin {task, report} and, on a
+# version made by `revise`, `drafted` or `bring-back --card`, `revision` (which
+# call made it, from which record, and what was taken back). The origin
 # report is each card's report link. Unknown fields are ignored by readers; a
 # record with another schema is counted as unsupported. A breaking change is
 # `fm-ask.v2` with its own `v2` token. state/ask-records/skips.jsonl holds `skip`
@@ -176,7 +186,13 @@
 # still open (both events are kept, the later wins). A reply identical to the last
 # one stored is not stored again. --choices-only is for a surface where the captain
 # picks: keys after the note are not read, a gate closes only when every answer on
-# it is a listed choice, and work starts only on the go choice.
+# it is a listed choice, and work starts only on the go choice. `save as a
+# draft` and `send it for me` are refused (`open_remark`) while a comment of the
+# captain on the message has no answer. Without --choices-only, on a record with
+# a card: refused while any message of the captain on it waits, and a go choice
+# also when any message in its talk holds the same `KEY=` - the captain presses
+# the button; its event says `by: leader`. Never run it on words from a card's
+# chat.
 #
 # CLOSE is the leader's, after acting on an answer that waited. Every question on
 # the gate must be answered and none `later` or `still-open`; it uses the recorded
@@ -188,6 +204,53 @@
 # wrong close: each closed question becomes a new
 # held row with the old title, the captain's words and `Origin: <old id>`, and
 # released work is held again; it prints the ids.
+#
+# NEW VERSIONS. `revise` writes the next version of a card, from the newest one
+# (an older id is refused and the newest named). It takes every question still
+# live - a gated one while its call is the one asked about, an open one with no
+# gate - and carries everything it is not given: --card-file is merged into
+# `card` (objects field by field, lists as a whole, null removes), a card line
+# replaces the question with its key, --title the title. The checks of `open`
+# run on the result, except "already answered". An answer on a gate that still
+# waits for another question goes along (card_answered with `from` and its first
+# `at`) unless the question changed; when every question of a gate is answered,
+# all start open. Code fills `revises`, `card.talk` and `card.changed`, then
+# writes --say and a `Changed: ...` line in the talk. Refused: a message of the
+# captain waits and no --re; nothing changed; the card has no `card` object, is
+# withdrawn, its call is closed or was held again since (open a new card); a
+# message of it is out (below). A worker revises only its own cards, without the
+# captain-driven mark. The same call a second time prints the version it made
+# and writes only what is missing.
+#
+# MESSAGES. A `words` card's `save as a draft` and `send it for me` wait for the
+# leader: `take-text` prints the approved words exactly, once, after writing
+# `text_taken` (the captain's own words, when they changed them, else
+# `message.text`), and refuses while a message of the captain waits or the call
+# is not the one asked about. Then `drafted --link` (a new version with
+# `message.draft`, the taken words and the choices `I sent it`, `throw it away`,
+# `later`) or `sent --link` (records the address, then closes the call; `sent
+# <id>` again finishes a failed close). While a text is out - taken, no
+# `--not-sent`, no draft version made from it - no other new card or version may
+# ask to send it, and after `sent` none of that call ever. `--not-sent` says it
+# did not go out and where the leader looked; another session waits 15 minutes.
+# `close` is refused on those two answers. On a draft card, a `revise` that
+# changes the message's text, to, place, link or reply_to drops the draft and
+# asks for approval again. These three are the leader's.
+#
+# The captain may change the words themselves: `answered <id> --choices-only
+# --words-file <path>`, on a reply whose last line is `Words: your version, N
+# characters` (N code points, 1 to 4000, the file's own). The words and their
+# digest go in the same card_answered line (`text`, `text_sha`); the same choice
+# with other words is another answer. On a message card a repeat of a recorded
+# answer writes nothing. After `take-text` another answer is refused: the leader
+# has the text.
+#
+# TAKING BACK. `bring-back <id> --key K --card` holds K's call again (a new row
+# for a finished one) and writes the next version of the whole card with K
+# open: every other answer goes along, also on the same call, and a key another
+# card took since gets a free one. It writes a `Taken back:` line in the talk,
+# tells the card's author to stop acting on the old answer, and with --json
+# prints {id, gate} last. The same call again prints the same card.
 #
 # MISSING lists the held calls that no live card shows (an open card whose hold
 # reason has changed no longer counts), one line `<task> <needs>
@@ -264,12 +327,16 @@
 # same --re and value a second time only finish what a cut run left.
 # WAITING lists the messages with no answer, oldest first (card, message,
 # minutes, who has it, its start), and hands over one that was never handed
-# over unless --peek. A message of only `guide` comments never waits. The wake
-# drain shows one line for a message older than 15 minutes.
+# over unless --peek. A message of only `guide` comments never waits. It also
+# lists a text taken more than 15 minutes ago with nothing recorded since. The
+# wake drain shows one line for both, when older than 15 minutes.
+# GUIDE-NOTES lists the captain's `guide` comments ("this card missed
+# something"), newest first, for the next card.
 #
-# LOCK. open, answered, close, withdraw, bring-back and say --settles hold the
-# home's one write lock, <state>/.ask-write.lock, from their first read of the
-# records to their last write, and give up after 20 seconds with exit 75
+# LOCK. open, revise, answered, close, take-text, drafted, sent, withdraw,
+# bring-back and say --settles hold the home's one write lock,
+# <state>/.ask-write.lock, from their first read of the records to their last
+# write, and give up after 20 seconds with exit 75
 # (`open --dry-run` writes nothing and takes none). chat and a plain say take
 # only the talk's own lock, so a question never waits for a closing row.
 #
@@ -555,11 +622,13 @@ assemble_record() {
   jq -n -c --arg schema "$FM_ASK_SCHEMA" --arg id "$id" --arg at "$now" \
     --argjson home "$home_json" --argjson writer "$writer" --arg title "$title" --arg kind "$kind" \
     --argjson cards "$cards" --argjson revises "$revises" --argjson expires "$expires_at" \
-    --argjson origin "$origin" --argjson card "${CARD:-null}" \
+    --argjson origin "$origin" --slurpfile card <(printf '%s' "${CARD:-null}") \
+    --argjson revision "$REVISION" \
     '{schema: $schema, id: $id, created_at: $at, home: $home, writer: $writer, title: $title,
       kind: $kind, cards: $cards, revises: $revises, expires_at: $expires}
-     + (if $card != null then {card: $card} else {} end)
-     + (if ($origin | length) > 0 then {origin: $origin} else {} end)'
+     + (if $card[0] != null then {card: $card[0]} else {} end)
+     + (if ($origin | length) > 0 then {origin: $origin} else {} end)
+     + (if $revision != null then {revision: $revision} else {} end)'
 }
 
 # Refuse a record past its limit, leaving no copied picture behind.
@@ -641,12 +710,12 @@ cmd_open() {
   [ -z "$err" ] || die "$err"
   cards=$(printf '%s' "$parsed" | jq -c '.cards')
 
-  local now card rows='' gates='{}' identity row mode typed computed form=''
+  local now card form=''
   now=$(fm_ask_now)
   card=$(build_card "$card_file" "$checked" "$now") || exit 1
   if [ -n "$card" ]; then
     form=$(printf '%s' "$card" | jq -r '.form')
-    parsed=$(printf '%s' "$cards" | jq -c --arg mode fixed --arg form "$form" -f "$JQ_PROG") \
+    parsed=$(printf '%s' "$cards" | jq -c --arg mode fixed --arg form "$form" --argjson draft false -f "$JQ_PROG") \
       || die "could not read the cards"
     err=$(printf '%s' "$parsed" | jq -r '.error // empty')
     [ -z "$err" ] || die_card "$err."
@@ -660,6 +729,33 @@ cmd_open() {
     [ "$dry_run" = 0 ] && [ "$again" = '[]' ] \
       || die_card "--dry-run and --again need a card: say its form too."
   fi
+  local expires_at=null epoch days
+  if [ -n "$expires" ]; then
+    case "$expires" in
+      [0-9]d|[0-9][0-9]d|[0-9][0-9][0-9]d) ;;
+      *) die "--expires must be <N>d, for example 14d: $expires" ;;
+    esac
+    days=${expires%d}
+    [ "$days" -ge 1 ] || die "--expires must be at least 1d"
+    epoch=$(fm_ask_iso_epoch "$now") || die "cannot read the current time"
+    expires_at=$(jq -n -c --arg t "$(fm_ask_epoch_iso $((epoch + days * 86400)))" '$t')
+  fi
+  open_record
+}
+
+# Everything `open` does with its cards, for a first card and for every new
+# version of one. The caller holds the write lock and sets title, kind, role,
+# captain_driven, cards, card, form, gate_specs, also_specs, go_specs,
+# revise_specs, expires_at, origin_task, origin_report, again, dry_run, checked
+# and now; revise_record sets REVISING too. Sets RECORD_ID.
+RECORD_ID=''
+REVISING=''
+REVISION=null
+OLD_VERSION=''
+REFUSE_UNCHANGED=0
+TEXT_OUT_ALLOW=''
+open_record() {
+  local rows='' gates='{}' identity row mode typed computed spec key task parsed err
   if [ -n "$gate_specs" ]; then
     rows=$(ask_rows) || die "could not read the backlog"
   fi
@@ -760,7 +856,7 @@ EOF
   if [ -n "$card" ]; then
     local checked_flag=false
     [ "$checked" = 0 ] || checked_flag=true
-    parsed=$(jq -n -c --argjson card "$card" --argjson cards "$cards" '{card: $card, cards: $cards}' \
+    parsed=$(jq -n -c --slurpfile card <(printf '%s' "$card") --argjson cards "$cards" '{card: $card[0], cards: $cards}' \
       | jq -c --arg mode check --argjson checked "$checked_flag" -f "$JQ_PROG") || die "could not check the card"
     [ -n "$parsed" ] || die "could not check the card"
     err=$(printf '%s' "$parsed" | jq -r '.error // empty')
@@ -810,27 +906,31 @@ EOF
   if [ -n "$card" ]; then
     # What the captain answered before on this work: the answers the card names are
     # filled in, and an answered question is not asked again without a reason.
-    local tasks family answers since epoch_now result
-    tasks=$(printf '%s' "$gates" | jq -r '[.[] | .task, (.also[]?.task)] | unique | .[]')
-    family='[]'
-    if [ -n "$tasks$origin_task${FM_TASK_ID:-}" ]; then
-      [ -n "$rows" ] || rows=$(ask_rows) || die "could not read the backlog"
-      # shellcheck disable=SC2086 # one task slug per word
-      family=$(work_family "$rows" $tasks "$origin_task" "${FM_TASK_ID:-}") || die "could not read the backlog"
+    # A new version only has the answers it names filled in again: it asks
+    # what its card asked already.
+    local tasks family answers='[]' since epoch_now result
+    if [ -z "$REVISING" ]; then
+      tasks=$(printf '%s' "$gates" | jq -r '[.[] | .task, (.also[]?.task)] | unique | .[]')
+      family='[]'
+      if [ -n "$tasks$origin_task${FM_TASK_ID:-}" ]; then
+        [ -n "$rows" ] || rows=$(ask_rows) || die "could not read the backlog"
+        # shellcheck disable=SC2086 # one task slug per word
+        family=$(work_family "$rows" $tasks "$origin_task" "${FM_TASK_ID:-}") || die "could not read the backlog"
+      fi
+      answers=$(printf '%s' "$existing" | jq -c --arg mode answers --argjson family "$family" -f "$JQ_PROG") \
+        || die "could not read the earlier answers"
     fi
-    answers=$(printf '%s' "$existing" | jq -c --arg mode answers --argjson family "$family" -f "$JQ_PROG") \
-      || die "could not read the earlier answers"
     epoch_now=$(fm_ask_iso_epoch "$now") || die "cannot read the current time"
     since=$(fm_ask_epoch_iso $((epoch_now - 30 * 86400))) || die "cannot read the current time"
     result=$(jq -n -c --slurpfile views <(printf '%s' "$existing") --slurpfile answers <(printf '%s' "$answers") \
-        --argjson card "$card" --argjson cards "$cards" \
-        '{views: $views[0], answers: $answers[0], card: $card, cards: $cards}' \
+        --slurpfile card <(printf '%s' "$card") --argjson cards "$cards" \
+        '{views: $views[0], answers: $answers[0], card: $card[0], cards: $cards}' \
       | jq -c --arg mode earlier --arg since "$since" --argjson again "$again" -f "$JQ_PROG") \
       || die "could not read the earlier answers"
     err=$(printf '%s' "$result" | jq -r '.error // empty')
     [ -z "$err" ] || die_card "$err."
-    card=$(printf '%s' "$card" | jq -c --argjson r "$result" \
-      'if ($r.earlier | length) > 0 then .earlier = $r.earlier else . end')
+    card=$(printf '%s' "$card" | jq -c --slurpfile r <(printf '%s' "$result") \
+      'if ($r[0].earlier | length) > 0 then .earlier = $r[0].earlier else . end')
     printf '%s' "$result" | jq -r '
       (.unused[] | "fm-captain-ask: warning: --again \(.) changes nothing: no earlier answer stops that question"),
       (.others[] | "fm-captain-ask: also answered on this work: \(.)")' >&2
@@ -855,9 +955,14 @@ EOF
        | "\(.id)#\(.key)"] | join(" ")') || die "could not read the existing records"
     [ -z "$unanswered" ] \
       || printf 'fm-captain-ask: not answered yet and replaced too: %s\n' "$unanswered" >&2
-    card=$(printf '%s' "$existing" | jq -c --arg mode talk-carry --argjson card "$card" --argjson rev "$revises" \
-      -f "$JQ_PROG") || die "could not carry the talk over"
+    card=$(printf '%s' "$existing" | jq -c --arg mode talk-carry --slurpfile new <(printf '%s' "$card") \
+      --argjson rev "$revises" -f "$JQ_PROG") || die "could not carry the talk over"
   fi
+  local out
+  out=$(jq -n -c --slurpfile views <(printf '%s' "$existing") --argjson gates "$gates" --argjson rev "$revises" \
+      --arg allow "$TEXT_OUT_ALLOW" '{views: $views[0], gates: $gates, revised: [$rev[].id], allow: $allow}' \
+    | jq -r --arg mode text-out -f "$JQ_PROG") || die "could not check for a message that is out"
+  [ -z "$out" ] || die "$out"
   if [ -n "$card" ]; then
     local covered
     covered=$(printf '%s' "$existing" | jq -r --argjson cards "$cards" --argjson rev "$revises" '
@@ -891,21 +996,21 @@ EOF
       | if ($covers | length) > 0 then .covers = $covers else . end') || die "could not check the card"
   fi
 
+  if [ -n "$REVISING" ]; then
+    local changed
+    changed=$(jq -n -c --slurpfile old <(printf '%s' "$OLD_VERSION") --arg title "$title" --argjson cards "$cards" \
+        --slurpfile card <(printf '%s' "$card") '{old: $old[0], new: {title: $title, cards: $cards, card: $card[0]}}' \
+      | jq -c --arg mode changed -f "$JQ_PROG") || die "could not tell what changed"
+    [ "$changed" != '[]' ] || [ "$REFUSE_UNCHANGED" = 0 ] \
+      || die "nothing changed; to answer the captain without a new card, use say"
+    [ "$changed" = '[]' ] || card=$(printf '%s' "$card" | jq -c --argjson c "$changed" '.changed = $c') \
+      || die "could not check the card"
+  fi
+
   [ -z "$card" ] || check_pictures "$card"
 
-  # 5. Expiry, assemble, size. A dry run stops after the size check.
+  # 5. Assemble and size. A dry run stops after the size check.
   [ "$dry_run" = 1 ] || [ "$form" != words ] || die_card "a words card needs the steps of a message, F12."
-  local expires_at=null epoch days
-  if [ -n "$expires" ]; then
-    case "$expires" in
-      [0-9]d|[0-9][0-9]d|[0-9][0-9][0-9]d) ;;
-      *) die "--expires must be <N>d, for example 14d: $expires" ;;
-    esac
-    days=${expires%d}
-    [ "$days" -ge 1 ] || die "--expires must be at least 1d"
-    epoch=$(fm_ask_iso_epoch "$now") || die "cannot read the current time"
-    expires_at=$(jq -n -c --arg t "$(fm_ask_epoch_iso $((epoch + days * 86400)))" '$t')
-  fi
 
   local label home_path home_role=main harness session pane writer home_json origin id record
   home_path=$ASK_HOME
@@ -932,8 +1037,8 @@ EOF
     [ -z "$pictures" ] || keep_pictures "$card" "$ASK_DIR/$id.files" plan || die "could not read the pictures of the card"
     record=$(assemble_record) || die "could not build the record"
     record_fits "$record" "$limit" "$card"
-    jq -n -c --arg title "$title" --argjson cards "$cards" --argjson card "$card" \
-      '{title: $title, cards: $cards, card: $card}' \
+    jq -n -c --arg title "$title" --argjson cards "$cards" --slurpfile card <(printf '%s' "$card") \
+      '{title: $title, cards: $cards, card: $card[0]}' \
       | jq -r --arg mode render -f "$JQ_PROG" || die "could not draw the card"
     [ "$form" != words ] \
       || printf 'fm-captain-ask: a words card cannot be opened yet: it needs the steps of a message, F12\n' >&2
@@ -963,10 +1068,22 @@ EOF
   done
   [ "$created" = 1 ] || die "could not create a record in $ASK_DIR"
 
-  local sha count gate_count keys
+  local sha
   sha=$(fm_ask_sha12 "$file") || die "cannot compute the record's sha-256 (shasum or sha256sum is required)"
   fm_ask_event "$ASK_STATE" "$id" opened sha "$sha" \
     || die "recorded $id but could not append its opened event"
+  RECORD_ID=$id
+  print_recorded "$id"
+}
+
+# What `open` and every command that makes a new version say about a record.
+print_recorded() {  # <id>
+  local id=$1 file record sha count gate_count keys label cards
+  file=$(record_file "$id")
+  record=$(cat "$file") || die "cannot read $file"
+  cards=$(printf '%s' "$record" | jq -c '.cards') || die "cannot read $file"
+  label=$(printf '%s' "$record" | jq -r '.home.label')
+  sha=$(fm_ask_sha12 "$file") || die "cannot compute the record's sha-256 (shasum or sha256sum is required)"
   count=$(printf '%s' "$cards" | jq 'length')
   gate_count=$(printf '%s' "$cards" | jq '[.[] | select(.gate != null)] | length')
   keys=$(printf '%s' "$cards" | jq -r 'map(.key) | join(",")')
@@ -1120,21 +1237,117 @@ answered_line() {  # <id> <closed-tasks>
 }
 
 # --- answered ----------------------------------------------------------------
+# One answer's event. On a card a record of the leader's own says `by: leader`,
+# so it can be told from a press; the captain's own words and their digest go in
+# the same line, so there is never one without the other.
+record_answer() {  # <id> <key> <value> <note> <choices-only> <words-file|""> <has-card>
+  local line by=''
+  [ "$5" = true ] || [ "$7" != true ] || by=leader
+  if [ -n "$6" ]; then
+    line=$(jq -n -c --arg at "$(fm_ask_now)" --arg key "$2" --arg value "$3" --arg note "$4" \
+      --rawfile text "$6" --arg sha "$WORDS_SHA" \
+      '{at: $at, event: "card_answered", key: $key, value: $value, note: $note, text: $text, text_sha: $sha}') \
+      || return 1
+    fm_ask_event_line "$ASK_STATE" "$1" "$line"
+    return
+  fi
+  if [ -n "$by" ]; then
+    fm_ask_event "$ASK_STATE" "$1" card_answered key "$2" value "$3" note "$4" by "$by"
+  else
+    fm_ask_event "$ASK_STATE" "$1" card_answered key "$2" value "$3" note "$4"
+  fi
+}
+
+# The captain's own words for a message come in a file, as the reader hands them
+# over: the reply's last line says how many characters they are. The file is read
+# by jq, which keeps the line breaks at its end and shows its words to no one.
+words_line() {  # <reply> <file>; sets KEYED_REPLY and WORDS_SHA
+  local reply=$1 file=$2 last n chars
+  [ -f "$file" ] || die "--words-file does not exist: $file"
+  last=${reply##*$'\n'}
+  case "$last" in
+    'Words: your version, '*' characters') n=${last#Words: your version, }; n=${n% characters} ;;
+    *) die "with --words-file the reply ends with the line \"Words: your version, N characters\"" ;;
+  esac
+  case "$n" in ''|*[!0-9]*) die "the Words line must say the number of characters" ;; esac
+  chars=$(jq -n --rawfile w "$file" '$w | length') || die "could not read $file"
+  { [ "$chars" -ge 1 ] && [ "$chars" -le 4000 ]; } || die "the words must be 1 to 4000 characters, not $chars"
+  [ "$chars" = "$n" ] || die "the reply says $n characters and the file holds $chars: they do not agree"
+  WORDS_SHA=$(fm_ask_sha12 "$file") || die "cannot compute the sha-256 of $file"
+  case "$reply" in *$'\n'*) KEYED_REPLY=${reply%$'\n'*} ;; *) die "the reply holds no answer before the Words line" ;; esac
+}
+
+# What an answer may not do to a card with a talk or a message, checked for
+# every card of the reply before anything is written. Prints the keys that are
+# answered that way already, so nothing is written for them again.
+guard_answers() {  # <records> <matches> <note> <choices-only> <words-file|"">
+  local records=$1 matches=$2 note=$3 choices_only=$4 words=$5 key value id view facts answer same go prev_text new_text form
+  while IFS=$'\037' read -r key value id; do
+    [ -n "$key" ] || continue
+    view=$(one_of "$records" "$id")
+    form=$(printf '%s' "$view" | jq -r 'if .card == null then "" else .card.form // "decision" end')
+    [ -n "$form" ] || { [ -z "$words" ] || die "--words-file goes only with a message"; continue; }
+    new_text=''
+    if [ -n "$words" ]; then
+      { [ "$form" = words ] && { [ "$value" = 'save as a draft' ] || [ "$value" = 'send it for me' ]; }; } \
+        || die "--words-file goes only with \"save as a draft\" or \"send it for me\" on a message"
+      new_text=$WORDS_SHA
+    fi
+    answer=$(printf '%s' "$view" | jq -c --arg k "$key" '.cards[] | select(.key == $k)')
+    prev_text=$(printf '%s' "$answer" | jq -r '.answer_event.text_sha // ""')
+    same=$(printf '%s' "$answer" | jq -r --arg v "$value" --arg n "$note" --arg t "$new_text" \
+      '.value == $v and (.note // "") == $n and (.answer_event.text_sha // "") == $t')
+    if [ "$form" = words ] && [ "$same" = true ]; then
+      printf '%s\n' "$id#$key"
+      continue
+    fi
+    if [ "$(printf '%s' "$view" | jq -r '.taken != null or .sent != null')" = true ] \
+      && { [ "$(printf '%s' "$answer" | jq -r '.value // ""')" != "$value" ] || [ "$prev_text" != "$new_text" ]; }; then
+      die "$key: the leader has the text; ask on the card"
+    fi
+    facts=''
+    if [ "$(printf '%s' "$view" | jq -r '.has_chat or (.card.talk != null)')" = true ]; then
+      talk_of "$records" "$id" || die "no record $id in this home"
+      facts=$(talk_facts "$TALK_ROOT") || exit 1
+    fi
+    [ -n "$facts" ] || continue
+    if [ "$choices_only" = false ]; then
+      [ "$(printf '%s' "$facts" | jq '.waiting | length')" -eq 0 ] \
+        || die "The captain wrote on this card. Words in the chat are not an answer. Use \`say\`"
+      go=$(printf '%s' "$answer" | jq -r --arg v "$value" 'any(.options[]?; .value == $v and .go == true)')
+      [ "$go" != true ] \
+        || [ "$(printf '%s' "$facts" | jq -r --arg k "$key" '.said | test("\\b" + $k + "\\s*=")')" != true ] \
+        || die "These words came from the card's chat. The captain presses the button."
+    fi
+    if [ "$form" = words ] && { [ "$value" = 'save as a draft' ] || [ "$value" = 'send it for me' ]; }; then
+      [ "$(printf '%s' "$facts" | jq -r '.remark')" != true ] \
+        || die "open_remark: the captain's comment on the message has no answer yet; answer it with say, or write a new version with revise"
+    fi
+  done <<EOF
+$(printf '%s' "$matches" | jq -r '.[] | select(.hits | length == 1) | [.key, .value, .hits[0]] | join("\u001f")')
+EOF
+}
+
 cmd_answered() {
-  local only='' choices_only=false
+  local only='' choices_only=false words=''
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --choices-only) choices_only=true ;;
+      --words-file) [ "$#" -ge 2 ] || usage; words=$2; shift ;;
       -*) usage ;;
       *) [ -z "$only" ] || usage; only=$1; require_id "$only" ;;
     esac
     shift
   done
+  [ -z "$words" ] || { [ "$choices_only" = true ] && [ -n "$only" ]; } \
+    || die "--words-file needs --choices-only and the id of the card"
   local reply pairs derived matches
   reply=$(cat)
   [ -n "$reply" ] || die "the captain's reply is empty; pass it on stdin"
   [ "$(printf '%s' "$reply" | wc -c | tr -d ' ')" -le 5000 ] || die "the reply is longer than 5000 bytes; pass the keyed part only"
-  pairs=$(printf '%s' "$reply" | jq -R -s -c --arg mode reply --argjson choices_only "$choices_only" -f "$JQ_PROG") \
+  local KEYED_REPLY=$reply WORDS_SHA=''
+  [ -z "$words" ] || words_line "$reply" "$words"
+  pairs=$(printf '%s' "$KEYED_REPLY" | jq -R -s -c --arg mode reply --argjson choices_only "$choices_only" -f "$JQ_PROG") \
     || die "could not read the reply"
   [ "$(printf '%s' "$pairs" | jq '.pairs | length')" -gt 0 ] \
     || die "no keyed answers (KEY=value) found in the reply"
@@ -1154,8 +1367,10 @@ cmd_answered() {
   local ambiguous
   ambiguous=$(printf '%s' "$matches" | jq -r '[.[] | select(.hits | length > 1) | "\(.key) in \(.hits | join(" and "))"] | join(", ")')
   [ -z "$ambiguous" ] || die "key matches cards in two records ($ambiguous); name the record: fm-captain-ask.sh answered <ask-id>"
+  local recorded
+  recorded=$(guard_answers "$derived" "$matches" "$note" "$choices_only" "$words") || exit 1
 
-  local STATUS=0 unmatched touched='' key value id last
+  local STATUS=0 unmatched touched='' replied='' key value id last
   unmatched=$(printf '%s' "$matches" | jq -r '[.[] | select(.hits | length == 0) | .key] | join(" ")')
   for key in $unmatched; do
     printf 'fm-captain-ask: key %s matches no open card in this home\n' "$key" >&2
@@ -1163,19 +1378,27 @@ cmd_answered() {
   done
   while IFS=$'\037' read -r key value id; do
     [ -n "$key" ] || continue
+    case $'\n'"$recorded"$'\n' in
+      *$'\n'"$id#$key"$'\n'*)
+        case " $touched " in *" $id "*) ;; *) touched="$touched $id" ;; esac
+        printf 'card %s=%s\n' "$key" "$value"
+        continue
+        ;;
+    esac
     # The reply is kept verbatim, once per record per call, before its first card.
-    case " $touched " in
+    case " $replied " in
       *" $id "*) ;;
       *)
+        replied="$replied $id"
+        case " $touched " in *" $id "*) ;; *) touched="$touched $id" ;; esac
         last=$(printf '%s' "$derived" | jq -r --arg id "$id" '.[] | select(.id == $id) | .replies | last // empty')
         if [ "$last" != "$reply" ]; then
           fm_ask_event "$ASK_STATE" "$id" replied text "$reply" || die "could not record the reply on $id"
         fi
-        touched="$touched $id"
         ;;
     esac
-    fm_ask_event "$ASK_STATE" "$id" card_answered key "$key" value "$value" note "$note" \
-      || die "could not record $key on $id"
+    record_answer "$id" "$key" "$value" "$note" "$choices_only" "$words" \
+      "$(one_of "$derived" "$id" | jq -r '.card != null')" || die "could not record $key on $id"
     printf 'card %s=%s\n' "$key" "$value"
   done <<EOF
 $(printf '%s' "$matches" | jq -r '.[] | select(.hits | length == 1) | [.key, .value, .hits[0]] | join("\u001f")')
@@ -1473,11 +1696,7 @@ cmd_say() {
   case "$re" in ''|*[!0-9]*|0*) die "--re must be the number of the captain's message" ;; esac
   local input text views root newest line who rc=0 seq
   input=$(cat)
-  text=$(printf '%s' "$input" | jq -R -s -r \
-    'gsub("\r\n?"; "\n") | split("\n") | map(gsub("[\u0001-\u001f\u007f-\u009f]"; " ")) | join("\n")
-     | gsub("^[[:space:]]+|[[:space:]]+$"; "")') || die "could not read the answer"
-  [ -n "$text" ] || die "the answer is empty; pass it on stdin"
-  [ "$(printf '%s' "$text" | jq -R -s 'length')" -le 1200 ] || die "the answer is longer than 1200 characters; say it in one to three sentences"
+  text=$(clean_answer "$input") || exit 1
   [ -z "$settles" ] || hold_write_lock
   views=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
   talk_of "$views" "$id" || die "no record $id in this home"
@@ -1508,21 +1727,44 @@ cmd_say() {
   printf 'SAY v1 %s seq=%s re=%s\n' "$root" "$seq" "$re"
 }
 
-# The messages of the captain that no line answers, as rows. The talks are read
-# in one pass, so a long history of answered questions costs nothing more.
-waiting_rows() {  # <derived-records> <now-epoch>
-  local views=$1 epoch=$2 root talks
-  set --
-  for root in $(printf '%s' "$views" | jq -r '.[] | select(.has_chat) | .id'); do
+# Every line of every talk, each marked with its root, read in one pass, so a
+# long history of answered questions costs nothing more.
+talk_entries() {  # <derived-records>
+  local root
+  set -- "$1"
+  for root in $(printf '%s' "$1" | jq -r '.[] | select(.has_chat) | .id'); do
     set -- "$@" "$(events_file "$root")"
   done
-  [ "$#" -gt 0 ] || { printf '[]'; return 0; }
-  talks=$(printf '%s\0' "$@" | LC_ALL=C xargs -0 awk "$FM_ASK_EVENT_LINES" \
+  shift
+  [ "$#" -gt 0 ] || return 0
+  printf '%s\0' "$@" | LC_ALL=C xargs -0 awk "$FM_ASK_EVENT_LINES" \
     | jq -R -c 'index("\t") as $at | .[0:$at] as $f | (.[$at + 1:] | fromjson? // empty)
         | select(type == "object" and (.event == "chat" or .event == "chat_sent"))
-        | . + {root: ($f | rtrimstr(".events"))}' \
-    | jq -s -c --arg mode talk-waiting --argjson now "$epoch" -f "$JQ_PROG") || return 1
+        | . + {root: ($f | rtrimstr(".events"))}'
+}
+
+# The messages of the captain that no line answers, as rows.
+waiting_rows() {  # <derived-records> <now-epoch>
+  local views=$1 epoch=$2 entries talks
+  entries=$(talk_entries "$views") || return 1
+  [ -n "$entries" ] || { printf '[]'; return 0; }
+  talks=$(printf '%s' "$entries" | jq -s -c --arg mode talk-waiting --argjson now "$epoch" -f "$JQ_PROG") || return 1
   printf '%s\n%s\n' "$views" "$talks" | jq -s -c --arg mode waiting-rows -f "$JQ_PROG"
+}
+
+cmd_guide_notes() {
+  local json=0 views entries rows
+  case "${1:-}" in '') ;; --json) json=1; shift ;; *) usage ;; esac
+  [ "$#" -eq 0 ] || usage
+  views=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
+  entries=$(talk_entries "$views") || die "could not read the talks"
+  rows=$(printf '%s\n%s\n' "$views" "$(printf '%s' "$entries" | jq -s -c .)" | jq -s -c --arg mode guide-notes -f "$JQ_PROG") \
+    || die "could not read the talks"
+  if [ "$json" = 1 ]; then
+    printf '%s\n' "$rows"
+  else
+    printf '%s' "$rows" | jq -r '.[] | "\(.at)\t\(.card)\t\(.title)\t\(if .words != "" then "\(.words): " else "" end)\(.text // "" | gsub("\\s+"; " "))"'
+  fi
 }
 
 cmd_waiting() {
@@ -1558,15 +1800,537 @@ cmd_waiting() {
   done
   rows=$(printf '%s' "$rows" | jq -c --arg gone "$gone" '($gone | split("\n")) as $g
     | map(.worker as $w | .gone = ($w != null and ($g | index($w)) != null) | del(.woken))')
+  # A text taken and not recorded as saved or sent waits too.
+  local texts
+  texts=$(printf '%s' "$views" | jq -c --arg mode texts-out --argjson now "$epoch" -f "$JQ_PROG") \
+    || die "could not read the texts that are out"
+  rows=$(printf '%s\n%s\n' "$rows" "$texts" | jq -s -c 'add')
   if [ "$json" = 1 ]; then
     printf '%s\n' "$rows"
   elif [ "$(printf '%s' "$rows" | jq 'length')" -eq 0 ]; then
     printf 'fm-captain-ask: no message of the captain waits\n' >&2
   else
-    printf '%s' "$rows" | jq -r '.[] | "\(.card)\tmessage \(.seq)\t\(.minutes) min\t"
+    printf '%s' "$rows" | jq -r '.[] | if .kind == "text" then
+        "\(.card)\ttext taken\t\(.minutes) min\ttext taken at \(.taken), nothing recorded since. Look in the place first"
+      else "\(.card)\tmessage \(.seq)\t\(.minutes) min\t"
       + (if .gone then "worker gone: answer it yourself" elif .to == "worker" then "worker \(.worker)"
-         elif .to == null then "not handed over" else "leader" end) + "\t\(.text)"'
+         elif .to == null then "not handed over" else "leader" end) + "\t\(.text)" end'
   fi
+}
+
+# --- new versions ------------------------------------------------------------
+# A new version is a new record that revises every question going on, made from
+# the newest one. Its record says which call made it (`revision`), so the same
+# call a second time finds it and writes only what is missing. The talk stays
+# with the card, and code says in it what changed.
+
+# The record an earlier run of the same call made, or nothing.
+made_by() {  # <derived-records> <call>
+  printf '%s' "$1" | jq -r --arg c "$2" \
+    '[.[] | select(.withdrawn_reason == null and .revision.call == $c) | .id] | last // empty'
+}
+
+# The `opened` line of a version whose run was cut right after its record.
+ensure_opened() {  # <id>
+  local sha
+  [ -z "$(jq -R -r 'fromjson? | select(.event == "opened") | .at' "$(events_file "$1")" 2>/dev/null)" ] || return 0
+  sha=$(fm_ask_sha12 "$(record_file "$1")") || die "cannot compute a sha-256 (shasum or sha256sum is required)"
+  fm_ask_event "$ASK_STATE" "$1" opened sha "$sha" || die "could not append the opened event of $1"
+}
+
+call_digest() {  # <json>
+  fm_ask_sha12 <(printf '%s' "$1") || die "cannot compute a sha-256 (shasum or sha256sum is required)"
+}
+
+one_of() {  # <derived-records> <id>
+  printf '%s' "$1" | jq -c --arg id "$2" '.[] | select(.id == $id)'
+}
+
+# Whether every call a card gates is still the one it asked about.
+calls_current() {  # <view>
+  local task identity current
+  while IFS=$'\037' read -r task identity; do
+    [ -n "$task" ] || continue
+    current=$(hold_in_home open "$task" --identity </dev/null 2>/dev/null) || return 1
+    [ "$current" = "$identity" ] || return 1
+  done <<EOF
+$(printf '%s' "$1" | jq -r '.cards[] | .gate | select(. != null) | [.task, .identity] | join("\u001f")')
+EOF
+}
+
+# The questions of a card that go on: a gated one while its call is the one it
+# asked about, an open one that has no gate. Prints their keys as a JSON array,
+# and refuses a call that was closed and held again since.
+live_keys() {  # <view>
+  local view=$1 key task identity state closed current rc keys=''
+  closed=$(printf '%s' "$view" | jq -r '(.closed_tasks - .dealt)[]')
+  while IFS=$'\037' read -r key task identity state; do
+    { [ -n "$key" ] && [ "$state" != superseded ]; } || continue
+    if [ "$task" = - ]; then
+      [ "$state" = open ] || continue
+    else
+      case $'\n'"$closed"$'\n' in *$'\n'"$task"$'\n'*) continue ;; esac
+      rc=0
+      current=$(hold_in_home open "$task" --identity </dev/null 2>/dev/null) || rc=$?
+      case "$rc" in
+        0) [ "$current" = "$identity" ] \
+             || die "the call of $key was closed and held again since this card asked about it: open a new card" ;;
+        1) continue ;;
+        *) die "could not read the task $task" ;;
+      esac
+    fi
+    keys="$keys$key"$'\n'
+  done <<EOF
+$(printf '%s' "$view" | jq -r '.cards[] | [.key, (.gate.task // "-"), (.gate.identity // "-"), .state] | join("\u001f")')
+EOF
+  printf '%s' "$keys" | jq -R -s -c 'split("\n") | map(select(. != ""))'
+}
+
+# Write the next version of the card <view> shows, and say it as `open` does.
+# <view> is the derived record it is made from; a card taken from an older
+# version is added to it with `src` naming that record. The caller holds the
+# write lock and sets:
+#   NEXT_KEYS    JSON array: the keys of <view> that go on
+#   NEXT_CHANGES JSON object merged into `card`
+#   NEXT_LINES   JSON array of the cards that replace a question
+#   NEXT_TITLE   '' keeps the title
+#   NEXT_DRAFT   the address of a draft just saved, or ''
+#   NEXT_TASKS   JSON {gate task of <view>: the row it is now}
+#   NEXT_RENAME  JSON {key of <view>: key it is now}
+#   REVISION     what made this version
+NEXT_KEYS='[]' NEXT_CHANGES='{}' NEXT_LINES='[]' NEXT_TITLE='' NEXT_DRAFT=''
+NEXT_TASKS='{}' NEXT_RENAME='{}' NEXT_ALL=false NEXT_SKIP='[]'
+revise_record() {  # <view>
+  local view=$1 old_id stray next form fixed=false parsed err path file draft checked_at
+  old_id=$(printf '%s' "$view" | jq -r '.id')
+  stray=$(printf '%s' "$NEXT_LINES" | jq -r --argjson k "$NEXT_KEYS" \
+    '[.[] | .key | select(. as $x | any($k[]; . == $x) | not)] | join(", ")') || die "could not read the cards"
+  [ -z "$stray" ] || die "$stray: no open question of this card to replace; a new question is a new card"
+  next=$(jq -n -c --slurpfile r <(printf '%s' "$view") --slurpfile changes <(printf '%s' "$NEXT_CHANGES") \
+      --argjson keys "$NEXT_KEYS" --argjson rename "$NEXT_RENAME" \
+      '{record: $r[0], changes: $changes[0], keys: $keys, rename: $rename}' \
+    | jq -c --arg mode next-card -f "$JQ_PROG") || die "--card-file cannot be merged into the card"
+  form=$(printf '%s' "$next" | jq -r '.file.form // "decision" | tostring')
+  draft=$NEXT_DRAFT
+  [ -n "$draft" ] || draft=$(printf '%s' "$next" | jq -r '.draft // ""')
+  case "$form" in settled|words|live|you) fixed=true ;; esac
+
+  # The questions, in their order; the choices code wrote are written again.
+  local cards card title kind
+  cards=$(printf '%s' "$view" | jq -c --argjson k "$NEXT_KEYS" --argjson lines "$NEXT_LINES" \
+      --argjson rename "$NEXT_RENAME" --argjson fixed "$fixed" '
+    [.cards[] | .key as $key | select(any($k[]; . == $key))
+     | {key: ($rename[$key] // $key)}
+       + (([$lines[] | select(.key == $key)] | .[0])
+          // {question, options: (if $fixed then [] else [.options[] | del(.go, .wait)] end),
+              recommended: (if $fixed then null else .recommended end)}
+          | {question, options, recommended})]') || die "could not read the cards"
+  parsed=$(printf '%s' "$cards" | jq -c --arg mode fixed --arg form "$form" \
+    --argjson draft "$([ -n "$draft" ] && printf true || printf false)" -f "$JQ_PROG") \
+    || die "could not read the cards"
+  err=$(printf '%s' "$parsed" | jq -r '.error // empty')
+  [ -z "$err" ] || die_card "$err."
+  cards=$(printf '%s' "$parsed" | jq -c '.cards')
+
+  # The card, checked as a new one is, without what code fills.
+  file=$(jq -n -c --slurpfile n <(printf '%s' "$next") --slurpfile changes <(printf '%s' "$NEXT_CHANGES") \
+      --argjson cards "$cards" '{file: $n[0].file, changes: $changes[0], cards: $cards}' \
+    | jq -c --arg mode dropped-rows -f "$JQ_PROG") || die "could not read the card"
+  parsed=$(jq -n -c --arg mode card --slurpfile file <(printf '%s' "$file") --argjson flags '{}' -f "$JQ_PROG") \
+    || die "could not check the card"
+  err=$(printf '%s' "$parsed" | jq -r '.error // empty')
+  [ -z "$err" ] || die_card "$err."
+  # A proof file the card named already may have moved since; a new one must be there.
+  while IFS= read -r path; do
+    [ -z "$path" ] || [ -f "$path" ] || die "proof file does not exist: $path"
+  done <<EOF
+$(jq -n -r --slurpfile new <(printf '%s' "$parsed") --slurpfile old <(printf '%s' "$view") \
+    '[$new[0].card.proof[]?.path] - [$old[0].card.proof[]?.path] | .[]')
+EOF
+  checked_at=$(printf '%s' "$view" | jq -r '.card.checked_at // ""')
+  card=$(printf '%s' "$parsed" | jq -c --arg at "$checked_at" --arg draft "$draft" '.card
+    | if $at != "" then .checked_at = $at else . end
+    | if $draft != "" and .message then .message.draft = $draft else . end') || die "could not check the card"
+
+  # The calls, as `open` takes them: a gate on its row, and the go choice where
+  # that row is still a piece of work.
+  local rows gate_specs='' also_specs='' go_specs='' revise_specs='' key new task go src also row
+  rows=$(ask_rows) || die "could not read the backlog"
+  while IFS=$'\037' read -r key new src; do
+    [ -n "$key" ] || continue
+    revise_specs="$revise_specs$src#$key"$'\n'
+  done <<EOF
+$(printf '%s' "$view" | jq -r --argjson k "$NEXT_KEYS" --argjson rename "$NEXT_RENAME" --arg id "$old_id" '
+    .cards[] | .key as $key | select(any($k[]; . == $key)) | [$key, ($rename[$key] // $key), (.src // $id)] | join("\u001f")')
+EOF
+  while IFS=$'\037' read -r new task go also; do
+    [ -n "$new" ] || continue
+    gate_specs="$gate_specs$new=$task"$'\n'
+    row=$(row_kind "$rows" "$task")
+    for src in $also; do
+      case "$src" in *[!A-Za-z0-9._-]*) continue ;; esac
+      hold_in_home open "$src" </dev/null >/dev/null 2>&1 || continue
+      also_specs="$also_specs$new=$src"$'\n'
+      [ "$(row_kind "$rows" "$src")" = captain ] || row=work
+    done
+    { [ "$go" != - ] && [ "$fixed" = false ] && [ "$row" != captain ]; } || continue
+    printf '%s' "$cards" | jq -e --arg k "$new" --arg v "$go" \
+      'any(.[]; .key == $k and any(.options[]; .value == $v))' >/dev/null \
+      || die "the choice that starts the work, \"$go\", is not on the new line of $new: keep its words, or open a new card with --go and --revises $old_id#$new"
+    go_specs="$go_specs$new=$go"$'\n'
+  done <<EOF
+$(printf '%s' "$view" | jq -r --argjson k "$NEXT_KEYS" --argjson rename "$NEXT_RENAME" --argjson tasks "$NEXT_TASKS" '
+    .cards[] | .key as $key | select(any($k[]; . == $key) and .gate != null)
+    | [($rename[$key] // $key), ($tasks[.gate.task] // .gate.task),
+       (([.options[] | select(.go == true) | .value] | .[0]) // "-"),
+       ([.gate.also[]?.task | $tasks[.] // .] | join(" "))] | join("\u001f")')
+EOF
+
+  local role=leader captain_driven=false expires_at origin_task origin_report again='[]' dry_run=0 checked=0 now
+  if [ "$ASK_WORKER" = 1 ]; then
+    role=worker
+    ! fm_driver_marked "$ASK_STATE" "$FM_TASK_ID" || captain_driven=true
+  fi
+  title=$NEXT_TITLE
+  [ -n "$title" ] || title=$(printf '%s' "$view" | jq -r '.title')
+  kind=$(printf '%s' "$view" | jq -r '.kind')
+  expires_at=$(printf '%s' "$view" | jq -c '.expires_at')
+  # A worker's card stays about the worker's task, whoever writes its new version.
+  origin_task=$(printf '%s' "$view" | jq -r '.origin.task // (select(.writer.role == "worker") | .writer.task_id) // ""')
+  origin_report=$(printf '%s' "$view" | jq -r '.origin.report // ""')
+  [ -z "$checked_at" ] || checked=1
+  now=$(fm_ask_now)
+  REVISING=$old_id
+  OLD_VERSION=$(printf '%s' "$view" | jq -c --argjson rename "$NEXT_RENAME" \
+    '{title, cards: [.cards[] | .key = ($rename[.key] // .key)], card}')
+  open_record
+}
+
+# The answers that go along from <view> to the new record <id>, with the replies
+# they came with, each written only where it is not there yet.
+carry_answers() {  # <view> <id>
+  local view=$1 id=$2 events line key have text
+  events=$(jq -n -c --slurpfile old <(printf '%s' "$view") --slurpfile new "$(record_file "$id")" \
+      --argjson rename "$NEXT_RENAME" --argjson skip "$NEXT_SKIP" \
+      '{old: $old[0], new: ($new[0] | {cards, card}), rename: $rename, skip: $skip}' \
+    | jq -c --arg mode carried --argjson all "$NEXT_ALL" -f "$JQ_PROG") || die "could not carry the answers over"
+  [ "$events" != '[]' ] || return 0
+  have=$(jq -R -r 'fromjson? | select(.event == "card_answered") | .key' "$(events_file "$id")" 2>/dev/null)
+  if [ -z "$(jq -R -r 'fromjson? | select(.event == "replied") | .at' "$(events_file "$id")" 2>/dev/null)" ]; then
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      fm_ask_event_line "$ASK_STATE" "$id" "$line" || die "could not record a reply on $id"
+    done <<EOF
+$(printf '%s' "$view" | jq -c --arg at "$(fm_ask_now)" '.id as $from | .replies[] | {at: $at, event: "replied", text: ., from: $from}')
+EOF
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    key=$(printf '%s' "$line" | jq -r '.key')
+    case $'\n'"$have"$'\n' in *$'\n'"$key"$'\n'*) continue ;; esac
+    fm_ask_event_line "$ASK_STATE" "$id" "$line" || die "could not record $key on $id"
+  done <<EOF
+$(printf '%s' "$events" | jq -c '.[]')
+EOF
+}
+
+# One line code writes into a talk for a version of its card, once.
+code_line() {  # <root> <card-id> <kind> <text>
+  local root=$1 id=$2 kind=$3 text=$4
+  [ -z "$(fm_ask_chat_lines "$(events_file "$root")" \
+      | jq -r --arg c "$id" --arg k "$kind" --arg t "$text" \
+        'select(.event == "chat" and .who == "code" and .kind == $k and .card == $c and .text == $t) | .seq')" ] \
+    || return 0
+  fm_ask_chat_append "$ASK_STATE" "$root" \
+    "$(jq -n -c --arg k "$kind" --arg t "$text" --arg c "$id" '{who: "code", kind: $k, text: $t, card: $c}')" \
+    >/dev/null || die "could not write to the talk of $root"
+}
+
+# What a talk holds, as talk-facts reads it.
+talk_facts() {  # <root>
+  fm_ask_chat_lines "$(events_file "$1")" | jq -s -c --arg mode talk-facts -f "$JQ_PROG" \
+    || die "could not read the talk of $1"
+}
+
+# An answer's words from stdin or an option, on their lines and without controls.
+clean_answer() {  # <text>
+  local text
+  text=$(printf '%s' "$1" | jq -R -s -r \
+    'gsub("\r\n?"; "\n") | split("\n") | map(gsub("[\u0001-\u001f\u007f-\u009f]"; " ")) | join("\n")
+     | gsub("^[[:space:]]+|[[:space:]]+$"; "")') || die "could not read the answer"
+  [ -n "$text" ] || die "the answer is empty"
+  [ "$(printf '%s' "$text" | jq -R -s 'length')" -le 1200 ] \
+    || die "the answer is longer than 1200 characters; say it in one to three sentences"
+  printf '%s' "$text"
+}
+
+# The answer and the `changed` line of a new version, after its record.
+finish_revision() {  # <old-view> <new-id> <root> <re> <answer>
+  local old=$1 id=$2 root=$3 re=$4 answer=$5 who=leader rc=0 changed
+  carry_answers "$old" "$id"
+  if [ -n "$re" ]; then
+    [ "$ASK_WORKER" = 0 ] || who=worker
+    append_say "$root" "$who" "$re" "$answer" >/dev/null || rc=$?
+    case "$rc" in
+      0) ;;
+      3) printf 'fm-captain-ask: message %s already had an answer\n' "$re" >&2 ;;
+      *) die "could not record the answer on $root" ;;
+    esac
+  fi
+  changed=$(jq -c '.card.changed // []' "$(record_file "$id")") || die "cannot read $id"
+  [ "$changed" = '[]' ] || code_line "$root" "$id" changed \
+    "Changed: $(printf '%s' "$changed" | jq -r --arg mode changed-words -f "$JQ_PROG")"
+}
+
+cmd_revise() {
+  local id=${1:-} re='' say='' said=0 title='' file='' dash=0
+  [ -n "$id" ] || usage
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --re) [ "$#" -ge 2 ] || usage; re=$2; shift ;;
+      --say) [ "$#" -ge 2 ] || usage; say=$2; said=1; shift ;;
+      --title) [ "$#" -ge 2 ] || usage; title=$2; shift ;;
+      --card-file) [ "$#" -ge 2 ] || usage; file=$2; shift ;;
+      -) dash=1 ;;
+      *) usage ;;
+    esac
+    shift
+  done
+  require_id "$id"
+  [ -z "$title" ] || one_line --title "$title" 120
+  case "$re" in *[!0-9]*|0*) die "--re must be the number of the captain's message" ;; esac
+  { [ -n "$re" ] && [ "$said" = 1 ]; } || { [ -z "$re" ] && [ "$said" = 0 ]; } || die "--re and --say go together"
+  [ "$said" = 0 ] || say=$(clean_answer "$say") || exit 1
+  local changes='{}' lines='[]' parsed err
+  if [ -n "$file" ]; then
+    [ -f "$file" ] || die "--card-file does not exist: $file"
+    changes=$(jq -c -s 'if length == 1 and (.[0] | type) == "object" then .[0] else error("no object") end' \
+      "$file" 2>/dev/null) || die "--card-file must hold one JSON object: $file"
+  fi
+  if [ "$dash" = 1 ]; then
+    parsed=$(jq -R -s -c --arg mode cards -f "$JQ_PROG") || die "could not read the cards"
+    err=$(printf '%s' "$parsed" | jq -r '.error // empty')
+    [ -z "$err" ] || die "$err"
+    lines=$(printf '%s' "$parsed" | jq -c '.cards')
+  fi
+  hold_write_lock
+
+  local views root newest view digest made waiting keys
+  views=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
+  talk_of "$views" "$id" || die "no record $id in this home"
+  root=$TALK_ROOT
+  newest=$TALK_NEWEST
+  view=$(one_of "$views" "$id")
+  if [ "$ASK_WORKER" = 1 ]; then
+    printf '%s' "$views" | jq -e --arg me "$FM_TASK_ID" --arg ids "$TALK_IDS" \
+      '($ids | split("\n")) as $t | any(.[]; .id as $i | any($t[]; . == $i) and .writer.task_id == $me)' >/dev/null \
+      || die "a worker revises only the cards it wrote"
+  fi
+  digest=$(call_digest "$(jq -n -c --arg of "$id" --arg title "$title" --arg re "$re" --arg say "$say" \
+      --slurpfile changes <(printf '%s' "$changes") --argjson lines "$lines" \
+      '{cmd: "revise", $of, $title, $re, $say, changes: $changes[0], $lines}')") || exit 1
+  made=$(made_by "$views" "$digest")
+  if [ -n "$made" ]; then
+    ensure_opened "$made"
+    finish_revision "$view" "$made" "$root" "$re" "$say"
+    print_recorded "$made"
+    return 0
+  fi
+  [ "$id" = "$newest" ] || die "$id is not the newest version of the card: revise $newest"
+  [ "$(printf '%s' "$view" | jq -r '.withdrawn_reason == null')" = true ] \
+    || die "$id is withdrawn: open a new card"
+  [ "$(printf '%s' "$view" | jq '.card != null')" = true ] \
+    || die "$id has no card to revise: open a new one with --revises $id#KEY"
+  waiting=$(talk_facts "$root" | jq -r '.waiting | join(", ")') || exit 1
+  [ -z "$waiting" ] || [ -n "$re" ] \
+    || die "the captain wrote on this card and waits (message $waiting): answer with --re <number> --say <text>"
+  if [ -n "$re" ]; then
+    [ "$(talk_line "$root" "$re" | jq -r '.who')" = owner ] \
+      || die "message $re is no message of the captain on this card"
+  fi
+  # A message that is out says so, before what its unfinished close looks like.
+  local out
+  out=$(text_is_out "$views" "$view") || exit 1
+  [ -z "$out" ] || die "$out"
+  keys=$(live_keys "$view") || exit 1
+  [ "$keys" != '[]' ] || die "the call of this card is closed: open a new card"
+  NEXT_KEYS=$keys NEXT_CHANGES=$changes NEXT_LINES=$lines NEXT_TITLE=$title
+  REVISION=$(jq -n -c --arg of "$id" --arg call "$digest" '{of: $of, from: $of, call: $call}')
+  REFUSE_UNCHANGED=1
+  revise_record "$view"
+  finish_revision "$view" "$RECORD_ID" "$root" "$re" "$say"
+}
+
+# --- the steps of a message --------------------------------------------------
+# The words go out once: `take-text` gives the approved ones to the leader and
+# `drafted` or `sent` records what became of them. Until then no card asks to
+# send them again.
+# A new card may not ask about a message that is out.
+text_is_out() {  # <derived-records> <view>
+  jq -n -c --slurpfile views <(printf '%s' "$1") --slurpfile v <(printf '%s' "$2") \
+    '{views: $views[0], gates: [$v[0].cards[].gate | select(. != null)], revised: [$v[0].id], allow: ""}' \
+    | jq -r --arg mode text-out -f "$JQ_PROG" || die "could not check for a message that is out"
+}
+
+require_link() {  # <link>
+  case "$1" in
+    *[[:space:]]*) die "--link must be an https:// address" ;;
+    https://?*) [ "${#1}" -le 2000 ] || die "--link is longer than 2000 characters" ;;
+    *) die "--link must be an https:// address" ;;
+  esac
+}
+
+# The words the captain approved on <view>: their own, else the card's.
+approved_text() {  # <view>
+  printf '%s' "$1" | jq -j '([.cards[] | .own_text // empty] | .[0]) // .card.message.text // ""'
+}
+
+message_view() {  # <derived-records> <id>
+  local view
+  view=$(one_of "$1" "$2")
+  [ -n "$view" ] || die "no record $2 in this home"
+  [ "$(printf '%s' "$view" | jq -r '.card.form // ""')" = words ] || die "$2 has no message"
+  printf '%s' "$view"
+}
+
+cmd_take_text() {
+  local id=${1:-} where='' cancel=0
+  [ -n "$id" ] || usage
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --not-sent) [ "$#" -ge 2 ] || usage; where=$2; cancel=1; shift ;;
+      *) usage ;;
+    esac
+    shift
+  done
+  leader_only take-text
+  require_id "$id"
+  [ "$cancel" = 0 ] || one_line --not-sent "$where" 300
+  hold_write_lock
+
+  local views view root session at since epoch out
+  views=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
+  view=$(message_view "$views" "$id") || exit 1
+  talk_of "$views" "$id" || die "no record $id in this home"
+  root=$TALK_ROOT
+  session=${FM_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}
+  out=$(printf '%s' "$view" | jq -r 'if .sent != null then "This message went out at \(.sent.at): \(.sent.link)." else "" end')
+  at=$(printf '%s' "$view" | jq -r '.taken.at // ""')
+  if [ "$cancel" = 1 ]; then
+    [ -z "$out" ] || die "$out Nothing to cancel."
+    [ -n "$at" ] || die "no text is out on $id"
+    [ "$(printf '%s' "$views" | jq --arg mode drafted-since --arg id "$id" -f "$JQ_PROG")" = false ] \
+      || die "a draft was saved from this text; it did not go out"
+    epoch=$(fm_ask_iso_epoch "$(fm_ask_now)") || die "cannot read the current time"
+    since=$(fm_ask_iso_epoch "$at") || die "cannot read when the text was taken"
+    [ "$(printf '%s' "$view" | jq -r '.taken.session')" = "$session" ] || [ $((epoch - since)) -ge 900 ] \
+      || die "another session took this text less than 15 minutes ago and may still be sending it"
+    fm_ask_event "$ASK_STATE" "$id" text_not_sent where "$where" || die "could not record it on $id"
+    code_line "$root" "$id" changed "Not sent. The leader looked in $where."
+    printf 'NOT_SENT v1 %s\n' "$id"
+    return 0
+  fi
+  [ "$id" = "$TALK_NEWEST" ] || die "$id is not the newest version of the card: $TALK_NEWEST"
+  [ -z "$out" ] || die "$out"
+  [ -z "$at" ] || die "The text was taken at $at. Look in the place first; when it was not sent: take-text $id --not-sent \"<where you looked>\""
+  out=$(text_is_out "$views" "$view") || exit 1
+  [ -z "$out" ] || die "$out"
+  case "$(printf '%s' "$view" | jq -r '.cards[0].value // ""')" in
+    'save as a draft'|'send it for me') ;;
+    *) die "the captain has not approved this text" ;;
+  esac
+  { [ "$(printf '%s' "$view" | jq -r '.withdrawn_reason == null')" = true ] && calls_current "$view"; } \
+    || die "This call is closed. Nothing may be sent."
+  out=$(talk_facts "$root" | jq -r '.waiting[0] // ""') || exit 1
+  if [ -n "$out" ]; then
+    talk_line "$root" "$out" | jq -r '"message \(.seq): \(.text // "")", (.on[]? | "on \(.where): \(.text)")' >&2
+    die "Answer it first: fm-captain-ask.sh say $id --re $out -"
+  fi
+  fm_ask_event "$ASK_STATE" "$id" text_taken session "$session" || die "could not record it on $id"
+  approved_text "$view"
+}
+
+cmd_drafted() {
+  local id=${1:-} link=''
+  [ -n "$id" ] || usage
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --link) [ "$#" -ge 2 ] || usage; link=$2; shift ;;
+      *) usage ;;
+    esac
+    shift
+  done
+  leader_only drafted
+  require_id "$id"
+  require_link "$link"
+  hold_write_lock
+
+  local views view root digest made keys line out
+  views=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
+  view=$(message_view "$views" "$id") || exit 1
+  talk_of "$views" "$id" || die "no record $id in this home"
+  root=$TALK_ROOT
+  line="Draft saved: $link Press \"I sent it\" after you send it."
+  digest=$(call_digest "$(jq -n -c --arg of "$id" --arg link "$link" '{cmd: "drafted", $of, $link}')") || exit 1
+  made=$(made_by "$views" "$digest")
+  if [ -n "$made" ]; then
+    ensure_opened "$made"
+    code_line "$root" "$made" draft "$line"
+    print_recorded "$made"
+    return 0
+  fi
+  [ "$id" = "$TALK_NEWEST" ] || die "$id is not the newest version of the card: $TALK_NEWEST"
+  [ "$(printf '%s' "$view" | jq -r '.card.message.draft == null')" = true ] || die "$id has a draft already"
+  [ "$(printf '%s' "$view" | jq -r '.sent == null and .taken != null')" = true ] \
+    || die "no text is out on $id: get it with fm-captain-ask.sh take-text $id first"
+  [ "$(printf '%s' "$view" | jq -r '.withdrawn_reason == null')" = true ] || die "$id is withdrawn"
+  keys=$(live_keys "$view") || exit 1
+  [ "$keys" != '[]' ] || die "This call is closed."
+  NEXT_KEYS=$keys
+  NEXT_CHANGES=$(approved_text "$view" | jq -R -s -c '{message: {text: .}}') || die "could not read the message"
+  NEXT_DRAFT=$link
+  REVISION=$(jq -n -c --arg of "$id" --arg call "$digest" '{of: $of, from: $of, call: $call}')
+  TEXT_OUT_ALLOW=$id
+  revise_record "$view"
+  code_line "$root" "$RECORD_ID" draft "$line"
+}
+
+cmd_sent() {
+  local id=${1:-} link=''
+  [ -n "$id" ] || usage
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --link) [ "$#" -ge 2 ] || usage; link=$2; shift ;;
+      *) usage ;;
+    esac
+    shift
+  done
+  leader_only sent
+  require_id "$id"
+  hold_write_lock
+
+  local views view rows task gate STATUS=0 CLOSED=''
+  views=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
+  view=$(message_view "$views" "$id") || exit 1
+  if [ "$(printf '%s' "$view" | jq -r '.sent == null')" = true ]; then
+    [ "$(printf '%s' "$view" | jq -r '.ever_taken')" = true ] \
+      || die "no text was taken from $id: nothing to record as sent"
+    [ "$(printf '%s' "$view" | jq -r '.cards[0].value // ""')" = 'send it for me' ] \
+      || die "the captain did not say send it for me on $id"
+    require_link "$link"
+    fm_ask_event "$ASK_STATE" "$id" sent link "$link" || die "could not record it on $id"
+  fi
+  rows=$(ask_rows) || die "recorded it as sent, but could not read the backlog; run the same command again"
+  for task in $(printf '%s' "$view" | jq -r '[.cards[].gate | select(. != null) | .task] | unique | .[]'); do
+    gate=$(gate_view "$view" "$task" "$rows" false) || die "could not read gate $task of $id"
+    close_gate "$id" "$view" "$gate" 1 false
+  done
+  answered_line "$id" "$CLOSED"
+  exit "$STATUS"
 }
 
 # --- close and bring-back ----------------------------------------------------
@@ -1610,6 +2374,11 @@ cmd_close() {
   ! printf '%s' "$GATE_VIEW" | jq -e --arg t "$GATE_TASK" \
     '.card.form == "you" and any(.cards[]; .gate != null and .gate.task == $t and .value == "I am stuck")' >/dev/null \
     || die "the captain is stuck on gate $GATE_TASK: help, then open the next version of the card"
+  case "$(printf '%s' "$GATE_VIEW" | jq -r --arg t "$GATE_TASK" \
+      'if .card.form == "words" then [.cards[] | select(.gate != null and .gate.task == $t) | .value] | .[0] // "" else "" end')" in
+    'save as a draft') die "the captain asked for a draft: take-text, save it, then fm-captain-ask.sh drafted $id --link <address>" ;;
+    'send it for me') die "the captain asked you to send it: take-text, send it, then fm-captain-ask.sh sent $id --link <address>" ;;
+  esac
   [ "$(printf '%s' "$gate" | jq '.missing | length')" -eq 0 ] \
     || die "gate $GATE_TASK still waits for an answer on $(printf '%s' "$gate" | jq -r '.missing | join(",")')"
   [ "$(printf '%s' "$gate" | jq '.unsettled | length')" -eq 0 ] \
@@ -1647,13 +2416,242 @@ back_id() {  # <task>
   return 1
 }
 
+# Hold a closed task of a card for the captain again: a piece of work still
+# open under its own row, a finished one under a new one. Records the row on
+# <id>, sets BROUGHT to it and returns 1 when it could not be held.
+bring_task() {  # <id> <view> <gate-task> <task> <rows>
+  local id=$1 view=$2 gate_task=$3 task=$4 rows=$5 row state reason new stored title repo
+  BROUGHT=''
+  row=$(printf '%s' "$rows" | jq -c --arg t "$task" '[.[] | select(.id == $t)] | .[0] // {}')
+  state=$(printf '%s' "$row" | jq -r '.state // "done"')
+  reason=$(printf '%s' "$view" | jq -r --arg t "$gate_task" --arg id "$id" '
+    def flat: gsub("\\s+"; " ");
+    ([.cards[] | select(.gate != null and .gate.task == $t)
+      | "\(.question) - recorded answer: \(.value)"] | join("; ")) as $asked
+    | "Brought back after a wrong close. \($asked). Captain wrote: \((.replies | last // "") | flat | .[0:600]) (record \($id))"')
+  local hold_args
+  if [ "$state" = "done" ]; then
+    # A run cut after the hold and before its event left the new row behind.
+    new=$(printf '%s' "$rows" | jq -r --arg t "$task" \
+      '[.[] | select(.captain and .origin == $t and (.id | startswith($t + "-back"))) | .id] | .[0] // empty')
+    if [ -n "$new" ]; then
+      fm_ask_event "$ASK_STATE" "$id" brought_back task "$task" new "$new" \
+        || die "$new is held but could not be recorded on $id"
+      BROUGHT=$new
+      return 0
+    fi
+    new=$(back_id "$task") || die "no free id to bring $task back under"
+    # What `open` kept of the row stands in for one that has been archived.
+    stored=$(printf '%s' "$view" | jq -c --arg t "$task" \
+      '[.cards[].gate | select(. != null) | ., (.also[]?) | select(.task == $t)] | .[0] // {}')
+    title=$(printf '%s' "$row" | jq -r 'if .cut then empty else .title // empty end')
+    [ -n "$title" ] || title=$(printf '%s' "$stored" | jq -r '.title // empty')
+    [ -n "$title" ] || title=$(printf '%s' "$view" | jq -r --arg t "$gate_task" \
+      '[.cards[] | select(.gate != null and .gate.task == $t) | .question] | .[0][0:80]')
+    repo=$(printf '%s' "$row" | jq -r '.repo // empty')
+    [ -n "$repo" ] || repo=$(printf '%s' "$stored" | jq -r '.repo // empty')
+    hold_args=(hold "$new" --title "$title" --reason "$reason" --origin "$task")
+    [ -z "$repo" ] || hold_args+=(--repo "$repo")
+  else
+    new=$task
+    hold_args=(hold "$task" --reason "$reason")
+    [ ! -f "$ASK_STATE/$task.meta" ] \
+      || printf 'fm-captain-ask: warning: a worker already runs %s; stop or steer it\n' "$task" >&2
+  fi
+  hold_in_home "${hold_args[@]}" </dev/null >/dev/null || return 1
+  fm_ask_event "$ASK_STATE" "$id" brought_back task "$task" new "$new" \
+    || die "held $new but could not record it on $id"
+  BROUGHT=$new
+}
+
+# Hand a note to whoever wrote a card: its worker while it runs, else the leader.
+tell_author() {  # <view> <note> <request-id>
+  local task out
+  task=$(printf '%s' "$1" | jq -r 'if .writer.role == "worker" then .writer.task_id // "" else "" end')
+  case "$task" in *[!A-Za-z0-9._-]*) task='' ;; esac
+  if [ -n "$task" ] && [ -f "$ASK_STATE/$task.meta" ]; then
+    out=$(printf '%s' "$2" | run_in_home "$SCRIPT_DIR/fm-send.sh" "$task" --once --json 2>/dev/null) \
+      && [ -n "$(printf '%s\n' "$out" | jq -R -r 'fromjson? | .recorded // empty')" ] && return 0
+  fi
+  printf '%s' "$2" | run_in_home "$SCRIPT_DIR/fm-inbox.sh" note --request-id "$3" --json - >/dev/null 2>&1
+}
+
+# The card a version is made from: the newest one, with the questions of one gate
+# that it no longer carries taken from the record the captain answered.
+with_gate_of() {  # <newest-view> <answered-view> <gate-task>
+  jq -n -c --slurpfile n <(printf '%s' "$1") --slurpfile v <(printf '%s' "$2") --arg t "$3" '
+    $n[0] as $n | $v[0] as $v
+    | [$v.cards[] | select(.gate != null and .gate.task == $t) | .key as $k
+       | select(any($n.cards[]; .key == $k) | not) | . + {src: $v.id}] as $old
+    | $n + {cards: ($n.cards + $old),
+            replies: (if ($old | length) > 0 then ($v.replies + $n.replies | unique) else $n.replies end)}
+    | if .card and $v.card.q then
+        .card.q = ((.card.q // {}) + ($v.card.q | with_entries(select(.key as $k | any($old[]; .key == $k)))))
+      else . end'
+}
+
+# "Not what I meant": the calls of one answer are open again, and the whole card
+# gets one new version with that question open.
+bring_back_card() {  # <id> <key> <json 0|1>
+  local id=$1 key=$2 json=$3 views view root made digest newest base gate gate_task
+  views=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
+  view=$(one_of "$views" "$id")
+  [ -n "$view" ] || die "no record $id in this home"
+  [ "$(printf '%s' "$view" | jq '.card != null')" = true ] \
+    || die "$id has no card to make again: use bring-back $id --gate <task-id>"
+  [ "$(printf '%s' "$view" | jq --arg k "$key" 'any(.cards[]; .key == $k and .value != null and .gate != null)')" = true ] \
+    || die "$key of $id has no answer on a gate to take back"
+  talk_of "$views" "$id" || die "no record $id in this home"
+  root=$TALK_ROOT
+  newest=$TALK_NEWEST
+  digest=$(call_digest "$(jq -n -c --arg of "$id" --arg key "$key" '{cmd: "bring-back", $of, $key}')") || exit 1
+  made=$(made_by "$views" "$digest")
+  if [ -n "$made" ] && hold_in_home open "$(one_of "$views" "$made" | jq -r '.revision.taken_back.gate')" \
+      </dev/null >/dev/null 2>&1; then
+    ensure_opened "$made"
+    finish_taken_back "$views" "$made" "$root" "$json"
+    return 0
+  fi
+
+  # The newest version asks about the key on the row it has now; the answered
+  # record stands in for one it no longer carries.
+  base=$(one_of "$views" "$newest")
+  [ "$(printf '%s' "$base" | jq '.card != null')" = true ] \
+    || die "$newest, the newest version, has no card: use bring-back $id --gate <task-id>"
+  gate=$(printf '%s' "$base" | jq -r --arg k "$key" '[.cards[] | select(.key == $k and .gate != null) | .gate.task] | .[0] // ""')
+  [ -n "$gate" ] || gate=$(printf '%s' "$view" | jq -r --arg k "$key" '.cards[] | select(.key == $k) | .gate.task')
+  [ "$(printf '%s' "$base" | jq -r '.withdrawn_reason == null')" = true ] || die "$newest is withdrawn: open a new card"
+  base=$(with_gate_of "$base" "$view" "$gate") || die "could not read the card"
+  local out
+  out=$(text_is_out "$views" "$base") || exit 1
+  [ -z "$out" ] || die "$out"
+
+  local rows closed task tasks map='{}' new row
+  rows=$(ask_rows) || die "could not read the backlog"
+  closed=$(printf '%s' "$views" | jq -r --arg ids "$TALK_IDS" \
+    '($ids | split("\n")) as $t | [.[] | select(.id as $i | any($t[]; . == $i)) | (.closed_tasks - .dealt)[]] | unique | .[]')
+  tasks=$(printf '%s' "$base" | jq -r --arg t "$gate" \
+    '[.cards[] | select(.gate != null and .gate.task == $t) | .gate.also[]?.task] + [$t] | unique | .[]')
+  row=$(printf '%s' "$rows" | jq -r --arg t "$gate" '[.[] | select(.id == $t) | .state] | .[0] // "done"')
+  if [ "$row" = "done" ] && [ "$(printf '%s' "$base" | jq --arg t "$gate" \
+      'any(.cards[]; .gate != null and .gate.task == $t and .gate.mode == "release")')" = true ]; then
+    die "the work of $gate is finished: bring it back with --gate, and open a new card for it"
+  fi
+  for task in $tasks; do
+    case $'\n'"$closed"$'\n' in
+      *$'\n'"$task"$'\n'*) ;;
+      *) ! hold_in_home open "$task" </dev/null >/dev/null 2>&1 || continue ;;
+    esac
+    new=$(printf '%s' "$views" | jq -r --arg ids "$TALK_IDS" --arg t "$task" \
+      '($ids | split("\n")) as $v | [.[] | select(.id as $i | any($v[]; . == $i)) | .brought_back[]? | select(.task == $t) | .new] | last // ""')
+    if [ -z "$new" ] || ! hold_in_home open "$new" </dev/null >/dev/null 2>&1; then
+      if hold_in_home open "$task" </dev/null >/dev/null 2>&1; then
+        new=$task
+      else
+        bring_task "$id" "$base" "$gate" "$task" "$rows" || die "could not hold $task again"
+        new=$BROUGHT
+      fi
+    fi
+    map=$(printf '%s' "$map" | jq -c --arg t "$task" --arg n "$new" '. + {($t): $n}')
+  done
+
+  # Every question that is still live, and those of the gate taken back.
+  local keys others mine taken renamed k free value
+  others=$(printf '%s' "$base" | jq -c --arg t "$gate" '.cards |= map(select((.gate.task // "") != $t))')
+  keys=$(live_keys "$others") || exit 1
+  keys=$(printf '%s' "$base" | jq -c --arg t "$gate" --argjson live "$keys" \
+    '[.cards[] | .key as $k | select((.gate.task // "") == $t or any($live[]; . == $k)) | $k]')
+  # A key another card took since gets a free one.
+  taken=$(printf '%s' "$views" | jq -c --arg ids "$TALK_IDS" \
+    '($ids | split("\n")) as $t | [.[] | select(.id as $i | any($t[]; . == $i) | not) | .cards[]? | select(.matchable) | .key] | unique')
+  renamed='{}'
+  for k in $(printf '%s' "$keys" | jq -r --argjson taken "$taken" '.[] | select(. as $k | any($taken[]; . == $k))'); do
+    mine=$(printf '%s' "$keys" | jq -c --argjson r "$renamed" 'map(. , ($r[.] // empty))')
+    free=$(printf '%s' "$views" | jq -c --argjson mine "$mine" '. + [{cards: [$mine[] | {key: ., matchable: true}]}]' \
+      | jq -r --arg mode free --argjson n 1 -f "$JQ_PROG") || die "could not find a free key"
+    [ -n "$free" ] || die "no free key for $k"
+    renamed=$(printf '%s' "$renamed" | jq -c --arg k "$k" --arg f "$free" '. + {($k): $f}')
+  done
+  local new_key new_gate
+  new_key=$(printf '%s' "$renamed" | jq -r --arg k "$key" '.[$k] // $k')
+  new_gate=$(printf '%s' "$map" | jq -r --arg t "$gate" '.[$t] // $t')
+  value=$(printf '%s' "$view" | jq -r --arg k "$key" '.cards[] | select(.key == $k) | .value')
+
+  NEXT_KEYS=$keys NEXT_TASKS=$map NEXT_RENAME=$renamed NEXT_ALL=true
+  NEXT_SKIP=$(jq -n -c --arg k "$key" '[$k]')
+  REVISION=$(jq -n -c --arg of "$id" --arg from "$newest" --arg call "$digest" --arg key "$key" --arg now "$new_key" \
+      --arg gate "$new_gate" --arg task "$gate" --arg value "$value" \
+      '{of: $of, from: $from, call: $call, taken_back: {key: $key, now: $now, gate: $gate, task: $task, value: $value}}')
+  revise_record "$base" >/dev/null
+  views=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
+  finish_taken_back "$views" "$RECORD_ID" "$root" "$json"
+}
+
+# What follows the new version of a card that took an answer back, each part
+# only where it is not there yet: the answers that go along, the row it was
+# brought back under, the line in the talk and the note to the author.
+finish_taken_back() {  # <records> <new-id> <root> <json 0|1>
+  local views=$1 made=$2 root=$3 json=$4 record of from key now gate task value view base line
+  record=$(one_of "$views" "$made")
+  IFS=$'\037' read -r of from key now gate task value <<EOF
+$(printf '%s' "$record" | jq -r '.revision | [.of, .from, .taken_back.key, .taken_back.now, .taken_back.gate, .taken_back.task, .taken_back.value] | join("\u001f")')
+EOF
+  view=$(one_of "$views" "$of")
+  base=$(with_gate_of "$(one_of "$views" "$from")" "$view" "$task") || die "could not read the card"
+  NEXT_ALL=true
+  NEXT_SKIP=$(jq -n -c --arg k "$key" '[$k]')
+  NEXT_RENAME=$(jq -n -c --slurpfile b <(printf '%s' "$base") --slurpfile r <(printf '%s' "$record") '
+    [$r[0].revises[] | .key] as $old | [$r[0].cards[] | .key] as $new
+    | [range(0; $old | length) | select($old[.] != $new[.]) | {($old[.]): $new[.]}] | add // {}')
+  carry_answers "$base" "$made"
+  if [ "$(printf '%s' "$view" | jq --arg r "$made" 'any(.brought_back[]?; .record == $r)')" != true ]; then
+    fm_ask_event "$ASK_STATE" "$of" brought_back task "$task" new "$gate" key "$key" record "$made" \
+      || die "could not record the new card on $of"
+  fi
+  line="Taken back: $key = $value"
+  [ "$now" = "$key" ] || line="$line (now $now)"
+  code_line "$root" "$made" taken-back "$line"
+  tell_author "$view" "Taken back: $key = $value was not what the captain meant. Stop acting on it. Undo what can be undone, and say on the card what was already done.
+(Card \"$(printf '%s' "$record" | jq -r '.title')\", now $made.)" "card-taken-back-$made" \
+    || printf 'fm-captain-ask: could not tell the author of the card; tell them yourself\n' >&2
+  if [ "$json" = 1 ]; then
+    jq -n -c --arg id "$made" --arg gate "$gate" '{id: $id, gate: $gate}'
+  else
+    printf 'BROUGHT_BACK v1 %s gate=%s\n' "$made" "$gate"
+  fi
+}
+
 cmd_bring_back() {
-  parse_gate_args "$@"
-  [ $((ARG_GO + ARG_NOSTART)) -eq 0 ] || usage
+  local id=${1:-} task='' key='' card=0 json=0
+  [ -n "$id" ] || usage
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --gate) [ "$#" -ge 2 ] || usage; task=$2; shift ;;
+      --key) [ "$#" -ge 2 ] || usage; key=$2; shift ;;
+      --card) card=1 ;;
+      --json) json=1 ;;
+      *) usage ;;
+    esac
+    shift
+  done
+  require_id "$id"
+  if [ "$card" = 1 ]; then
+    case "$key" in [A-Z][0-9]|[A-Z][0-9][0-9]) ;; *) usage ;; esac
+    [ -z "$task" ] || usage
+  else
+    { [ -n "$task" ] && [ -z "$key" ] && [ "$json" = 0 ]; } || usage
+    require_task_slug "$task" --gate
+  fi
   leader_only bring-back
   hold_write_lock
-  local id=$ARG_ID rows gate task closed prior new row stored state title repo reason STATUS=0 done_any=0
-  gate_of "$id" "$ARG_TASK"
+  if [ "$card" = 1 ]; then
+    bring_back_card "$id" "$key" "$json"
+    return
+  fi
+
+  local rows gate closed prior STATUS=0 done_any=0
+  gate_of "$id" "$task"
   rows=$(ask_rows) || die "could not read the backlog"
   gate=$(gate_view "$GATE_VIEW" "$GATE_TASK" "$rows" false) || die "could not read gate $GATE_TASK of $id"
   closed=$(printf '%s' "$GATE_VIEW" | jq -r '(.closed_tasks - .dealt)[]')
@@ -1669,47 +2667,8 @@ cmd_bring_back() {
       printf 'fm-captain-ask: %s is already held for the captain\n' "$task" >&2
       continue
     fi
-    row=$(printf '%s' "$rows" | jq -c --arg t "$task" '[.[] | select(.id == $t)] | .[0] // {}')
-    state=$(printf '%s' "$row" | jq -r '.state // "done"')
-    reason=$(printf '%s' "$GATE_VIEW" | jq -r --arg t "$GATE_TASK" --arg id "$id" '
-      def flat: gsub("\\s+"; " ");
-      ([.cards[] | select(.gate != null and .gate.task == $t)
-        | "\(.question) - recorded answer: \(.value)"] | join("; ")) as $asked
-      | "Brought back after a wrong close. \($asked). Captain wrote: \((.replies | last // "") | flat | .[0:600]) (record \($id))"')
-    if [ "$state" = "done" ]; then
-      # A run cut after the hold and before its event left the new row behind.
-      new=$(printf '%s' "$rows" | jq -r --arg t "$task" \
-        '[.[] | select(.captain and .origin == $t and (.id | startswith($t + "-back"))) | .id] | .[0] // empty')
-      if [ -n "$new" ]; then
-        fm_ask_event "$ASK_STATE" "$id" brought_back task "$task" new "$new" \
-          || die "$new is held but could not be recorded on $id"
-        printf '%s\n' "$new"
-        continue
-      fi
-      new=$(back_id "$task") || die "no free id to bring $task back under"
-      # What `open` kept of the row stands in for one that has been archived.
-      stored=$(printf '%s' "$GATE_VIEW" | jq -c --arg t "$task" \
-        '[.cards[].gate | select(. != null) | ., (.also[]?) | select(.task == $t)] | .[0] // {}')
-      title=$(printf '%s' "$row" | jq -r 'if .cut then empty else .title // empty end')
-      [ -n "$title" ] || title=$(printf '%s' "$stored" | jq -r '.title // empty')
-      [ -n "$title" ] || title=$(printf '%s' "$GATE_VIEW" | jq -r --arg t "$GATE_TASK" \
-        '[.cards[] | select(.gate != null and .gate.task == $t) | .question] | .[0][0:80]')
-      repo=$(printf '%s' "$row" | jq -r '.repo // empty')
-      [ -n "$repo" ] || repo=$(printf '%s' "$stored" | jq -r '.repo // empty')
-      local hold_args
-      hold_args=(hold "$new" --title "$title" --reason "$reason" --origin "$task")
-      [ -z "$repo" ] || hold_args+=(--repo "$repo")
-    else
-      new=$task
-      local hold_args
-      hold_args=(hold "$task" --reason "$reason")
-      [ ! -f "$ASK_STATE/$task.meta" ] \
-        || printf 'fm-captain-ask: warning: a worker already runs %s; stop or steer it\n' "$task" >&2
-    fi
-    if hold_in_home "${hold_args[@]}" </dev/null >/dev/null; then
-      fm_ask_event "$ASK_STATE" "$id" brought_back task "$task" new "$new" \
-        || die "held $new but could not record it on $id"
-      printf '%s\n' "$new"
+    if bring_task "$id" "$GATE_VIEW" "$GATE_TASK" "$task" "$rows"; then
+      printf '%s\n' "$BROUGHT"
     else
       printf 'fm-captain-ask: could not hold %s again\n' "$task" >&2
       STATUS=1
@@ -2007,8 +2966,13 @@ cmd_check() {
 
 case "$CMD" in
   chat) cmd_chat "$@" ;;
+  revise) cmd_revise "$@" ;;
+  take-text) cmd_take_text "$@" ;;
+  drafted) cmd_drafted "$@" ;;
+  sent) cmd_sent "$@" ;;
   say) cmd_say "$@" ;;
   waiting) cmd_waiting "$@" ;;
+  guide-notes) cmd_guide_notes "$@" ;;
   open) cmd_open "$@" ;;
   answered) cmd_answered "$@" ;;
   close) cmd_close "$@" ;;

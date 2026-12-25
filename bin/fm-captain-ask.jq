@@ -29,7 +29,8 @@
 #   chat-input    the captain's message as JSON on stdin -> {text, on} or {error: ...}
 #   talk          derived records on stdin, --arg id: {root, newest, say, ids} of
 #                 that card's talk, or {error: "gone"}
-#   talk-carry    derived records on stdin, --argjson rev, card: the card with the
+#   talk-carry    derived records on stdin, --argjson rev, --slurpfile new: that
+#                 card with the
 #                 talk of what it replaces
 #   chat-note     [newest record, message] on stdin (-s), --arg say, --arg ask: the
 #                 words the card's author is given
@@ -39,6 +40,23 @@
 #                 `waiting` prints
 #   settle        one derived record on stdin, --arg key, --arg value: why words
 #                 may not settle that question, or nothing
+#   next-card     {record, changes, keys, rename} on stdin: the next version's
+#                 card file and the draft that still stands
+#   dropped-rows  {file, changes, cards} on stdin: that file without the table
+#                 rows of choices the new lines dropped
+#   changed       {old, new} on stdin: the parts that differ, as contract K7 names them
+#   changed-words those names on stdin: the same in words
+#   carried       {old, new, rename, skip} on stdin, --argjson all: the answers
+#                 that go along to the next version, as events
+#   text-out      {views, gates, revised, allow} on stdin: why a message is out,
+#                 or ""
+#   texts-out     derived records on stdin, --argjson now: texts taken with
+#                 nothing recorded since
+#   drafted-since derived records on stdin, --arg id: whether a version with a
+#                 draft was made from that one
+#   talk-facts    one talk's lines on stdin (-s): what waits and what was said
+#   guide-notes   [derived records, chat lines] on stdin (-s): the comments for
+#                 the next card, newest first
 # Plain jq 1.6 constructs only, so the same file runs on every supported jq.
 
 def trim: gsub("^[[:space:]]+"; "") | gsub("[[:space:]]+$"; "");
@@ -140,12 +158,15 @@ def kind_names: "decision, compare, work, settled, words, live or you";
 
 # The choices only code writes, the two that follow a draft (F12) with them.
 # `later` and `still-open` keep a call open on any kind, so a leader may list them.
+# A message with a saved draft asks what became of it.
+def draft_choices: [choice("I sent it"), waits("throw it away")];
+
 def reserved:
-  [(kinds[] | .fixed // [] | .[] | .value), "I sent it", "throw it away"]
+  [(kinds[] | .fixed // [] | .[] | .value), (draft_choices[] | .value)]
   | map(ascii_downcase) | unique - ["still-open"];
 
-def fixed_mode($form):
-  kinds[$form].fixed as $f
+def fixed_mode($form; $draft):
+  (if $draft then draft_choices else kinds[$form].fixed end) as $f
   | if $f == null then {cards: .}
     elif any(.[]; (.options | length) > 0)
     then {error: "the choices of this kind are fixed: give only `KEY | question`"}
@@ -482,8 +503,9 @@ def render_mode:
                               (if .stops then "Stops: \(.stops)" else empty end))])
      else empty end),
     (if $c.message then
-       "The message\(if $c.message.to then " to \($c.message.to)" else "" end)\(if $c.message.place then ", in \($c.message.place)" else "" end)\(if $c.message.readers then ", read by \($c.message.readers)" else "" end):",
-       (($c.message.text // "") | split("\n")[] | "> \(.)"),
+       ([$cards[] | .own_text // empty] | .[0]) as $own
+       | "The message\(if $c.message.to then " to \($c.message.to)" else "" end)\(if $c.message.place then ", in \($c.message.place)" else "" end)\(if $c.message.readers then ", read by \($c.message.readers)" else "" end)\(if $own then ", in the captain's words" else "" end):",
+       (($own // $c.message.text // "") | sub("\n+$"; "") | split("\n")[] | if . == "" then ">" else "> \(.)" end),
        (if $c.message.reply_to then "It replies to: \($c.message.reply_to)" else empty end),
        (if $c.message.link then "Link: \($c.message.link)" else empty end)
      else empty end),
@@ -514,6 +536,8 @@ def plain: lower | gsub("[[:punct:]]+"; " ") | gsub("[[:space:]]+"; " ") | trim;
 # answer, an answer taken back with `bring-back` is gone, and one copied from an
 # older version is not one of its own. A call the leader dealt with and left held
 # (`close --no-start`) was answered all the same.
+# A newer version holds a copy of an answer that waited: the copy and its first
+# one are one answer, closed or taken back when any version says so.
 def answers_mode($family):
   (reduce $family[] as $id ({}; .[$id] = true)) as $in
   | [.[] | . as $v
@@ -522,13 +546,21 @@ def answers_mode($family):
                   $in[.] == true))
      | ($v.closed_tasks // []) as $closed
      | ([$v.brought_back[]?.task]) as $back
-     | $v.cards[]? | select(.value != null and .value != "later" and .copied != true)
-     | select(.gate == null or (.gate.task as $t | any($back[]; . == $t) | not))
-     | {ask: $v.id, key: .key, at: .answered_at, question: .question, value: .value, note: .note,
+     | $v.cards[]? | select(.value != null and .value != "later")
+     | {ask: (.answer_event.from // $v.id), key: .key, copied: (.copied == true), at: .answered_at,
+        question: .question, value: .value, note: .note,
         form: (($v.card | objects | .form | strings) // null),
+        back: (.gate != null and (.gate.task as $t | any($back[]; . == $t))),
         closed: (.gate != null and (.gate.task as $t | any($closed[]; . == $t))),
         tasks: [.gate | select(. != null) | .task, (.also[]?.task)],
         work: (.gate != null and (.gate.mode == "release" or any(.gate.also[]?; .mode == "release")))}]
+  | group_by([.ask, .key])
+  | map(select(any(.[]; .back) | not)
+        | any(.[]; .closed) as $closed | any(.[]; .work) as $work | [.[].tasks[]] as $tasks
+        | (map(select(.copied | not)) | .[0] // empty)
+        | .closed = $closed | .work = $work
+        | .tasks = reduce $tasks[] as $t (.tasks; if index([$t]) then . else . + [$t] end)
+        | del(.copied, .back))
   | sort_by(.at) | reverse;
 
 def before_lines:
@@ -643,8 +675,9 @@ def read_events($cards):
   | reduce .[] as $e ({note: null, answers: {}, real: {}, nostart: {}};
       if $e.event == "replied" then .note = (($e.text // "") | note_of)
       elif $e.event == "card_answered" and ($e.key | type) == "string" then
-        {value: $e.value,
-         note: (if ($e | has("note")) then (if $e.note == "" then null else $e.note end) else .note end)} as $now
+        ({value: $e.value,
+          note: (if ($e | has("note")) then (if $e.note == "" then null else $e.note end) else .note end)}
+         + (if ($e.text | type) == "string" then {text: $e.text} else {} end)) as $now
         | (if .answers[$e.key] != null and .answers[$e.key] != $now
            then reduce ($tasks_of[$e.key] // [])[] as $t (.; del(.nostart[$t]))
            else . end)
@@ -679,12 +712,23 @@ def card_view($r; $events; $said; $revised; $dropped; $now; $gates):
       value: (if ($ans | length) > 0 then ($ans | last | .value) else null end),
       answered_at: (if ($ans | length) > 0 then ($ans | last | .at) else null end),
       copied: (($ans | length) > 0 and ($ans | last | .from) != null),
+      answer_event: (if ($ans | length) > 0 then ($ans | last | del(.event, .key)) else null end),
       note: ($said.answers[$c.key].note // null),
       gate_closed: ($done or ($c.gate != null and $said.nostart[$c.gate.task // ""] != null)),
       matchable: ($state == "open" or ($state == "answered" and $c.gate != null and ($done | not)))
     }
   # Code wrote these choices, so a typed reply may spell them in any case.
-  + (if kinds[($r.card | objects | .form | strings) // ""].fixed != null then {spelled: true} else {} end);
+  + (if kinds[($r.card | objects | .form | strings) // ""].fixed != null then {spelled: true} else {} end)
+  # The captain's own words for a message, which came with the newest answer.
+  + (if ($said.answers[$c.key].text | type) == "string" then {own_text: $said.answers[$c.key].text} else {} end);
+
+# Where the text of a message is: taken and not put back, and sent.
+def text_state:
+  ([.[] | select(.event == "text_taken" or .event == "text_not_sent")] | last) as $last
+  | {ever_taken: any(.[]; .event == "text_taken"),
+     taken: (if $last.event == "text_taken" then {at: $last.at, session: ($last.session // "")} else null end),
+     sent: ([.[] | select(.event == "sent")] | first
+            | if . == null then null else {at: .at, link: (.link // "")} end)};
 
 def record_state($cards):
   ($cards | map(select(.state == "open")) | length) as $open
@@ -721,9 +765,9 @@ def derive_mode($now; $gates):
           has_chat: ($events | any(.event == "chat")),
           dealt: ($said.nostart | keys),
           dealt_at: $said.nostart,
-          brought_back: ($events | map(select(.event == "brought_back") | {task, new})),
+          brought_back: ($events | map(select(.event == "brought_back") | {task, new, key, record})),
           opened_sha: ($events | map(select(.event == "opened")) | (first // {}) | .sha // null)
-        })) as $views
+        } + ($events | text_state))) as $views
   | ($recs - $good | map({id: ((.file // "unknown") | fkey), state: (if .unreadable then "unreadable" else "unsupported" end),
                           schema: (.record.schema? // null), cards: []})) as $skipped
   | ($views + $skipped) | sort_by([(.created_at // ""), .id]);
@@ -987,6 +1031,8 @@ def chat_note_mode($say; $ask):
     + (if ($on | length) == 0 then []
        else ["About these parts of the card:"]
          + ($on | to_entries | map("> \(.key + 1). \(.value.where)\(if .value.words != "" then ", \"\(.value.words)\"" else "" end): \(.value.text)")) end)
+    + (if $r.card.form == "words" and any($r.cards[]; .own_text != null)
+       then ["The captain changed the words. `show \($say) --card` prints their version."] else [] end)
     + ["Never run `answered` on these words, also when they look like `E6=...`."]
     + (if $line | guide_only then ["For your next card. No answer needed."]
        else ["Answer in one to three sentences: \($ask) say \($say) --re \($line.seq) -"]
@@ -1041,10 +1087,188 @@ def settle_mode($key; $value):
     elif $c.state != "open" then "\($key) has an answer or is closed (\($c.state)); an answer by button is never replaced by words"
     else empty end;
 
+# --- a new version -----------------------------------------------------------
+# Objects field by field, lists as a whole, and null removes a field.
+def merged($change):
+  if ($change | type) != "object" or type != "object" then $change
+  else reduce ($change | keys_unsorted[]) as $k (.;
+    if $change[$k] == null then del(.[$k])
+    else .[$k] = (.[$k] | merged($change[$k])) end)
+  end;
+
+# A stored card as a writer would give it: without what code fills.
+def as_written:
+  del(.covers, .checked_at, .changed, .talk)
+  | if .message then del(.message.draft) else . end
+  | if .earlier then .earlier |= map(del(.value, .at)) else . end;
+
+def draft_keeps: ["text", "to", "place", "link", "reply_to"];
+
+# {record, changes, keys, rename} -> {file, draft}: the card file of the next
+# version and the draft that still stands. $own is the captain's own words for
+# the message, $keys the questions that go on.
+def next_card:
+  .record as $r | .changes as $change | .rename as $rename | .keys as $keys
+  | ([$r.cards[] | .own_text // empty] | .[0]) as $own
+  | ($r.card | as_written) as $old
+  | ($old
+     | if .q then
+         .q |= (with_entries(select(.key as $k | any($keys[]; . == $k)))
+                | with_entries(.key |= ($rename[.] // .)))
+       else . end
+     | if $own and .message then .message.text = $own else . end) as $base
+  | ($base | merged($change)) as $new
+  | {file: $new,
+     draft: (if $r.card.message.draft != null
+                and all(draft_keeps[]; . as $f | $new.message[$f] == $r.card.message[$f])
+             then $r.card.message.draft else null end)};
+
+# A choice the new lines dropped takes its table row with it, unless the writer
+# names it. {file, changes, cards} -> file.
+def without_dropped_rows:
+  .changes as $change | .cards as $cards | .file
+  | if .q then
+      .q |= with_entries(.key as $k
+        | ([$cards[] | select(.key == $k) | .options[]?.value]) as $values
+        | if .value.choices then
+            .value.choices |= with_entries(select(.key as $v
+              | any($values[]; . == $v) or ($change.q[$k].choices // {} | has($v))))
+          else . end)
+    else . end;
+
+# What differs between two versions, in the names a comment uses (contract K7).
+# {old, new: {title, cards, card}}
+def changed_names:
+  .old as $o | .new as $n | ($o.card // {}) as $a | ($n.card // {}) as $b
+  | def card_fields: ["asked", "advice", "serious", "notice", "earlier", "facts", "drawing", "work",
+                      "live", "steps", "check", "message"];
+    def plain_earlier: (. // []) | map(del(.value, .at));
+    ([(if $o.title != $n.title then "title" else empty end),
+      (card_fields[] as $f
+       | if $f == "earlier" then (if ($a.earlier | plain_earlier) != ($b.earlier | plain_earlier) then $f else empty end)
+         elif $a[$f] != $b[$f] then $f else empty end),
+      ($n.cards[] as $c | ([$o.cards[] | select(.key == $c.key)] | .[0]) as $was
+       | select($was != null)
+       | (if $was.question != $c.question or ($a.q[$c.key].because != $b.q[$c.key].because) then $c.key else empty end),
+         (([$was.options[]?.value, $c.options[]?.value]
+           | reduce .[] as $v ([]; if index([$v]) then . else . + [$v] end))[] as $v
+          | ([$was.options[]? | select(.value == $v) | del(.wait)] | .[0]) as $x
+          | ([$c.options[]? | select(.value == $v) | del(.wait)] | .[0]) as $y
+          | select($x != $y or $a.q[$c.key].choices[$v] != $b.q[$c.key].choices[$v])
+          | "\($c.key).\($v)"),
+         (if $a.q[$c.key].trade != $b.q[$c.key].trade then "trade" else empty end)),
+      (("fits", "wrong", "undo", "source") as $f
+       | if ($a.folds[$f] // []) != ($b.folds[$f] // []) then "fold.\($f)" else empty end),
+      (if any(("form", "short", "why", "proof", "rank", "back", "old", "since"); $a[.] != $b[.])
+       then "card" else empty end)]
+     | reduce .[] as $x ([]; if index([$x]) then . else . + [$x] end) | .[0:12]);
+
+def changed_words:
+  {title: "the title", asked: "what you asked", advice: "the advice", serious: "how serious it is",
+   notice: "what you would notice", earlier: "your earlier answers", facts: "the facts", drawing: "the drawing",
+   work: "the work", live: "the live change", steps: "the steps", check: "the check", trade: "the trade-offs",
+   message: "the message", "fold.fits": "How This Fits", "fold.wrong": "What Could Go Wrong",
+   "fold.undo": "How to Undo It", "fold.source": "Where This Comes From", card: "the card"} as $words
+  | map($words[.]
+        // (if test("^[A-Z][0-9]{1,2}$") then "question \(.)"
+            else "the choice \"\(sub("^[A-Z][0-9]{1,2}\\."; ""))\"" end))
+  | join(", ");
+
+# The events that carry the answers of <old record> to its next version. An
+# answer goes along while its gate still waits for another question, unless the
+# question changed. When every question of a gate has its answer, all start
+# open. $all carries every answer ($skip aside), as a taken-back one needs.
+# {old, new: {cards, card}, rename, skip} with --argjson all
+def carried($all):
+  .old as $old | .new as $new | .rename as $rename | .skip as $skip
+  | ($old.card.form == "words" and $old.card.message != ($new.card.message | del(.draft))) as $reworded
+  | ($old.card.work != $new.card.work) as $reworked
+  | [$old.cards[] | . as $c | ($rename[$c.key] // $c.key) as $key
+     | ([$new.cards[] | select(.key == $key)] | .[0]) as $now
+     | select($now != null) | {c: $c, now: $now, key: $key}] as $pairs
+  | [$pairs[] | . as $p
+     | $p.c as $c | $p.now as $now
+     | select($c.value != null and (any($skip[]; . == $c.key) | not))
+     | select($all or ($c.gate != null
+              and any($pairs[]; .c.gate.task == $c.gate.task and .c.value == null)))
+     | ([$c.options[]? | select(.value == $c.value)] | .[0]) as $chosen
+     | select($all or ($c.question == $now.question
+              and ($chosen == null or any($now.options[]?; .value == $c.value))
+              and ($reworded | not)
+              and ($chosen.go != true or ($reworked | not))))
+     | ($c.answer_event // {}) as $e
+     | {event: "card_answered", key: $p.key, value: $c.value, note: ($c.note // ""),
+        at: $e.at, from: ($e.from // $old.id)}
+       + ($e | with_entries(select(.key == "by" or .key == "re" or .key == "text" or .key == "text_sha")))];
+
+# Whether a message of this home's records is out, so no new card may ask to
+# send it again. {views, gates, revised, allow}: the records behind `revised`
+# are the same card, the others only share a call; `allow` is the record a draft
+# is being recorded from.
+def made_from($views; $id; $seen):
+  [$views[] | select(.withdrawn_reason == null and any(.revises[]?; .id == $id)) | .id
+   | select(. as $i | $seen | index($i) | not)]
+  | . as $next | . + [$next[] as $n | made_from($views; $n; $seen + $next)[]] ;
+
+def drafted_since($views; $id):
+  made_from($views; $id; [$id]) as $ids
+  | any($views[]; .id as $i | ($ids | index($i)) != null and .card.message.draft != null);
+
+def stamp_of: (. // "") | split("#")[0];
+
+def text_out:
+  .views as $views | INDEX($views[]; .id) as $by | (.revised | talk_ancestors($by)) as $chain
+  | ([.gates[] | ., (.also[]?) | {key: .task, value: .identity}] | from_entries) as $tasks
+  | .allow as $allow
+  | [$views[] | . as $v | select($v.taken != null or $v.sent != null)
+     | select($v.id != $allow or $v.sent != null)
+     | (any($chain[]; . == $v.id)) as $same
+     | ([$v.cards[]?.gate | select(. != null) | {task, identity}, (.also[]? | {task, identity})
+         | select($tasks[.task] != null)]) as $shared
+     | select($same or ($shared | length) > 0)
+     | if $v.sent != null then
+         select($same or any($shared[]; (.identity | stamp_of) == ($tasks[.task] | stamp_of)))
+         | "This message went out at \($v.sent.at): \($v.sent.link). Run `sent \($v.id)` again to finish closing."
+       else
+         select(drafted_since($views; $v.id) | not)
+         | "The text was taken at \($v.taken.at). Look in the place first. When it was sent: `sent \($v.id) --link <address>`. When it was not: `take-text \($v.id) --not-sent \"<where you looked>\"`"
+       end]
+  | .[0] // "";
+
+# Texts that were taken and nothing was recorded about since, oldest first.
+def texts_out($now):
+  . as $views
+  | [.[] | select(.taken != null and .sent == null) | select(drafted_since($views; .id) | not)
+     | {card: .id, title, kind: "text", taken: .taken.at,
+        minutes: ((($now - (.taken.at | fromdateiso8601)) / 60) | floor)}
+     | select(.minutes >= 15)]
+  | sort_by([-.minutes, .card]);
+
+# What one talk holds against an answer given past the captain: the lines of it
+# (-s) -> {waiting: [seq], remark: bool, said: text}.
+def talk_facts:
+  ([.[] | select(.event == "chat" and .who != "owner") | .re | numbers] | max // 0) as $done
+  | [.[] | select(.event == "chat" and .who == "owner")] as $mine
+  | [$mine[] | select(.seq > $done and (guide_only | not))] as $waiting
+  | {waiting: [$waiting[] | .seq],
+     remark: any($waiting[]; any(.on[]?; .where == "message")),
+     said: ([$mine[] | .text // "", (.on[]? | .text // "")] | join("\n"))};
+
+# "This card missed something": the captain's comments for the next card.
+def guide_notes:
+  . as [$views, $lines]
+  | (INDEX($views[]; .id)) as $by
+  | [$lines[] | select(.event == "chat" and .who == "owner") | . as $l
+     | select($by[$l.root] != null)
+     | $l.on[]? | select(.where == "guide")
+     | {card: ($l.root | . as $root | talk_newest($views; [$root])), at: $l.at, seq: $l.seq, words: (.words // ""), text}
+     | . + {title: $by[.card].title}]
+  | sort_by([.at, .seq]) | reverse;
+
 $ARGS.named as $a
 | if $a.mode == "cards" then cards_mode
   elif $a.mode == "card" then card_mode($a.file; $a.flags)
-  elif $a.mode == "fixed" then fixed_mode($a.form)
+  elif $a.mode == "fixed" then fixed_mode($a.form; $a.draft // false)
   elif $a.mode == "check" then check_mode($a.checked)
   elif $a.mode == "template" then template_mode($a.form)
   elif $a.mode == "render" then render_mode
@@ -1061,9 +1285,19 @@ $ARGS.named as $a
   elif $a.mode == "chat-input" then chat_input_mode
   elif $a.mode == "talk" then talk_mode($a.id)
   elif $a.mode == "chat-note" then chat_note_mode($a.say; $a.ask)
-  elif $a.mode == "talk-carry" then talk_carry_mode($a.rev; $a.card)
+  elif $a.mode == "talk-carry" then talk_carry_mode($a.rev; $a.new[0])
   elif $a.mode == "waiting-rows" then waiting_rows_mode
   elif $a.mode == "talk-waiting" then talk_waiting_mode($a.now)
   elif $a.mode == "settle" then settle_mode($a.key; $a.value)
+  elif $a.mode == "next-card" then next_card
+  elif $a.mode == "dropped-rows" then without_dropped_rows
+  elif $a.mode == "changed" then changed_names
+  elif $a.mode == "changed-words" then changed_words
+  elif $a.mode == "carried" then carried($a.all)
+  elif $a.mode == "text-out" then text_out
+  elif $a.mode == "texts-out" then texts_out($a.now)
+  elif $a.mode == "drafted-since" then drafted_since(.; $a.id)
+  elif $a.mode == "talk-facts" then talk_facts
+  elif $a.mode == "guide-notes" then guide_notes
   else derive_mode($a.now // ""; $a.gates // {})
   end

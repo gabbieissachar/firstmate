@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for the chat on a card (bin/fm-captain-ask.sh chat, say and waiting):
 # a question is kept once, reaches the card's author and is never an answer, and
-# words settle only a plain question. Every case runs in a scratch home built
+# words settle only a plain question. Then what follows it: a new version of a
+# card (revise, bring-back --card) and what a card missed (guide-notes). Every case runs in a scratch home built
 # here; nothing reads or writes a real home's backlog, state or wake queue.
 set -u
 
@@ -566,12 +567,280 @@ test_the_write_lock_holds_answers_but_never_a_question() {
   out=$(ask "$home" withdraw "$id" --reason "no longer asked" 2>&1); status=$?
   expect_code 75 "$status" "a writer gives up after 20 seconds: $out"
   assert_contains "$out" "another answer is being recorded; try again" "and says why"
+  local n=0 pids=''
+  for out in "take-text $id" "drafted $id --link https://x.example/d" "sent $id" "revise $id --title x" \
+    "bring-back $id --key B1 --card"; do
+    n=$((n + 1))
+    # shellcheck disable=SC2086 # The words are the command line.
+    ( ask "$home" $out >/dev/null 2>&1; printf '%s' "$?" > "$home/lock-$n" ) &
+    pids="$pids $!"
+  done
+  # shellcheck disable=SC2086 # One word per process.
+  wait $pids
+  assert_equals '75 75 75 75 75' "$(cat "$home"/lock-[1-5] | sed 's/75/75 /g' | sed 's/ $//')" \
+    "every new version and every step of a message takes the lock too"
   kill "$holder" 2>/dev/null || true
   wait "$holder" 2>/dev/null || true
   pass "write lock: answers and new versions wait, a question and its plain answer do not"
 }
 
+# --- new versions and messages ------------------------------------------------
+
+# The last line of a command's output, as a new record's id.
+new_version() {  # <home> <args...>   (stdin passes through)
+  local home=$1 out
+  shift
+  out=$(ask "$home" "$@" 2>&1) || fail "$1 failed: $out"
+  id_of "$out"
+}
+
+view_of() {  # <home> <id> <jq filter>
+  ask "$1" show "$2" --json | jq -r "$3"
+}
+
+press() {  # <home> <id> <reply>
+  printf '%s\n' "$3" | ask "$1" answered "$2" --choices-only 2>&1
+}
+
+change_file() {  # <home> <json>
+  printf '%s\n' "$2" > "$1/changes.json"
+  printf '%s' "$1/changes.json"
+}
+
+test_a_new_version_keeps_the_answer_that_waits_and_the_talk() {
+  local home id next third out first changes
+  home=$(chat_home new-version)
+  id=$(store_card "$home")
+  out=$(press "$home" "$id" 'B1=local') || fail "answered failed: $out"
+  first=$(view_of "$home" "$id" '.cards[0].answered_at')
+  changes=$(change_file "$home" '{"advice":"Take the second."}')
+  next=$(new_version "$home" revise "$id" --card-file "$changes")
+  assert_equals 'answered local true' "$(view_of "$home" "$next" '.cards[0] | "\(.state) \(.value) \(.copied)"')" \
+    "the answer that waits for B2 goes along"
+  assert_equals "$id $first" "$(view_of "$home" "$next" '.cards[0].answer_event | "\(.from) \(.at)"')" \
+    "with where it was given and when"
+  assert_equals "$id" "$(view_of "$home" "$next" '.card.talk')" "the talk stays with the first record"
+  assert_equals '["advice"]' "$(view_of "$home" "$next" '.card.changed | tojson')" "code says what changed"
+  assert_equals 'Changed: the advice' "$(talk_of_record "$home" "$id" '.[-1].text' | jq -r .)" "in the talk too"
+
+  # A repeat writes only what a cut run left out.
+  : > "$home/state/ask-records/$next.events.cut"
+  grep -v -e '"event":"card_answered"' -e '"event":"opened"' "$home/state/ask-records/$next.events" \
+    > "$home/state/ask-records/$next.events.cut"
+  cat "$home/state/ask-records/$next.events.cut" > "$home/state/ask-records/$next.events"
+  assert_equals "$next" "$(new_version "$home" revise "$id" --card-file "$changes")" "the same call finds its version"
+  assert_equals 'answered local' "$(view_of "$home" "$next" '.cards[0] | "\(.state) \(.value)"')" "and writes the answer again"
+  out=$(ask "$home" check "$next" 2>&1) || fail "the version was never marked as recorded: $out"
+  assert_equals 1 "$(talk_of_record "$home" "$id" 'length')" "but not the line twice"
+  assert_equals 2 "$(records_in "$home")" "and no third record"
+
+  third=$(printf 'B2 | Which name now? | brief -- b | verbose -- v\n' | new_version "$home" revise "$next" -)
+  assert_equals 'answered open' "$(view_of "$home" "$third" '[.cards[].state] | join(" ")')" "a replaced question opens"
+  assert_equals "$id" "$(view_of "$home" "$third" '.card.talk')" "three versions, one talk"
+  assert_contains "$(view_of "$home" "$third" '.card.changed | join(" ")')" "B2" "and names the question"
+  out=$(press "$home" "$third" 'B2=brief') || fail "answered failed: $out"
+  assert_contains "$out" "gate ask-a: closed" "the last answer closes the call"
+  pass "revise: the answer that waits goes along, the talk stays, a repeat only finishes"
+}
+
+test_a_changed_question_or_a_full_gate_starts_open() {
+  local home id next out
+  home=$(chat_home reopened)
+  id=$(store_card "$home")
+  out=$(press "$home" "$id" 'B1=local') || fail "answered failed: $out"
+  next=$(printf 'B1 | Which store for the logs? | local -- fast* | cloud -- shared\n' | new_version "$home" revise "$id" -)
+  assert_equals 'open open' "$(view_of "$home" "$next" '[.cards[].state] | join(" ")')" \
+    "an answer to other words does not go along"
+
+  out=$(press "$home" "$next" 'B1=the old disk; B2=short') || fail "answered failed: $out"
+  assert_contains "$out" "free text" "free text waits for the leader"
+  next=$(new_version "$home" revise "$next" --title "Store again")
+  assert_equals 'open open' "$(view_of "$home" "$next" '[.cards[].state] | join(" ")')" \
+    "when every question of a gate has an answer all start open"
+  pass "revise: a changed question and a fully answered gate start open"
+}
+
+test_what_revise_refuses() {
+  local home id next out seq
+  home=$(chat_home refused)
+  id=$(store_card "$home")
+  out=$(ask "$home" revise "$id" 2>&1) && fail "nothing changed is refused"
+  assert_contains "$out" "nothing changed" "and says so"
+  out=$(send_chat "$home" "$id" r1 "$(message 'which is cheaper?')") || fail "chat failed: $out"
+  seq=$(printf '%s' "$out" | jq -r .seq)
+  out=$(ask "$home" revise "$id" --title "Store choice" 2>&1) && fail "a waiting message needs its answer"
+  assert_contains "$out" "answer with --re" "and says how"
+  next=$(new_version "$home" revise "$id" --title "Store choice" --re "$seq" --say "Local is cheaper.")
+  assert_equals 'Local is cheaper. Changed: the title' \
+    "$(talk_of_record "$home" "$id" '[.[] | select(.who != "owner") | .text] | join(" ")' | jq -r .)" \
+    "the answer, then what changed"
+  out=$(ask "$home" revise "$id" --title "Again" 2>&1) && fail "only the newest version is revised"
+  assert_contains "$out" "$next" "and the refusal names it"
+  assert_equals "" "$(press "$home" "$id" 'B1=local' | grep '^card ' || true)" "an answer to the old version matches no card"
+
+  env_of "$home" "$ROOT/bin/fm-tasks-axi.sh" unhold ask-a >/dev/null || fail "unhold failed"
+  sleep 1
+  env_of "$home" "$ROOT/bin/fm-captain-hold.sh" hold ask-a --reason "asked again" >/dev/null || fail "hold failed"
+  out=$(ask "$home" revise "$next" --title "Later" 2>&1) && fail "a call held again is refused"
+  assert_contains "$out" "held again since this card asked" "and says what to do"
+  env_of "$home" "$ROOT/bin/fm-tasks-axi.sh" "done" ask-a >/dev/null || fail "done failed"
+  out=$(ask "$home" revise "$next" --title "Later" 2>&1) && fail "a closed call is refused"
+  assert_contains "$out" "closed" "and says why"
+  assert_equals 2 "$(records_in "$home")" "no refusal wrote a record"
+  pass "revise: refused when nothing changed, a message waits, the version is old or the call is gone"
+}
+
+test_a_worker_revises_only_its_own_card() {
+  local home id other next
+  home=$(worker_home own-revision)
+  id=$(worker_card "$home")
+  other=$(printf 'C1 | q | a -- x | b -- y\n' | compare_open "$home" --title "Leader" --short "Leader" --gate C1=ask-b 2>&1) \
+    || fail "open failed: $other"
+  other=$(id_of "$other")
+  out=$(FM_TASK_ID=worker-one FM_TASK_INBOX="$home/state/worker-one.inbox" ask "$home" revise "$other" --title x 2>&1) \
+    && fail "a worker revises only its own"
+  assert_contains "$out" "only the cards it wrote" "and says so"
+  fm_write_meta "$home/state/worker-one.meta" "window=sess:fm-worker-one" "kind=ship" "harness=claude"
+  next=$(FM_TASK_ID=worker-one FM_TASK_INBOX="$home/state/worker-one.inbox" new_version "$home" revise "$id" --title "Store two")
+  assert_equals worker "$(view_of "$home" "$next" '.writer.role')" "without the captain-driven mark too"
+  next=$(new_version "$home" revise "$next" --title "Store three")
+  assert_equals worker-one "$(view_of "$home" "$next" '.origin.task')" "a leader's version keeps the worker's task"
+  pass "revise: a worker its own card, and the leader keeps the worker's task"
+}
+
+test_words_in_the_chat_never_stand_for_a_press() {
+  local home id out next
+  home=$(chat_home chat-go)
+  out=$(printf 'C1 | Start it? | start | not yet -- later\n' | work_open "$home" --title "Work" --short "Work" \
+    --gate C1=work-row --go C1=start 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+  out=$(send_chat "$home" "$id" r1 "$(message 'C1=start')") || fail "chat failed: $out"
+  out=$(printf 'C1=start\n' | ask "$home" answered "$id" 2>&1) && fail "a waiting message blocks the leader"
+  assert_contains "$out" "Use \`say\`" "and says what to do"
+  out=$(say_to "$home" "$id" 1 "Press the button.") || fail "say failed: $out"
+  out=$(printf 'C1=start\n' | ask "$home" answered "$id" 2>&1) && fail "a go from the chat is refused after say too"
+  assert_contains "$out" "presses the button" "and says why"
+  assert_equals yes "$(task_held "$home" work-row)" "the work stays held"
+  out=$(printf 'C1=not yet\n' | ask "$home" answered "$id" 2>&1) || fail "another choice is recorded: $out"
+  assert_equals leader "$(view_of "$home" "$id" '.cards[0].answer_event.by')" "as the leader's own record"
+  pass "answered: words from a card's chat never start work, and a leader's record says so"
+}
+
+test_an_answer_taken_back_opens_the_whole_card_again() {
+  local home id out next again
+  home=$(chat_home taken-back)
+  hold "$home" ask-c
+  out=$(printf '%s\n' 'B1 | Which store? | local -- fast | cloud -- shared' 'B2 | Which name? | short -- s | long -- l' \
+    'B3 | Which day? | monday -- m | friday -- f' \
+    | compare_open "$home" --title "Three" --short "Three" --gate B1=ask-a --gate B2=ask-b --gate B3=ask-c 2>&1) \
+    || fail "open failed: $out"
+  id=$(id_of "$out")
+  out=$(send_chat "$home" "$id" r1 "$(message 'cloud please')") || fail "chat failed: $out"
+  out=$(say_to "$home" "$id" 1 "Cloud." --settles B1=cloud) || fail "settle failed: $out"
+  out=$(ask "$home" bring-back "$id" --key B1 --card --json 2>/dev/null) || fail "bring-back failed: $out"
+  next=$(printf '%s\n' "$out" | tail -1 | jq -r .id)
+  assert_equals '{"id":"'"$next"'","gate":"ask-a-back"}' "$(printf '%s\n' "$out" | tail -1)" "it prints the new card and row"
+  again=$(ask "$home" bring-back "$id" --key B1 --card --json 2>/dev/null) || fail "the repeat failed: $again"
+  assert_equals "$next" "$(printf '%s\n' "$again" | tail -1 | jq -r .id)" "a repeat prints the same card"
+  assert_equals 'open ask-a-back,open ask-b,open ask-c' \
+    "$(view_of "$home" "$next" '[.cards[] | "\(.state) \(.gate.task)"] | join(",")')" \
+    "one live card with all three questions"
+  # A run cut before its last lines: the repeat writes them, once.
+  for again in "$home/state/ask-records/$id.events" "$home/state/ask-records/$next.events"; do
+    grep -v -e '"brought_back".*"record"' -e '"taken-back"' -e '"event":"opened"' "$again" > "$home/cut"
+    cat "$home/cut" > "$again"
+  done
+  again=$(ask "$home" bring-back "$id" --key B1 --card --json 2>/dev/null) || fail "the repeat failed: $again"
+  assert_equals "$next" "$(printf '%s\n' "$again" | tail -1 | jq -r .id)" "still the same card"
+  out=$(ask "$home" check "$next" 2>&1) || fail "the new card was never marked as recorded: $out"
+  assert_equals 'Taken back: B1 = cloud' "$(talk_of_record "$home" "$id" '.[-1].text' | jq -r .)" "the talk says so"
+  assert_contains "$(note_body "$home")" "Taken back: B1 = cloud was not what the captain meant. Stop acting on it." \
+    "the author is told"
+  assert_equals 2 "$(notes_in "$home")" "once, beside the question"
+  out=$(press "$home" "$next" 'B1=local; B2=short; B3=monday') || fail "answered failed: $out"
+  assert_contains "$out" "closed=ask-a-back,ask-b,ask-c" "the button answers the new card"
+  pass "bring-back --card: settled by words, taken back, answered by button"
+}
+
+test_taking_back_keeps_a_pressed_answer_and_finds_a_free_key() {
+  local home id out next
+  home=$(chat_home pressed)
+  id=$(store_card "$home")
+  out=$(press "$home" "$id" 'B2=long') || fail "answered failed: $out"
+  out=$(send_chat "$home" "$id" r1 "$(message 'cloud please')") || fail "chat failed: $out"
+  out=$(say_to "$home" "$id" 1 "Cloud." --settles B1=cloud) || fail "settle failed: $out"
+  hold "$home" ask-c
+  out=$(printf 'B1 | Elsewhere? | yes -- y | no -- n\n' | compare_open "$home" --title "Else" --short "Else" --gate B1=ask-c 2>&1) \
+    || fail "open failed: $out"
+  ask "$home" bring-back "$id" --key B1 --card --json > "$home/one" 2>/dev/null &
+  out=$!
+  ask "$home" bring-back "$id" --key B1 --card --json > "$home/two" 2>/dev/null || fail "bring-back failed: $(cat "$home/two")"
+  wait "$out" || fail "the other bring-back failed: $(cat "$home/one")"
+  next=$(tail -1 "$home/two" | jq -r .id)
+  assert_equals "$next" "$(tail -1 "$home/one" | jq -r .id)" "two calls at once make one card"
+  assert_equals 3 "$(records_in "$home")" "the store card, the other card and one new version"
+  assert_equals 'open null,answered long' \
+    "$(view_of "$home" "$next" '[.cards[] | "\(.state) \(.value)"] | join(",")')" \
+    "the pressed answer stays, the words are gone"
+  assert_equals false "$(view_of "$home" "$next" '.cards[0].key == "B1"')" "a key another card took gets a new one"
+  assert_contains "$(talk_of_record "$home" "$id" '.[-1].text' | jq -r .)" "(now " "which the talk names"
+  pass "bring-back --card: a pressed answer on the same call stays, and a taken key is renamed"
+}
+
+test_guide_notes_list_what_a_card_missed() {
+  local home id out
+  home=$(chat_home guide-notes)
+  id=$(store_card "$home")
+  out=$(send_chat "$home" "$id" g1 '{"on":[{"where":"guide","words":"the store","text":"say what it costs"}]}') \
+    || fail "chat failed: $out"
+  assert_equals "$id|Store|say what it costs" \
+    "$(ask "$home" guide-notes --json | jq -r '.[0] | "\(.card)|\(.title)|\(.text)"')" "guide notes list it"
+  assert_contains "$(ask "$home" guide-notes)" "say what it costs" "also as text"
+  assert_contains "$(ask "$home" waiting 2>&1)" "no message" "and it never waits"
+  pass "guide-notes: a comment for the next card is listed and never waits"
+}
+
+test_an_answer_and_a_new_version_never_lose_each_other() {
+  local home id n a_status r_status newest out
+  home=$(chat_home race)
+  for n in 1 2 3; do
+    hold "$home" "race-a$n"
+    hold "$home" "race-b$n"
+    out=$(printf '%s\n' "R$n | Which? | a -- x | b -- y" "S$n | What? | c -- x | d -- y" \
+      | compare_open "$home" --title "Race $n" --short "Race" --gate "R$n=race-a$n" --gate "S$n=race-b$n" 2>&1) \
+      || fail "open failed: $out"
+    id=$(id_of "$out")
+    printf 'R%s=a\n' "$n" | ask "$home" answered "$id" --choices-only > "$home/answered" 2>&1 &
+    a_status=$!
+    ask "$home" revise "$id" --title "Race $n again" > "$home/revised" 2>&1 &
+    r_status=$!
+    wait "$a_status"; a_status=$?
+    wait "$r_status"; r_status=$?
+    expect_code 0 "$r_status" "revise: $(cat "$home/revised")"
+    newest=$(id_of "$(cat "$home/revised")")
+    if [ "$a_status" = 0 ]; then
+      # The answer came first (a gate of its own, so it closed) or the version did.
+      assert_contains "$(cat "$home/answered")" "gate race-a$n: closed" "an accepted answer is acted on"
+      assert_equals 'done' "$(task_state "$home" "race-a$n")" "and stays"
+    else
+      assert_equals open "$(view_of "$home" "$newest" '.cards[] | select(.key == "R'"$n"'") | .state')" \
+        "a refused answer leaves the new version open"
+      assert_equals yes "$(task_held "$home" "race-a$n")" "and the call held"
+    fi
+  done
+  pass "an answer against a new version: it is recorded or refused, never lost"
+}
+
 fm_test_run \
+  test_an_answer_and_a_new_version_never_lose_each_other \
+  test_a_new_version_keeps_the_answer_that_waits_and_the_talk \
+  test_a_changed_question_or_a_full_gate_starts_open \
+  test_what_revise_refuses \
+  test_a_worker_revises_only_its_own_card \
+  test_words_in_the_chat_never_stand_for_a_press \
+  test_an_answer_taken_back_opens_the_whole_card_again \
+  test_taking_back_keeps_a_pressed_answer_and_finds_a_free_key \
+  test_guide_notes_list_what_a_card_missed \
   test_a_question_reaches_the_leader_once_and_is_never_an_answer \
   test_a_running_worker_gets_it_in_its_task_inbox \
   test_chat_refuses_what_is_not_the_captains_to_say \
