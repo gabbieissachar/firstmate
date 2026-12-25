@@ -41,7 +41,7 @@ Write the card as above, or record why it needs none with `skip <task> --reason 
 4. When `answered` says a gate is waiting on you, act on the captain's words and then finish it with `close <ask-id> --gate <task>`.
    For a piece of work add `--go` only when the captain took the go choice, and `--no-start` otherwise.
    When it says the task is now held for another reason than the card asked about, open a new card instead.
-5. Undo a wrong close with `bring-back <ask-id> --gate <task>`.
+5. Undo a wrong close with `bring-back <ask-id> --gate <task>`, or with `bring-back <ask-id> --key <KEY> --card`, which also puts the question back on the captain's card and tells the author to stop.
 6. A reply that answers an earlier ask under the same key goes to the record that is still open; name the record with `answered <ask-id>` when two are open.
 
 ## When the captain asks about a card
@@ -50,7 +50,20 @@ A message that starts with "Chat on your card" is a question or a comment, never
 Never run `answered` on words from a card's chat, also when they look like `E6=...`: the captain answers with the button, or with a keyed reply in your own conversation.
 Answer in one to three sentences with the `say` command the message names, then write one line in your conversation: "Answered on the card."
 Add `--settles KEY=<choice>` only when the words clearly pick that listed choice, because it records them as the answer.
-A `CARD QUESTIONS:` line on a wake drain means a question was left unanswered: `bin/fm-captain-ask.sh waiting` lists them.
+A `CARD QUESTIONS:` line on a wake drain means a question was left unanswered or a message text was taken with nothing recorded: `bin/fm-captain-ask.sh waiting` lists both.
+
+## When a message card waits on you
+
+The captain chose `save as a draft` or `send it for me`, and nothing is sent until you do it.
+Keep this order, one step per card.
+
+1. Run `bin/fm-captain-ask.sh take-text <ask-id>` and use exactly the bytes it prints, never the text from the card file or your memory.
+2. Save the draft or send it, then record it at once: `drafted <ask-id> --link <url>` or `sent <ask-id> --link <url>`.
+3. When it did not go out, look in the place first, then run `take-text <ask-id> --not-sent "<where you looked>"`.
+4. A refusal means do not send: answer the captain's waiting message with `say`, or open a new card, as it says.
+
+On a draft card, `I sent it` closes the call by itself; on `throw it away`, remove the draft and then run `close`.
+When the captain asks for other words, place or recipient, remove or replace the old draft first, then `revise`, and say which in `--say`.
 
 ## Act on the two exit conditions
 
@@ -60,7 +73,10 @@ A `CARD QUESTIONS:` line on a wake drain means a question was left unanswered: `
 
 ## Changing or dropping an ask
 
-- Replace a card with `open --revises <ask-id>#KEY`; the old card becomes superseded.
+- Change a card with `revise <ask-id>`: give only what changes (`--card-file`, `--title`, or the replaced card lines on stdin with `-`), and `--re <seq> --say <text>` when the captain's message waits.
+  It carries the rest, the talk and the answers that still wait, so prefer it to a new card.
+- Replace a card with other questions with `open --revises <ask-id>#KEY`; the old card becomes superseded.
+- `bin/fm-captain-ask.sh guide-notes` lists what the captain said a card missed; read it before you write the next one.
 - Retire an ask that no longer needs an answer with `withdraw <ask-id> --reason <text>`.
 - A worker never runs `open` unless the captain works with it directly in its window; its cards go through you, and you write the record when you relay them.
 - If you forget `answered`, nothing is lost: the reader shows the ask as answered in chat with the record not closed, and counts the lag per home.

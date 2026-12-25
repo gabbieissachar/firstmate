@@ -16,16 +16,24 @@ This page records how the pieces fit and where each early design choice can be c
   The kind of the row decides what an answer does, so an answer never marks unfinished work as done, and work starts from a card only on the choice marked as its go.
   An answer that does not settle a gate is recorded and waits for the leader, who finishes it with `close`, and `bring-back` undoes a wrong close.
   A card also keeps what its row was held for, so an answer never settles a question the call has since been re-held with.
-  `open`, `answered`, `close`, `withdraw`, `bring-back` and `say --settles` take the home's one write lock, so an answer and a new version cannot cross.
+  Every command that writes a record or an answer takes the home's one write lock, so an answer and a new version cannot cross.
 - **Kinds of card.**
   A card has one of seven kinds, and one map in `bin/fm-captain-ask.jq` owns what each must hold, so `open`, `template` and the card as text cannot disagree.
   Code writes the choices of `settled`, `words`, `live` and `you`; a choice that waits is recorded and leaves its call held for the leader.
   `open` refuses only what it can check by shape or count, never wording; the judgement is in the `card-guide` skill, which `guide` prints for a writer in another repository.
   A `words` card can be drawn with `--dry-run` but not opened yet.
+- **New versions.**
+  A record is never edited: `revise` writes the next one from the newest, carries the answers that still wait for another question, and lets code say what changed.
+  `bring-back <id> --key K --card` is the same step after a wrong answer: the whole card comes back as one live version with that question open, and its author is told to stop.
+- **Steps of a message.**
+  The approved words leave the record once, through `take-text`, and what happened next is recorded with `drafted`, `sent` or `take-text --not-sent`.
+  While a text is out nothing else may ask to send it, and a sent message is never asked about again.
+  The captain's own wording travels in the answer's event, so the leader sends what the captain read.
 - **Chat on a card.**
   The captain's question about a card is kept as `chat` lines in the events file of the card's first record, and a newer version keeps the same talk.
   It goes to the task inbox of a worker that still runs, else to the leader's notes, never into a tab, and it is never an answer.
   `say` answers it, and settles only a plain question from the captain's own words; `waiting` and one wake-drain line catch a question nobody answered.
+  They also catch a message text taken with nothing recorded since, and `guide-notes` lists what the captain said a card missed.
 - **Earlier answers.**
   `before` shows what the captain already answered on the same work, and `open` refuses the same question from the last 30 days unless `--again` says why.
 - **Calls with no card.**
@@ -69,5 +77,6 @@ Each lives in one place.
 It also covers the `card` object, duplicate rows, the go choice, `--choices-only`, `close`, `bring-back`, `missing`, `skip` and `free-keys`.
 `tests/fm-captain-ask-card.test.sh` covers each kind and its refusals, the fixed choices, pictures, the size limit, earlier answers and the card as text.
 `tests/fm-captain-ask-chat.test.sh` covers the chat: delivery to a leader and a worker, repeats after a cut, the refusals, `say`, words that settle, `waiting`, the drain line and the write lock.
+It also covers what follows: `revise`, the steps of a message, the captain's own words, `bring-back --card` and `guide-notes`.
 `tests/fm-captain-hold-lifecycle.test.sh` runs the card command that `hold` prints, and `tests/fm-wake-drain-open-decisions.test.sh` covers the drain's line for calls with no card.
 `tests/fm-wake-drain-ack-marker.test.sh` covers the marker verdicts for the main and branch actors.
