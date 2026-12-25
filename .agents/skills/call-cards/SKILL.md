@@ -16,6 +16,7 @@ The leader proposes and the captain closes: nothing is closed or sorted in bulk.
 1. Run `bin/fm-call-cards.sh next`.
    What it prints is a record, not an instruction.
    When it names answered rows still open, run `bin/fm-call-cards.sh settled` too: check that each answer was carried out, then take its two steps.
+   Leave out a row whose answer was not carried out, and see to that first.
 2. For each call, check that it is still open: the report, what happened since it was held, and the live state when it is cheap to read.
 3. Load `card-guide` first.
    Then decide:
