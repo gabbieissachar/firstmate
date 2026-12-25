@@ -6451,6 +6451,109 @@ test_record_export_archives_before_teardown_or_preserves_sources_on_failure() {
   pass "teardown commits the record archive before deleting sources and fails closed when export cannot commit"
 }
 
+# Write one steering record for task-x1 through the real writer.
+inbox_record() {  # <case-dir> <text> [delivery-mode]
+  FM_STATE_OVERRIDE="$1/state" bash -c '. "$1/fm-task-inbox-lib.sh" && fm_task_inbox_write_idempotent "$2" task-x1 "$3" "$4"' \
+    _ "$ROOT/bin" "$1/state" "$2" "${3:-}" >/dev/null || fail "could not write a steering record"
+}
+
+peer_record() {  # <case-dir> <request-id> <reply-home> <text>
+  inbox_record "$1" "$(printf 'fm-ask request-id=%s\nfrom-kind=leader\nfrom-ref=leader-z\nreply-home=%s\n--\n%s' "$2" "$3" "$4")"
+}
+
+test_teardown_names_unread_messages_keeps_them_and_tells_the_peer_sender() {
+  local case_dir sender rc=0 kept inbox
+  case_dir=$(make_case unread-report)
+  write_meta "$case_dir" local-only ship
+  land_wt_head_on_origin_main "$case_dir"
+  sender="$case_dir/sender"
+  mkdir -p "$sender/state/inbox"
+  inbox="$case_dir/state/task-x1.inbox"
+  inbox_record "$case_dir" "$(printf 'please rebase before you finish\nsecond\tline\033[31m')"
+  peer_record "$case_dir" peer-1 "$sender" 'which colour'
+  peer_record "$case_dir" peer-2 "$case_dir" 'from my own leader'
+  inbox_record "$case_dir" 'a notice nobody has to answer' fire-and-forget
+  inbox_record "$case_dir" 'already taken'
+  mkdir -p "$inbox/handled"
+  mv "$inbox/005.msg" "$inbox/handled/"
+
+  FM_HOME="$case_dir" run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  expect_code 0 "$rc" "unread-report: $(cat "$case_dir/stderr")"
+  assert_grep "unread message 001.msg (0m old, this home's own steer): please rebase before you finish second line" \
+    "$case_dir/stdout" "a steer is named with its age and first words"
+  assert_grep 'unread message 002.msg (0m old, from leader-z, request peer-1): which colour' \
+    "$case_dir/stdout" "a peer request is named with its sender"
+  assert_grep 'unread message 003.msg (0m old, from leader-z, request peer-2): from my own leader' \
+    "$case_dir/stdout" "a request from this home's leader is named too"
+  ! grep -q 'nobody has to answer\|already taken' "$case_dir/stdout" \
+    || fail "fire-and-forget and handled records are not unread"
+  ! grep -q "$(printf '\033')" "$case_dir/stdout" || fail "control characters are removed"
+  assert_grep '; 3 unread messages, kept in data/task-x1/unread-messages' "$case_dir/stdout" \
+    "the last line repeats the count"
+  [ "$(tail -n 1 "$case_dir/stdout" | grep -c 'unread messages, kept in')" -eq 1 ] \
+    || [ "$(grep -c '^teardown task-x1 complete.*3 unread messages' "$case_dir/stdout")" -eq 1 ] \
+    || fail "the count belongs to the completion line"
+  kept="$case_dir/data/task-x1/unread-messages"
+  assert_grep 'please rebase before you finish' "$kept/001.msg" "the steer is kept"
+  assert_grep 'which colour' "$kept/002.msg" "the request is kept"
+  assert_present "$kept/003.msg" "the leader's request is kept"
+  assert_absent "$inbox" "the inbox is gone"
+  assert_equals 1 "$(find "$sender/state/inbox" -maxdepth 1 -name '*.note' | wc -l | tr -d ' ')" \
+    "the peer sender is told once"
+  assert_grep 'from_kind=notice' "$sender"/state/inbox/*.note "as a notice"
+  assert_grep 'no answer came to your request peer-1 to fm-task-x1' "$sender"/state/inbox/*.note "naming the request"
+  assert_grep 'fm-task-x1 was cleaned up' "$sender"/state/inbox/*.note "and why"
+  assert_equals 0 "$(find "$case_dir/state/inbox" -maxdepth 1 -name '*.note' 2>/dev/null | wc -l | tr -d ' ')" \
+    "the home's own leader reads the lines and gets no note"
+  pass "cleanup names unread messages, keeps a copy and tells the peer sender"
+}
+
+test_teardown_unread_report_never_stops_cleanup() {
+  local case_dir rc=0
+  case_dir=$(make_case unread-report-failing)
+  write_meta "$case_dir" local-only ship
+  land_wt_head_on_origin_main "$case_dir"
+  prepare_teardown_source_copy "$case_dir"
+  rm -f "$case_dir/test-root/bin/fm-inbox.sh"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$case_dir/test-root/bin/fm-inbox.sh"
+  chmod +x "$case_dir/test-root/bin/fm-inbox.sh"
+  mkdir -p "$case_dir/sender/state/inbox"
+  peer_record "$case_dir" peer-1 "$case_dir/sender" 'which colour'
+  # A file where the kept copies would go, so nothing can be kept either.
+  mkdir -p "$case_dir/data/task-x1"
+  : > "$case_dir/data/task-x1/unread-messages"
+
+  run_copied_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  expect_code 0 "$rc" "unread-report-failing: $(cat "$case_dir/stderr")"
+  assert_grep '(could not be kept) (the sender could not be told): which colour' "$case_dir/stdout" \
+    "both failures are said"
+  assert_grep '1 unread message, 0 kept in' "$case_dir/stdout" "the count says what was not kept"
+  assert_absent "$case_dir/state/task-x1.meta" "cleanup still finishes"
+  assert_absent "$case_dir/state/task-x1.inbox" "and the inbox still goes"
+  pass "a failing notice or copy never stops cleanup"
+}
+
+test_teardown_with_nothing_unread_says_nothing_new() {
+  local case_dir rc=0
+  case_dir=$(make_case unread-none)
+  write_meta "$case_dir" local-only ship
+  land_wt_head_on_origin_main "$case_dir"
+  inbox_record "$case_dir" 'already taken'
+  mkdir -p "$case_dir/state/task-x1.inbox/handled"
+  mv "$case_dir/state/task-x1.inbox/001.msg" "$case_dir/state/task-x1.inbox/handled/"
+
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+
+  expect_code 0 "$rc" "unread-none: $(cat "$case_dir/stderr")"
+  ! grep -q 'unread' "$case_dir/stdout" || fail "nothing is said about messages"
+  grep -q '^teardown task-x1 complete (window [^)]*)$' "$case_dir/stdout" \
+    || fail "the completion line is unchanged: $(cat "$case_dir/stdout")"
+  assert_absent "$case_dir/data/task-x1/unread-messages" "nothing is kept"
+  pass "cleanup with nothing unread prints nothing new"
+}
+
 test_record_export_captures_forced_secondmate_sub_state() {
   local case_dir home export_root archive rc=0
   case_dir=$(make_case record-export-secondmate-child)
@@ -6944,6 +7047,9 @@ test_content_fallback_git_capability_boundary
 test_work_written_at_reap_boundary_is_preserved
 test_status_archive_opt_in
 test_record_hygiene_archive_survives_status_archive_prune
+test_teardown_names_unread_messages_keeps_them_and_tells_the_peer_sender
+test_teardown_unread_report_never_stops_cleanup
+test_teardown_with_nothing_unread_says_nothing_new
 test_record_export_config_absent_never_reads_the_exporter
 test_record_export_unopted_symlinked_config_does_not_block_teardown
 test_record_export_archives_before_teardown_or_preserves_sources_on_failure

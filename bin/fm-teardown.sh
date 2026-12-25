@@ -374,6 +374,10 @@
 # Opt-in config/record-export-root delegates the record archive transaction to
 # bin/fm-record-export.sh immediately before status, metadata, or inbox records
 # for the retiring task are removed. A failed commit retains those sources.
+# A record still unread in the steering inbox is not removed with it: it moves to
+# data/<id>/unread-messages/, is printed here, the sender of a peer request is
+# told, and the last line repeats the count. bin/fm-message-tell-lib.sh owns that
+# report; it runs in a child shell and never changes the exit status.
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -4439,9 +4443,30 @@ rm -f "$STATE/$ID.turn-ended" "$STATE/$ID.progress" "$STATE/$ID.captain-typed" \
 # agent config, the trust setting, and this task's sessions), so it needs a
 # recursive removal rather than the file rm above.
 rm -rf "$STATE/$ID.kiro-home"
+# Before the steering inbox goes, report what was never read in it. The report
+# runs in a child shell: nothing in it may stop or fail a cleanup.
+TEARDOWN_UNREAD=
+teardown_report_unread() {
+  local out last
+  [ -d "$STATE/$ID.inbox" ] || return 0
+  # shellcheck disable=SC2016 # the child shell expands its own arguments
+  out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$BASH" -c \
+    '. "$1/fm-message-tell-lib.sh" && fm_message_report_unread "$2" "$3" "$4" "$5"' \
+    fm-teardown-unread "$SCRIPT_DIR" "$STATE" "$ID" "$DATA" "$FM_HOME") || true
+  [ -n "$out" ] || return 0
+  last=${out##*$'\n'}
+  case "$last" in
+    'total: '*)
+      TEARDOWN_UNREAD="; ${last#total: }"
+      [ "$out" = "$last" ] || printf '%s\n' "${out%$'\n'*}"
+      ;;
+    *) printf '%s\n' "$out" ;;
+  esac
+}
+teardown_report_unread || true
 # The steering inbox (bin/fm-task-inbox-lib.sh) is runtime state for the
-# retired endpoint; teardown only runs after landing is confirmed, so any
-# leftover unhandled steer here is moot rather than unlanded work.
+# retired endpoint; teardown only runs after landing is confirmed, so what is
+# left in it is no unlanded work.
 # state/<id>.git-hooks is the spawn-owned commit-msg strip directory, left
 # read-only by its installer, and state/<id>.push-guard is a forge=external
 # task's read-only push guard record (bin/fm-git-push-guard.sh).
@@ -4510,13 +4535,13 @@ if [ -d "$STATE" ]; then
   "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
 fi
 if [ "$TEARDOWN_POOL_SLOT_LOST" = 1 ]; then
-  echo "teardown $ID finished its cleanup and removed its task record, but a returned pool slot did not come back clean (see the warning above); clear those paths so the pool can reuse the slot" >&2
+  echo "teardown $ID finished its cleanup and removed its task record, but a returned pool slot did not come back clean (see the warning above); clear those paths so the pool can reuse the slot$TEARDOWN_UNREAD" >&2
 elif [ "$TEARDOWN_LEGACY_ACCEPTED" = 1 ]; then
-  echo "teardown $ID complete (window ${T:-none}, worktree $WT, legacy record accepted without spawn_gen: endpoint $TEARDOWN_LEGACY_ENDPOINT, incarnation $TEARDOWN_META_SPAWN_GEN)"
+  echo "teardown $ID complete (window ${T:-none}, worktree $WT, legacy record accepted without spawn_gen: endpoint $TEARDOWN_LEGACY_ENDPOINT, incarnation $TEARDOWN_META_SPAWN_GEN)$TEARDOWN_UNREAD"
 elif teardown_owns_worktree; then
-  echo "teardown $ID complete (window ${T:-none}, worktree $WT)"
+  echo "teardown $ID complete (window ${T:-none}, worktree $WT)$TEARDOWN_UNREAD"
 else
-  echo "teardown $ID complete (window ${T:-none}; pool slot $WT left to task $TEARDOWN_SLOT_REASSIGNED_TO${TEARDOWN_SLOT_REASSIGNED_HOME:+ (home $TEARDOWN_SLOT_REASSIGNED_HOME)}, which it was reassigned to)"
+  echo "teardown $ID complete (window ${T:-none}; pool slot $WT left to task $TEARDOWN_SLOT_REASSIGNED_TO${TEARDOWN_SLOT_REASSIGNED_HOME:+ (home $TEARDOWN_SLOT_REASSIGNED_HOME)}, which it was reassigned to)$TEARDOWN_UNREAD"
 fi
 backlog_refresh_reminder
 [ "$TEARDOWN_POOL_SLOT_LOST" = 0 ] || exit "$TEARDOWN_LOST_SLOT_EXIT"
