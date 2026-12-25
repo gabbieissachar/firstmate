@@ -149,12 +149,13 @@ run_pr_merge() {  # <home> <id> <url>
 }
 
 wait_for_test_file() {  # <path> <pid>
-  local path=$1 pid=$2 i=0
-  while [ "$i" -lt 500 ]; do
+  # The bound only ends a hung run, so it is a minute of clock time: a loaded
+  # host can need much longer than a few seconds to reach a barrier.
+  local path=$1 pid=$2 deadline=$((SECONDS + 60))
+  while [ "$SECONDS" -lt "$deadline" ]; do
     [ -e "$path" ] && return 0
     kill -0 "$pid" 2>/dev/null || return 1
     sleep 0.01
-    i=$((i + 1))
   done
   return 1
 }
