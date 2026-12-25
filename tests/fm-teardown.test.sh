@@ -1373,22 +1373,30 @@ test_hung_fetch_is_bounded_and_refuses() {
   pass "a hung refresh is cut off at its bound and refuses"
 }
 
-test_gate_remote_is_not_refreshed_into_landed() {
-  local case_dir rc
-  case_dir=$(make_case gate-not-refreshed)
+assert_gate_only_commit_refuses() {  # <case> <push-target: path|name>
+  local case_dir rc target
+  case_dir=$(make_case "$1")
   write_meta "$case_dir" local-only ship
   wt_commit_file "$case_dir" feature.txt validating
   git init -q --bare "$case_dir/gate.git"
   git -C "$case_dir/project" remote add no-mistakes "$case_dir/gate.git"
-  git -C "$case_dir/wt" push -q "$case_dir/gate.git" fm/task-x1
+  target="$case_dir/gate.git"
+  [ "$2" = path ] || target=no-mistakes
+  git -C "$case_dir/wt" push -q "$target" fm/task-x1
 
   set +e
   run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
   rc=$?
   set -e
 
-  expect_code 1 "$rc" "gate-not-refreshed: commits only on the gate must refuse"
-  grep -q REFUSED "$case_dir/stderr" || fail "gate-not-refreshed: no REFUSED line"
+  expect_code 1 "$rc" "$1: commits only on the gate must refuse"
+  grep -q REFUSED "$case_dir/stderr" || fail "$1: no REFUSED line"
+}
+
+test_gate_remote_is_not_refreshed_into_landed() {
+  assert_gate_only_commit_refuses gate-not-refreshed path
+  # A push by remote name also leaves a refs/remotes/no-mistakes/* tracking ref.
+  assert_gate_only_commit_refuses gate-tracking-ref name
   pass "commits held only by the no-mistakes gate are not refreshed into landed"
 }
 

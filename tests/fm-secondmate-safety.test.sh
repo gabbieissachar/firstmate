@@ -658,6 +658,8 @@ test_secondmate_ship_spawn_refuses_foreign_home_clone_with_local_one() {
   mkdir -p "$sub/data" "$sub/state" "$sub/config" "$local_clone"
   mark_firstmate_home "$sub"
   printf 'domain\n' > "$sub/.fm-secondmate-home"
+  # Pin the harness: a CI runner has none for fm-spawn.sh to detect.
+  printf 'codex\n' > "$sub/config/crew-harness"
   fm_git_init_commit "$local_clone" || fail "could not init the secondmate's own local clone fixture"
 
   mkdir -p "$foreign_clone"

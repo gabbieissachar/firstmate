@@ -478,6 +478,24 @@ test_direct_spawn_relaunch_drops_the_park_record() {
   pass "fm-spawn --relaunch: the replacement agent is not left parked"
 }
 
+# A relaunch rewrites the worker's settings file, so the secondmate-home memory
+# exclusion has to be written again or the replacement parks on the imports
+# consent its predecessor was spared.
+test_relaunch_from_a_secondmate_home_keeps_the_home_files_excluded() {
+  local dir out rc home_real
+  dir=$(new_case sm-excludes rl61)
+  add_ship_task "$dir" rl61 claude
+  printf 'mate-excludes\n' > "$dir/home/.fm-secondmate-home"
+  home_real=$(cd "$dir/home" && pwd -P)
+  printf 'zsh' > "$dir/fake/command"
+  out=$(run_spawn "$dir" rl61 --relaunch); rc=$?
+  expect_code 0 "$rc" "a relaunch from a secondmate home should succeed"$'\n'"$out"
+  jq -e --arg c "$home_real/CLAUDE.md" --arg a "$home_real/AGENTS.md" '.claudeMdExcludes == [$c, $a]' \
+    "$dir/wt/.claude/settings.local.json" >/dev/null \
+    || fail "the relaunched worker must exclude exactly the home's two files: $(jq -c .claudeMdExcludes "$dir/wt/.claude/settings.local.json")"
+  pass "fm-spawn --relaunch: a secondmate home's CLAUDE.md and AGENTS.md stay excluded"
+}
+
 test_relaunch_refuses_before_exit_when_the_composer_holds_pending_text() {
   local dir out rc
   dir=$(new_case pending-exit rl43)
@@ -4022,6 +4040,7 @@ test_same_harness_relaunch_keeps_identity_and_reuses_the_endpoint
 test_relaunch_keeps_a_recorded_pr_valid_for_the_merge_poll
 test_relaunch_drops_the_park_record
 test_direct_spawn_relaunch_drops_the_park_record
+test_relaunch_from_a_secondmate_home_keeps_the_home_files_excluded
 test_relaunch_refuses_before_exit_when_the_composer_holds_pending_text
 test_discard_composer_clears_pending_text_before_exit
 test_discard_composer_refuses_what_it_cannot_clear

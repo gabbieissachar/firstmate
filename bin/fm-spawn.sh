@@ -4406,6 +4406,24 @@ json_escape() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+# claude_task_md_excludes_json: the claudeMdExcludes entry, trailing comma
+# included, for a ship or scout worker launched from a secondmate home; nothing
+# from any other home. That worker's worktree sits under the home (the pool
+# root is $FM_HOME/state), so Claude's memory walk reaches the home's CLAUDE.md,
+# whose @AGENTS.md import lies outside the worktree and parks the pane on
+# "Allow external CLAUDE.md file imports?", which only a person may answer. The
+# home's two files are the secondmate's supervisor contract, not the worker's;
+# the project's own files are not named. Claude matches the walk's real paths,
+# and the plain path matches even with spaces or brackets (verified on 2.1.358;
+# backslash-escaping them stops the match).
+claude_task_md_excludes_json() {
+  local home
+  [ -f "$FM_HOME/$SUB_HOME_MARKER" ] || return 0
+  home=$(CDPATH='' cd -- "$FM_HOME" && pwd -P) || return 1
+  home=$(json_escape "$home")
+  printf '"claudeMdExcludes":["%s/CLAUDE.md","%s/AGENTS.md"],' "$home" "$home"
+}
+
 # write_claude_task_settings: write a Claude ship or scout worker's per-task
 # $WT/.claude/settings.local.json, the single carrier of everything its launch
 # line used to carry besides the name, appended system prompt, model, and the
@@ -4428,14 +4446,16 @@ json_escape() {
 #   keys         feedbackDrafts off, the attribution-off policy unless
 #                config/keep-ai-trailers, and effortLevel for the four levels
 #                Claude persists (a plain resume otherwise falls back to the
-#                model default; max is flag-only and cannot be restored).
+#                model default; max is flag-only and cannot be restored), and
+#                claudeMdExcludes from a secondmate home
+#                (claude_task_md_excludes_json above).
 #   hooks        the busy, captain-typed, gauge, and inbox-waker hooks the wiring
 #                block built, with the waker naming its inbox itself.
 # The git hook entry sets GIT_CONFIG_COUNT=1, so GIT_CONFIG_* entries a pane
 # inherited do not apply to the worker; docs/t3code-backend.md owns the same
 # documented limit for the T3 environment channel.
 write_claude_task_settings() {
-  local pair d dirs dirs_json='' env_json='' perms_json='' keys_json='' sep
+  local pair d dirs dirs_json='' env_json='' perms_json='' keys_json='' md_excludes sep
   local -a pairs=()
   _cts_pair() { printf '"%s":"%s"' "$1" "$(json_escape "$2")"; }
   pairs+=("$(_cts_pair FM_TASK_ID "$ID")" "$(_cts_pair FM_TASK_INBOX "$STATE_REAL/$ID.inbox")"
@@ -4478,9 +4498,10 @@ EOF
     low | medium | high | xhigh) keys_json="$keys_json\"effortLevel\":\"$EFFORT\"," ;;
     esac
   fi
+  md_excludes=$(claude_task_md_excludes_json) || return 1
   mkdir -p "$WT/.claude" || return 1
-  printf '{"env":{%s},"permissions":{%s},%s%s%s}\n' \
-    "$env_json" "$perms_json" "$keys_json" "$CLAUDE_TASK_STATUSLINE_JSON" "$CLAUDE_TASK_HOOKS_JSON" \
+  printf '{"env":{%s},"permissions":{%s},%s%s%s%s}\n' \
+    "$env_json" "$perms_json" "$keys_json" "$md_excludes" "$CLAUDE_TASK_STATUSLINE_JSON" "$CLAUDE_TASK_HOOKS_JSON" \
     >"$WT/.claude/settings.local.json" || return 1
   exclude_path '.claude/settings.local.json'
 }
@@ -7671,9 +7692,10 @@ CLAUDE_TASK_HOOKS_JSON=
       printf '{%s%s%s%s%s}\n' "$session_keys" "$CLAUDE_SM_SETTINGS" "$permissions_json" "$statusline_json" "$hooks_json" >"$STATE_REAL/$ID.claude-settings.json"
     elif [ "$BACKEND" = t3code ]; then
       # T3 owns the provider command and its environment channel
-      # (spawn_t3code_env_install), so its file stays the hooks alone.
+      # (spawn_t3code_env_install), so its file carries no launch environment.
+      md_excludes=$(claude_task_md_excludes_json) || exit 1
       mkdir -p "$WT/.claude"
-      printf '{%s%s%s}\n' "$permissions_json" "$statusline_json" "$hooks_json" >"$WT/.claude/settings.local.json"
+      printf '{%s%s%s%s}\n' "$md_excludes" "$permissions_json" "$statusline_json" "$hooks_json" >"$WT/.claude/settings.local.json"
       exclude_path '.claude/settings.local.json'
     else
       # Written once, by write_claude_task_settings, after the git hook entry

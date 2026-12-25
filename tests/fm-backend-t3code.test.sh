@@ -1968,6 +1968,24 @@ test_spawn_never_writes_inherited_git_config() {
   pass "fm-spawn.sh --backend t3code: inherited Git config values never reach the env file, which carries only Firstmate's hook entry"
 }
 
+# A T3 worker's exclusion is written with the busy hooks, before the environment
+# merge, which must keep it.
+test_spawn_claude_worker_from_a_secondmate_home_excludes_its_files() {
+  local id out rc settings home_real
+  id=$(t3_uid t3smexclz)
+  t3_case spawn-secondmate-excludes
+  t3_worker_setup "$id"
+  printf 'mate-excludes\n' > "$CASE_DIR/home/.fm-secondmate-home"
+  home_real=$(cd "$CASE_DIR/home" && pwd -P)
+  out=$(t3_worker_spawn "$id" claude --model claude-sonnet-5); rc=$?
+  expect_code 0 "$rc" "a claude T3 spawn from a secondmate home should succeed"$'\n'"$out"
+  settings="$WORKER_WT/.claude/settings.local.json"
+  [ "$(t3_json_field "$settings" 'd.claudeMdExcludes.join(" ")')" = "$home_real/CLAUDE.md $home_real/AGENTS.md" ] \
+    || fail "a T3 worker must exclude exactly the home's two files, got $(t3_json_field "$settings" 'd.claudeMdExcludes')"
+  [ "$(t3_json_field "$settings" 'd.env.FM_TASK_ID')" = "$id" ] || fail "the exclusion must not displace the worker environment"
+  pass "fm-spawn.sh --backend t3code claude: a worker from a secondmate home excludes that home's CLAUDE.md and AGENTS.md"
+}
+
 test_spawn_secondmate_refuses_symlinked_claude_settings() {
   local id home out rc target
   id=$(t3_uid t3smlinkz)
@@ -2809,6 +2827,7 @@ test_spawn_abort_returns_lease_only_after_archive ok
 test_spawn_abort_returns_lease_only_after_archive fail
 test_uncertain_thread_launch_keeps_lease
 test_spawn_never_writes_inherited_git_config
+test_spawn_claude_worker_from_a_secondmate_home_excludes_its_files
 test_spawn_secondmate_refuses_symlinked_claude_settings
 test_launch_gate_failure_returns_lease
 test_refused_launch_turn_archives_thread_and_returns_lease
