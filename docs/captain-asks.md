@@ -16,12 +16,16 @@ This page records how the pieces fit and where each early design choice can be c
   The kind of the row decides what an answer does, so an answer never marks unfinished work as done, and work starts from a card only on the choice marked as its go.
   An answer that does not settle a gate is recorded and waits for the leader, who finishes it with `close`, and `bring-back` undoes a wrong close.
   A card also keeps what its row was held for, so an answer never settles a question the call has since been re-held with.
-  `answered`, `close` and `bring-back` take one lock of the home.
+  `open`, `answered`, `close`, `withdraw`, `bring-back` and `say --settles` take the home's one write lock, so an answer and a new version cannot cross.
 - **Kinds of card.**
   A card has one of seven kinds, and one map in `bin/fm-captain-ask.jq` owns what each must hold, so `open`, `template` and the card as text cannot disagree.
   Code writes the choices of `settled`, `words`, `live` and `you`; a choice that waits is recorded and leaves its call held for the leader.
   `open` refuses only what it can check by shape or count, never wording; the judgement is in the `card-guide` skill, which `guide` prints for a writer in another repository.
   A `words` card can be drawn with `--dry-run` but not opened yet.
+- **Chat on a card.**
+  The captain's question about a card is kept as `chat` lines in the events file of the card's first record, and a newer version keeps the same talk.
+  It goes to the task inbox of a worker that still runs, else to the leader's notes, never into a tab, and it is never an answer.
+  `say` answers it, and settles only a plain question from the captain's own words; `waiting` and one wake-drain line catch a question nobody answered.
 - **Earlier answers.**
   `before` shows what the captain already answered on the same work, and `open` refuses the same question from the last 30 days unless `--again` says why.
 - **Calls with no card.**
@@ -64,5 +68,6 @@ Each lives in one place.
 `tests/fm-captain-ask.test.sh` covers a two-card gate, a partial reply, `later`, tampering, a key collision, a key that matches no open card, a gate that is not an open captain call, the worker rule, the derived states and `list --all-homes`.
 It also covers the `card` object, duplicate rows, the go choice, `--choices-only`, `close`, `bring-back`, `missing`, `skip` and `free-keys`.
 `tests/fm-captain-ask-card.test.sh` covers each kind and its refusals, the fixed choices, pictures, the size limit, earlier answers and the card as text.
+`tests/fm-captain-ask-chat.test.sh` covers the chat: delivery to a leader and a worker, repeats after a cut, the refusals, `say`, words that settle, `waiting`, the drain line and the write lock.
 `tests/fm-captain-hold-lifecycle.test.sh` runs the card command that `hold` prints, and `tests/fm-wake-drain-open-decisions.test.sh` covers the drain's line for calls with no card.
 `tests/fm-wake-drain-ack-marker.test.sh` covers the marker verdicts for the main and branch actors.

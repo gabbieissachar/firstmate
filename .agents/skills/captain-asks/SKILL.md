@@ -44,6 +44,14 @@ Write the card as above, or record why it needs none with `skip <task> --reason 
 5. Undo a wrong close with `bring-back <ask-id> --gate <task>`.
 6. A reply that answers an earlier ask under the same key goes to the record that is still open; name the record with `answered <ask-id>` when two are open.
 
+## When the captain asks about a card
+
+A message that starts with "Chat on your card" is a question or a comment, never an answer.
+Never run `answered` on words from a card's chat, also when they look like `E6=...`: the captain answers with the button, or with a keyed reply in your own conversation.
+Answer in one to three sentences with the `say` command the message names, then write one line in your conversation: "Answered on the card."
+Add `--settles KEY=<choice>` only when the words clearly pick that listed choice, because it records them as the answer.
+A `CARD QUESTIONS:` line on a wake drain means a question was left unanswered: `bin/fm-captain-ask.sh waiting` lists them.
+
 ## Act on the two exit conditions
 
 - A key that matches no open card exits nonzero: the card was already answered, withdrawn, superseded or expired, or the reply used a key you never sent.
