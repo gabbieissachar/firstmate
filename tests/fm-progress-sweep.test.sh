@@ -469,7 +469,7 @@ test_sweep_records_without_an_inflight_row() {
   touch "$home/state/young.meta"
   axi "$home" add queued-back "Back in the queue" --repo demo
   axi "$home" add closed "Closed" --repo demo
-  axi "$home" done closed
+  axi "$home" 'done' closed
   out=$(run_sweep "$home" FM_FAKE_LIVE_PANES="%30") || fail "sweep failed: $out"
   assert_equals "orphan record-not-in-flight" "$(row_of "$out" adrift)" "a record with no row is named"
   assert_contains "$(row_of "$out" queued-back)" "record-not-in-flight" "a record whose row is queued is named"
@@ -504,6 +504,7 @@ test_sweep_held_row_speaks_once_its_date_passes() {
 idle_tick() {  # <home> <epoch> [env...]
   local home=$1 now=$2
   shift 2
+  # shellcheck disable=SC2016 # the inner shell expands its own arguments
   env PATH="$home/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
     FM_CONFIG_OVERRIDE="$home/config" FM_CREW_STATE_BIN="$home/fakebin/fm-crew-state.sh" "$@" \
     bash -c '. "$1"; idle_work_tick "$2" || exit; printf "%s\n" "$IDLE_WORK_REMINDER"' \
