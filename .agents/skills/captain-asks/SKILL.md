@@ -50,7 +50,7 @@ A message that starts with "Chat on your card" is a question or a comment, never
 Never run `answered` on words from a card's chat, also when they look like `E6=...`: the captain answers with the button, or with a keyed reply in your own conversation.
 Answer in one to three sentences with the `say` command the message names, then write one line in your conversation: "Answered on the card."
 Add `--settles KEY=<choice>` only when the words clearly pick that listed choice, because it records them as the answer.
-A `CARD QUESTIONS:` line on a wake drain means a question was left unanswered or a message text was taken with nothing recorded: `bin/fm-captain-ask.sh waiting` lists both.
+A `CARD QUESTIONS:` line on a wake drain means a question was left unanswered, a message text was taken with nothing recorded, or the two could not be checked in time: `bin/fm-captain-ask.sh waiting` lists both.
 
 ## When a message card waits on you
 
@@ -58,7 +58,9 @@ The captain chose `save as a draft` or `send it for me`, and nothing is sent unt
 Keep this order, one step per card.
 
 1. Run `bin/fm-captain-ask.sh take-text <ask-id>` and use exactly the bytes it prints, never the text from the card file or your memory.
+   A note the captain added to the answer prints beside the text, on stderr: read it before you send.
 2. Save the draft or send it, then record it at once: `drafted <ask-id> --link <url>` or `sent <ask-id> --link <url>`.
+   When `sent` says a gate was not closed, that call now asks something else or holds work: read it and deal with it yourself, or open a new card.
 3. When it did not go out, look in the place first, then run `take-text <ask-id> --not-sent "<where you looked>"`.
 4. A refusal means do not send: answer the captain's waiting message with `say`, or open a new card, as it says.
 
@@ -75,6 +77,7 @@ When the captain asks for other words, place or recipient, remove or replace the
 
 - Change a card with `revise <ask-id>`: give only what changes (`--card-file`, `--title`, or the replaced card lines on stdin with `-`), and `--re <seq> --say <text>` when the captain's message waits.
   It carries the rest, the talk and the answers that still wait, so prefer it to a new card.
+  It refuses a call that is now held for another reason than the card asked about: open a new card.
 - Replace a card with other questions with `open --revises <ask-id>#KEY`; the old card becomes superseded.
 - `bin/fm-captain-ask.sh guide-notes` lists what the captain said a card missed; read it before you write the next one.
 - Retire an ask that no longer needs an answer with `withdraw <ask-id> --reason <text>`.

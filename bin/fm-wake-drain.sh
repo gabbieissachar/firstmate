@@ -783,11 +783,17 @@ print_calls_without_card_section() {
 # with no card chat pays one grep; a list that cannot be read prints nothing and
 # changes no exit status.
 print_card_questions_section() {
-  local dir="$STATE/ask-records" listed line
+  local dir="$STATE/ask-records" listed line rc=0
   [ -d "$dir" ] || return 0
   [ -n "$(printf '%s\0' "$dir"/ask-*.events | xargs -0 grep -lE '"event":"(chat|text_taken)"' 2>/dev/null | head -n 1)" ] || return 0
   listed=$(fm_run_timed 5 env -u FM_TASK_ID -u FM_TASK_INBOX FM_HOME="$FM_HOME" \
-    "$SCRIPT_DIR/fm-captain-ask.sh" waiting --peek --json 2>/dev/null) || return 0
+    "$SCRIPT_DIR/fm-captain-ask.sh" waiting --peek --json 2>/dev/null) || rc=$?
+  # A store too large for the bound must not look like one with nothing waiting.
+  if [ "$rc" = 124 ]; then
+    printf 'CARD QUESTIONS: not checked (it took over 5 seconds). List them with bin/fm-captain-ask.sh waiting\n' || true
+    return 0
+  fi
+  [ "$rc" = 0 ] || return 0
   line=$(printf '%s' "$listed" | jq -r '[.[] | select(.minutes >= 15 and .kind != "text")] as $asked
     | [.[] | select(.kind == "text")] as $texts
     | [(if ($asked | length) > 0

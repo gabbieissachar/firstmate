@@ -940,8 +940,9 @@ def asked_mode($rows):
 def where_named:
   test("^(title|asked|advice|serious|notice|earlier|facts|drawing|work|live|steps|check|trade|message|card|guide|fold\\.(fits|wrong|undo|source)|chat\\.[0-9]{1,2}|[A-Z][0-9]{1,2}(\\..{1,60})?)$");
 
-# Words that may reach a terminal lose the second range of control characters too.
-def talk_clean: gsub("[\u0001-\u001f\u007f-\u009f]"; " ");
+# Words that may reach a terminal lose the second range of control characters,
+# and what breaks a line or turns its direction around.
+def talk_clean: gsub("[\u0001-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]"; " ");
 def one_line_text: talk_clean | trim;
 
 def chat_input_mode:
@@ -1174,13 +1175,23 @@ def changed_words:
             else "the choice \"\(sub("^[A-Z][0-9]{1,2}\\."; ""))\"" end))
   | join(", ");
 
+# What an answer to <key> stands on: the proof under the question, the names of
+# its table, and the picked choice with its note and its row. A picture is told
+# by its content, because every version keeps its own copy.
+def stands_on($card; $options; $key; $value; $pictures):
+  ($card.q[$key] // {}) as $q
+  | {because: $q.because, trade: $q.trade,
+     note: ([$options[]? | select(.value == $value) | .note] | .[0]),
+     row: ($q.choices[$value] | if .picture? then .picture |= ($pictures[.] // .) else . end)};
+
 # The events that carry the answers of <old record> to its next version. An
 # answer goes along while its gate still waits for another question, unless the
-# question changed. When every question of a gate has its answer, all start
-# open. $all carries every answer ($skip aside), as a taken-back one needs.
-# {old, new: {cards, card}, rename, skip} with --argjson all
+# question or what the answer stands on changed. When every question of a gate
+# has its answer, all start open. $all carries every answer ($skip aside), as a
+# taken-back one needs.
+# {old, new: {cards, card}, rename, skip, pictures} with --argjson all
 def carried($all):
-  .old as $old | .new as $new | .rename as $rename | .skip as $skip
+  .old as $old | .new as $new | .rename as $rename | .skip as $skip | .pictures as $pictures
   | ($old.card.form == "words" and $old.card.message != ($new.card.message | del(.draft))) as $reworded
   | ($old.card.work != $new.card.work) as $reworked
   | [$old.cards[] | . as $c | ($rename[$c.key] // $c.key) as $key
@@ -1194,6 +1205,8 @@ def carried($all):
      | ([$c.options[]? | select(.value == $c.value)] | .[0]) as $chosen
      | select($all or ($c.question == $now.question
               and ($chosen == null or any($now.options[]?; .value == $c.value))
+              and stands_on($old.card; $c.options; $c.key; $c.value; $pictures)
+                  == stands_on($new.card; $now.options; $p.key; $c.value; $pictures)
               and ($reworded | not)
               and ($chosen.go != true or ($reworked | not))))
      | ($c.answer_event // {}) as $e
