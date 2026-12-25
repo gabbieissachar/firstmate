@@ -27,11 +27,11 @@
 # Characters are counted, not bytes. who.kind is owner, agent, person, date or
 # nobody. An item carries `who` only when someone set it by hand. moved_at
 # changes on `add`, on a new next move or who, and on `landed`, not on `assign`:
-# sorting is not progress. Every write drops the entries of rows that are no
-# longer open, so a write is refused when the backlog lists no rows at all while
-# the file still has entries: a backlog that is missing must not empty it. A file
-# that is malformed or a symlink is refused and left as it is. A name or a label
-# may name a person, so the file is private home data.
+# sorting is not progress. Every write but the one `landed` makes drops the
+# entries of rows that are no longer open. A write is refused when the backlog
+# lists no rows at all while the file still has entries: a backlog that is missing
+# must not empty it. A file that is malformed or a symlink is refused and left as
+# it is. A name or a label may name a person, so the file is private home data.
 #
 # WHO MOVES NEXT for an open row; the first match wins:
 #   who stored for the row                     as stored
@@ -208,7 +208,8 @@ change_locked() {  # <op> <params-json>; only under write_change's lock
   op=$1 params=$2 tmp=''
   trap '[ -z "$tmp" ] || rm -f -- "$tmp"' EXIT
   read_doc
-  load_rows
+  # `landed` drops no entry, so the rows its caller read before the lock serve.
+  [ "$op" = landed ] || load_rows
   if [ "$ROWS" = '[]' ] && printf '%s' "$DOC" | jq -e '.items | length > 0' >/dev/null; then
     die "the backlog at $DATA lists no rows while $FILE still has entries for some; nothing was written"
   fi

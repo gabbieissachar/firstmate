@@ -122,11 +122,15 @@ def change($op; $p; $now; $open):
     else refused("unknown change \($op)")
     end;
 
-# A row closed since it was assigned loses its entry at the next write.
+# A row closed since it was assigned loses its entry at the next write, unless
+# that write is `landed`: its open set was read before the lock.
 def write_change($op; $p; $now; $home; $open):
   change($op; $p; $now; $open)
   | if type == "array" then .
-    else .items |= with_entries(select($open[.key] and (.value | type) == "object" and .value != {}))
+    else
+      (if $op == "landed" then .
+       else .items |= with_entries(select($open[.key] and (.value | type) == "object" and .value != {}))
+       end)
       | .schema = "outcomes.v1" | .home = $home | .at = $now
     end;
 

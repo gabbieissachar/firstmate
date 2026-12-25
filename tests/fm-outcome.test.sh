@@ -109,6 +109,12 @@ test_add_set_retire() {
   assert_equals 2026-03-01T10:00:00Z "$(doc "$home" '.outcomes[0].moved_at')" "a rename counted as progress"
   NOW=2026-03-06T00:00:00Z ok "$home" set one --next 'ship it'
   assert_equals 2026-03-06T00:00:00Z "$(doc "$home" '.outcomes[0].moved_at')" "a new next move did not count"
+  NOW=2026-03-07T00:00:00Z ok "$home" set one --who agent
+  assert_equals 2026-03-07T00:00:00Z "$(doc "$home" '.outcomes[0].moved_at')" "a new who did not count"
+  assert_equals big-boss "$(doc "$home" '.home')" "the main home's label is wrong"
+  printf 'secondmate-sample\n' > "$home/.fm-secondmate-home"
+  ok "$home" set one --name 'First'
+  assert_equals secondmate-sample "$(doc "$home" '.home')" "a second mate home's label is wrong"
 
   ok "$home" retire one
   assert_equals 0 "$(doc "$home" '.outcomes | length')" "retire kept the outcome"
@@ -161,7 +167,11 @@ test_assign_and_closed_rows() {
   ok "$home" add other --name Other
   refused "$home" 'not an open row' assign first nosuch --to goal
   refused "$home" 'there is no outcome nowhere' assign first --to nowhere
-  ok "$home" assign first second --to goal
+  NOW=2026-03-04T00:00:00Z ok "$home" assign first second --to goal
+  assert_equals 2026-03-01T10:00:00Z "$(doc "$home" '.outcomes[0].moved_at')" "sorting counted as progress"
+  axi "$home" start first
+  assert_equals '2 1' "$(outcome "$home" list --json | jq -r '.outcomes[0].counts | "\(.open) \(.in_flight)"')" \
+    "a queued row was counted as in flight"
   assert_equals 'goal goal' "$(doc "$home" '[.items.first.outcome, .items.second.outcome] | join(" ")')" \
     "assign did not store the outcome"
   refused "$home" 'open rows still name goal: first second' retire goal
@@ -338,31 +348,60 @@ test_landed_leaves_out() {
   pass "landed leaves out the scout's own calls, unrelated work and the row itself"
 }
 
+# A record as the ask command writes it: card Z1 gates `settle-me` and also covers
+# `also-me`, and card Z2 stays open so an answer to Z1 leaves the record partial.
+card_record() {  # <home> <form> <identity> <also-identity>
+  mkdir -p "$1/state/ask-records"
+  jq -n --arg path "$1" --arg form "$2" --arg identity "$3" --arg also "$4" '{
+    schema: "fm-ask.v1", id: "ask-20260301T000000Z-0001", created_at: "2026-03-01T00:00:00Z",
+    home: {path: $path, label: "sample", role: "main"}, title: "Looks settled", kind: "question",
+    form: $form, card: {form: $form},
+    cards: [{key: "Z1", question: "Is this settled?", options: [],
+             gate: {task: "settle-me", mode: "done", identity: $identity,
+                    also: [{task: "also-me", identity: $also}]}},
+            {key: "Z2", question: "Anything else?", options: []}],
+    revises: [], expires_at: "2999-01-01T00:00:00Z"}' \
+    > "$1/state/ask-records/ask-20260301T000000Z-0001.json"
+  printf '{"event":"opened","at":"2026-03-01T00:00:00Z"}\n' \
+    > "$1/state/ask-records/ask-20260301T000000Z-0001.events"
+}
+
+offered() {  # <home> <why>: landing says-so offers both calls
+  local out
+  out=$(outcome "$1" landed says-so) || fail "landed failed: $2"
+  assert_contains "$out" 'settle-me (' "$2"
+  assert_contains "$out" 'also-me (' "$2"
+}
+
 test_landed_skips_a_call_already_on_a_card() {
-  local home out identity
+  local home out identity also
   home=$(landed_home carded)
   axi "$home" add settle-me 'Named by the row' --kind captain
   hold "$home" settle-me 'is this done'
-  axi "$home" add says-so 'Says which call it settles' --body 'Settles call: settle-me'
+  axi "$home" add also-me 'Covered by the same card' --kind captain
+  hold "$home" also-me 'and this'
+  axi "$home" add says-so 'Says which call it settles' --body $'Settles call: settle-me\nSee also-me'
   out=$(outcome "$home" landed says-so) || fail "landed failed"
   assert_contains "$out" 'settle-me (this row says it settles it)' "the named call was not shown"
 
   identity=$(PATH="$home/fakebin:$PATH" FM_HOME="$home" \
     "$ROOT/bin/fm-captain-hold.sh" open settle-me --identity) || fail "fixture: no identity"
-  mkdir -p "$home/state/ask-records"
-  jq -n --arg identity "$identity" --arg path "$home" '{
-    schema: "fm-ask.v1", id: "ask-20260301T000000Z-0001", created_at: "2026-03-01T00:00:00Z",
-    home: {path: $path, label: "sample", role: "main"}, title: "Looks settled", kind: "question",
-    form: "settled", card: {form: "settled"},
-    cards: [{key: "Z1", question: "Is this settled?", options: [],
-             gate: {task: "settle-me", mode: "done", identity: $identity}}],
-    revises: [], expires_at: "2999-01-01T00:00:00Z"}' \
-    > "$home/state/ask-records/ask-20260301T000000Z-0001.json"
-  printf '{"event":"opened","at":"2026-03-01T00:00:00Z"}\n' \
-    > "$home/state/ask-records/ask-20260301T000000Z-0001.events"
+  also=$(PATH="$home/fakebin:$PATH" FM_HOME="$home" \
+    "$ROOT/bin/fm-captain-hold.sh" open also-me --identity) || fail "fixture: no identity"
+  card_record "$home" settled "$identity" "$also"
   out=$(outcome "$home" landed says-so) || fail "landed failed with a card open"
   assert_not_contains "$out" 'settle-me' "a call already on an open card was offered again"
-  pass "a call with an open settled card is not offered again"
+  assert_not_contains "$out" 'also-me (' "a call the card also covers was offered again"
+
+  card_record "$home" decision "$identity" "$also"
+  offered "$home" "a card of another form hid the calls"
+  card_record "$home" settled "2020-01-01T00:00:00Z#${identity#*#}" "2020-01-01T00:00:00Z#${also#*#}"
+  offered "$home" "a card on an earlier hold hid the calls"
+  card_record "$home" settled "$identity" "$also"
+  printf '{"event":"card_answered","key":"Z1","value":"still-open","at":"2026-03-02T00:00:00Z"}\n' \
+    >> "$home/state/ask-records/ask-20260301T000000Z-0001.events"
+  offered "$home" "an answered card still hid the calls"
+  pass "only an open settled card on this hold keeps a call from being offered again"
 }
 
 test_landed_reports_a_failed_write() {
@@ -486,6 +525,36 @@ SH
   pass "a landing that runs out of time says so and how to check"
 }
 
+# A landing runs under a time limit and one listing of a long backlog can take
+# half of it, so a row with an outcome must not cost a second one.
+test_landed_reads_the_backlog_once() {
+  local home out real
+  home=$(landed_home once)
+  ok "$home" add signin --name 'Partners sign in'
+  ok "$home" assign build-signin carry-signin --to signin
+  axi "$home" 'done' build-signin
+
+  real=$(command -v tasks-axi)
+  cat > "$home/fakebin/tasks-axi" <<SH
+#!/usr/bin/env bash
+[ "\${1:-}" != list ] || echo list >> "$home/listings"
+exec "$real" "\$@"
+SH
+  chmod +x "$home/fakebin/tasks-axi"
+
+  out=$(NOW=2026-03-09T00:00:00Z outcome "$home" landed carry-signin) || fail "landed failed"
+  assert_contains "$out" 'pick-signin (' "the call was not offered"
+  assert_equals 1 "$(grep -c . "$home/listings")" "landed listed the backlog more than once"
+  assert_equals 2026-03-09T00:00:00Z "$(doc "$home" '.outcomes[0].moved_at')" "landing did not move the outcome"
+
+  # Its rows were read before the lock, so it must not judge from them which
+  # rows are closed: an entry written in between would be lost.
+  assert_equals signin "$(doc "$home" '.items["build-signin"].outcome')" "landed dropped an entry"
+  ok "$home" set signin --name 'Partners can sign in'
+  assert_equals null "$(doc "$home" '.items["build-signin"]')" "the next write kept a closed row's entry"
+  pass "a landing lists the backlog once and leaves the entries to the next write"
+}
+
 # Whether this code's ask command knows the card form or not, the printed line
 # either opens a card or changes nothing.
 test_the_printed_line_against_the_real_ask_command() {
@@ -510,4 +579,5 @@ fm_test_run test_no_file test_add_set_retire test_bad_file_is_left_alone \
   test_landed_skips_a_call_already_on_a_card test_landed_reports_a_failed_write \
   test_a_missing_backlog_does_not_empty_the_file test_landed_shows_whole_titles_as_data \
   test_landed_lists_ten_and_cards_six test_a_scout_that_says_it_settles_its_call \
-  test_landed_says_when_its_time_is_up test_the_printed_line_against_the_real_ask_command
+  test_landed_says_when_its_time_is_up test_landed_reads_the_backlog_once \
+  test_the_printed_line_against_the_real_ask_command
