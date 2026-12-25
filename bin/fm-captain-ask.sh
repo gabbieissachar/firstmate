@@ -192,10 +192,11 @@
 # captain on the message has no answer. Without --choices-only, on a record with
 # a card: refused while any message of the captain on it waits; its event says
 # `by: leader`. Words may pick only a plain question of a decision or compare
-# card: a go, a question of any other kind of card and a change of an answer
-# given by button are refused when a message of the captain in its talk, or in
-# any talk written since the card was first opened, holds the same `KEY=` in any
-# case - the captain presses the button. Never run it on words from a card's chat.
+# card: a go, a question of a call that holds work (itself or by --also), a
+# question of any other kind of card and a change of an answer given by button
+# are refused when a message of the captain in its talk, or in any talk written
+# since the card was first opened, holds the same `KEY=` in any case - the captain
+# presses the button. Never run it on words from a card's chat.
 #
 # CLOSE is the leader's, after acting on an answer that waited. Every question on
 # the gate must be answered and none `later` or `still-open`; it uses the recorded
@@ -265,8 +266,9 @@
 # TAKING BACK. `bring-back <id> --key K --card` holds K's call again (a new row
 # for a finished one) and writes the next version of the whole card with K
 # open: every other answer goes along, also on the same call, and a key another
-# card took since gets a free one. K's call is refused when it is held for
-# another reason than its card asked about; another such call, or one that asks
+# card took since gets a free one that no question of this card had. It is
+# refused when K's call, or one that call names with --also, is held for another
+# reason than its card asked about; any other such call, or one that asks
 # something else now, is left off the new card and named on stderr. A copy alone
 # closes and starts nothing. It writes a
 # `Taken back:` line in the talk, tells the card's author to stop acting on the
@@ -342,11 +344,12 @@
 # and closes its gate by the rules of --choices-only. Every one of these must
 # hold: a decision or compare card; a listed choice that is not a go, does not
 # wait and is not `later` or `still-open` (in any case, with or without a full
-# stop); a gate that is a question (`done`) and holds no work by --also; no
-# answer yet; the newest version; and --re the captain's newest message,
-# written on that version, with no `changed` or `taken-back` line after it. The
-# same --re and value a second time only finish what a cut run left, and close
-# nothing while a newer message of the captain waits.
+# stop); a gate that is a question (`done`) and holds no work by the --also of
+# any of its questions; no answer yet; the newest version; and --re the
+# captain's newest message, written on that version, with no `changed` or
+# `taken-back` line after it. The same --re and value a second time only finish
+# what a cut run left, and close nothing once the captain has written anything
+# but `guide` comments since: then the captain presses the button.
 # WAITING lists the messages with no answer, oldest first (card, message,
 # minutes, who has it, its start), and hands over one that was never handed
 # over unless --peek. A message of only `guide` comments never waits. It also
@@ -1354,12 +1357,8 @@ guard_answers() {  # <records> <matches> <note> <choices-only> <words-file|"">
     if [ "$choices_only" = false ]; then
       [ -z "$facts" ] || [ "$(printf '%s' "$facts" | jq '.waiting | length')" -eq 0 ] \
         || die "The captain wrote on card $id. Words in the chat are not an answer. Use \`say\`"
-      # Words may pick only a plain question of a decision or a compare card: a
-      # go starts work, the other forms start, send, settle or close, and an
-      # answer given by button is never replaced.
-      button=$(printf '%s' "$answer" | jq -r --arg v "$value" --arg form "$form" '
-        ($form != "decision" and $form != "compare") or any(.options[]?; .value == $v and .go == true)
-        or (.value != null and .value != $v and .answer_event.by != "words")') || die "could not read $key of $id"
+      button=$(printf '%s' "$view" | jq -r --arg mode needs-button --arg key "$key" --arg value "$value" -f "$JQ_PROG") \
+        || die "could not read $key of $id"
       if [ "$button" = true ]; then
         named=$(chat_names "$records" "$TALK_ROOT" "$key") || exit 1
         [ "$named" = false ] \
@@ -1685,8 +1684,8 @@ say_settles() {  # <id> <newest> <root> <views> <key> <value> <line> <who> <text
     view=$(derived_record "$id")
     if [ "$(printf '%s' "$view" | jq --arg k "$key" \
           '.closed_tasks as $done | any(.cards[]; .key == $k and (.gate.task as $t | $done | index($t) == null))')" = true ] \
-      && [ "$(talk_facts "$root" | jq --argjson n "$n" 'any(.waiting[]; . > $n)')" != false ]; then
-      die "--settles: the captain wrote again after message $n: answer that one first"
+      && [ "$(talk_facts "$root" | jq --argjson n "$n" '.newest > $n')" != false ]; then
+      die "--settles: the captain wrote again after message $n, so these words close nothing: answer what waits, and the captain presses the button"
     fi
   else
     [ "$(printf '%s' "$line" | jq -r '.card // empty')" = "$id" ] \
@@ -2695,7 +2694,8 @@ bring_back_card() {  # <id> <key> <json 0|1>
       'any(.cards[]; .gate != null and .gate.task == $t and .gate.mode == "release")')" = true ]; then
     die "the work of $gate is finished: bring it back with --gate, and open a new card for it"
   fi
-  ! hold_in_home open "$gate" </dev/null >/dev/null 2>&1 || same_question "$base" "$gate" "$rows" "(record $id)"
+  # Also when the call itself is closed: work it names with --also can be held anew.
+  same_question "$base" "$gate" "$rows" "(record $id)"
   local keys others
   others=$(printf '%s' "$base" | jq -c --arg t "$gate" '.cards |= map(select((.gate.task // "") != $t))')
   keys=$(live_keys "$others" leave) || exit 1
@@ -2718,15 +2718,19 @@ bring_back_card() {  # <id> <key> <json 0|1>
   done
 
   # Every question that is still live, and those of the gate taken back.
-  local mine taken renamed k free value
+  local mine had taken renamed k free value
   keys=$(printf '%s' "$base" | jq -c --arg t "$gate" --argjson live "$keys" \
     '[.cards[] | .key as $k | select((.gate.task // "") == $t or any($live[]; . == $k)) | $k]')
-  # A key another card took since gets a free one.
+  # A key another card took since gets a free one, never one a question of this
+  # card had: answers are carried by key.
+  had=$(printf '%s' "$views" | jq -c --arg ids "$TALK_IDS" \
+    '($ids | split("\n")) as $t | [.[] | select(.id as $i | any($t[]; . == $i)) | .cards[]?.key] | unique') \
+    || die "could not read the card"
   taken=$(printf '%s' "$views" | jq -c --arg ids "$TALK_IDS" \
     '($ids | split("\n")) as $t | [.[] | select(.id as $i | any($t[]; . == $i) | not) | .cards[]? | select(.matchable) | .key] | unique')
   renamed='{}'
   for k in $(printf '%s' "$keys" | jq -r --argjson taken "$taken" '.[] | select(. as $k | any($taken[]; . == $k))'); do
-    mine=$(printf '%s' "$keys" | jq -c --argjson r "$renamed" 'map(. , ($r[.] // empty))')
+    mine=$(printf '%s' "$had" | jq -c --argjson r "$renamed" '. + [$r[]]')
     free=$(printf '%s' "$views" | jq -c --argjson mine "$mine" '. + [{cards: [$mine[] | {key: ., matchable: true}]}]' \
       | jq -r --arg mode free --argjson n 1 -f "$JQ_PROG") || die "could not find a free key"
     [ -n "$free" ] || die "no free key for $k"

@@ -40,6 +40,8 @@
 #                 `waiting` prints
 #   settle        one derived record on stdin, --arg key, --arg value: why words
 #                 may not settle that question, or nothing
+#   needs-button  one derived record on stdin, --arg key, --arg value: whether
+#                 words given past the captain may not pick that choice
 #   next-card     {record, changes, keys, rename} on stdin: the next version's
 #                 card file and the draft that still stands
 #   dropped-rows  {file, changes, cards} on stdin: that file without the table
@@ -311,6 +313,10 @@ def card_mode($file; $flags):
 def listed: [.options[]? | select(.value != "later" and .value != "still-open")];
 
 def work_gate: .gate != null and (.gate.mode == "release" or any(.gate.also[]?; .mode == "release"));
+# The same for the whole call of a question: closing it starts what any of its
+# questions names, so an answer to one of the others can be the one that does.
+def call_holds_work($cards): .gate.task as $t
+  | $t != null and any($cards[]; .gate != null and .gate.task == $t and work_gate);
 
 def bare_qualities: ["cost", "price", "risk", "effort", "work", "time", "complexity", "delay"];
 
@@ -1016,8 +1022,9 @@ def words_may_pick: .go != true and .wait != true and (.value | keeps_open("(lat
 
 def settle_key:
   if .card == null or (.card.form != "decision" and .card.form != "compare") then null
-  else [.cards[] | select(.state == "open" and .gate != null and (work_gate | not) and any(.options[]?; words_may_pick))
-        | .key] | .[0]
+  else .cards as $all
+    | [.cards[] | select(.state == "open" and .gate != null and (call_holds_work($all) | not)
+        and any(.options[]?; words_may_pick)) | .key] | .[0]
   end;
 
 def chat_note_mode($say; $ask):
@@ -1085,9 +1092,21 @@ def settle_mode($key; $value):
     elif $o.go == true then "\($value) starts work, which needs the button"
     elif ($o | words_may_pick) | not then "\($value) leaves the call with you, so it needs the button"
     elif $c.gate == null then "\($key) has no gate, so it needs the button"
-    elif ($c | work_gate) then "\($key) holds a piece of work, which needs the button"
+    elif (.cards as $all | $c | call_holds_work($all))
+    then "\($key) is on a call that holds a piece of work, which needs the button"
     elif $c.state != "open" then "\($key) has an answer or is closed (\($c.state)); an answer by button is never replaced by words"
     else empty end;
+
+# Words given past the captain (`answered` without --choices-only) may pick only a
+# plain question of a decision or a compare card. A go, and any question of a call
+# that holds work, can start it; the other kinds start, send, settle or close; and
+# an answer given by button is never replaced.
+def needs_button($key; $value):
+  (.card.form // "decision") as $form | .cards as $all
+  | any(.cards[] | select(.key == $key);
+      ($form != "decision" and $form != "compare") or any(.options[]?; .value == $value and .go == true)
+      or call_holds_work($all)
+      or (.value != null and .value != $value and .answer_event.by != "words"));
 
 # --- a new version -----------------------------------------------------------
 # Objects field by field, lists as a whole, and null removes a field.
@@ -1277,6 +1296,7 @@ def talk_facts:
   | [.[] | select(.event == "chat" and .who == "owner")] as $mine
   | [$mine[] | select(.seq > $done and (guide_only | not))] as $waiting
   | {waiting: [$waiting[] | .seq],
+     newest: ([$mine[] | select(guide_only | not) | .seq] | max // 0),
      remark: any($waiting[]; any(.on[]?; .where == "message"))};
 
 # "This card missed something": the captain's comments for the next card.
@@ -1314,6 +1334,7 @@ $ARGS.named as $a
   elif $a.mode == "waiting-rows" then waiting_rows_mode
   elif $a.mode == "talk-waiting" then talk_waiting_mode($a.now)
   elif $a.mode == "settle" then settle_mode($a.key; $a.value)
+  elif $a.mode == "needs-button" then needs_button($a.key; $a.value)
   elif $a.mode == "next-card" then next_card
   elif $a.mode == "dropped-rows" then without_dropped_rows
   elif $a.mode == "changed" then changed_names
