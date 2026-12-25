@@ -736,6 +736,17 @@ test_a_task_covered_by_also_takes_no_second_card() {
   assert_contains "$out" "gate-b by $id#G1" "and names the card"
   out=$(printf 'H1 | r | a*\n' | ask "$home" open --title "Again" --short s --gate H1=gate-b --revises "$id#G1" 2>&1) \
     || fail "--revises replaces it: $out"
+  # Released and held again it is a new call, which the older answer would skip.
+  hold "$home" gate-c
+  hold "$home" gate-d
+  out=$(printf 'G2 | q | a*\n' | ask "$home" open --title "Pair" --short s --gate G2=gate-c --also G2=gate-d 2>&1) \
+    || fail "open failed: $out"
+  printf 'released for other reasons\n' > "$home/answer.txt"
+  env_of "$home" "$ROOT/bin/fm-captain-hold.sh" answer gate-d --decision-file "$home/answer.txt" --release >/dev/null \
+    || fail "release failed"
+  hold "$home" gate-d "a new question"
+  out=$(printf 'J1 | s | a*\n' | ask "$home" open --title "New" --short s --gate J1=gate-d 2>&1) \
+    || fail "a call held again takes its own card: $out"
   pass "open: a task another card covers with --also takes a card only as its replacement"
 }
 
