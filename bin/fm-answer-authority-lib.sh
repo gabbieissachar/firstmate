@@ -5,7 +5,8 @@
 # bin/fm-captain-hold.sh `answer` and `answers` and bin/fm-captain-ask.sh
 # `answered` ask here before they read or change anything.
 # bin/fm-captain-hold.sh `bind` asks too, because binding a source is what makes
-# its results count as the captain's own answers.
+# its results count as the captain's own answers, and so do `reconcile close` and
+# `reconcile note`, which settle or mark a call the captain asked to have checked.
 #
 # This adds no identity of its own. It applies three rules Firstmate already has:
 #   1. A no-mistakes gate agent is refused (bin/fm-gate-refuse-lib.sh).
@@ -15,9 +16,12 @@
 #      puts the captain's words in its report and its supervisor records them.
 #   3. The supervision branch is refused while the home is attended and passes
 #      under the away record, as for any decision answer (bin/fm-lease-lib.sh).
-#      `bind` skips this rule: arming a board records no answer.
+#      `bind` and `reconcile close|note` skip this rule: arming a board records no
+#      answer, and the branch may have to work off a reconcile request.
 # Everyone else passes: the home's supervisor, a second mate in its own home, and
-# the processes they start, such as the runner that feeds a captured board answer.
+# the processes they start. The runner that feeds a captured answer passes
+# whoever started it: bin/fm-procevent.sh clears the task and actor marks there,
+# because the binding of the source is the authority.
 #
 # CONFUSED-AGENT GRADE, as bin/fm-lease-lib.sh defines it. The marks are
 # environment variables and the records are ordinary files, so a process on the

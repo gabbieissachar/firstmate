@@ -61,9 +61,10 @@
 # --until`, so a "revisit later" answer is stored as a date instead of a live
 # card.
 #
-# `answer`, `answers` and `bind` are not open to every caller: a task worker is
-# refused all three and the attended supervision branch the first two, before
-# anything is read or written. bin/fm-answer-authority-lib.sh owns the rule.
+# `answer`, `answers`, `bind`, `reconcile close` and `reconcile note` are not open
+# to every caller: a task worker is refused all five and the attended supervision
+# branch `answer` and `answers`, before anything is read or written.
+# bin/fm-answer-authority-lib.sh owns the rule.
 #
 # `answer` records the captain's exact words and resolves the call in the same
 # act. It requires a non-empty captain decision file of at most 8192 bytes.
@@ -2046,6 +2047,7 @@ reconcile_list() {
 # resolution mode is what keeps the record from claiming the captain answered.
 reconcile_close() {
   local id=${1:-} evidence_file='' show state hold_kind body occurrence recorded_mode
+  fm_answer_refuse_worker "fm-captain-hold.sh reconcile close" || exit 1
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do
@@ -2112,6 +2114,7 @@ reconcile_close() {
 # and stays on Captain's Call, now carrying what the re-check found.
 reconcile_note() {
   local id=${1:-} note_file='' note show body stamp tmp note_digest marker
+  fm_answer_refuse_worker "fm-captain-hold.sh reconcile note" || exit 1
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
   while [ "$#" -gt 0 ]; do

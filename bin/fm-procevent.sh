@@ -495,11 +495,12 @@ feed_keyed_answers() {  # <adapter> <source-id> <result-file>
   origin=$("$SCRIPT_DIR/fm-captain-hold.sh" binding "$id" 2>/dev/null) || return 1
   [ -n "$origin" ] || return 1
   seq=$(fm_procevent_result_sequence "$result") || return 1
-  # The captured answer is the captain's own, so the supervision actor whose
-  # shell started this runner does not decide whether it is recorded. A runner a
-  # task worker started is still refused (bin/fm-answer-authority-lib.sh).
+  # The captured answer is the captain's own and the source's binding is the
+  # authority, so neither the task nor the supervision actor whose shell started
+  # this runner decides whether it is recorded (bin/fm-answer-authority-lib.sh).
+  # A task that hosts a board would otherwise drop the captain's choice unnoticed.
   "$script" answers "$result" 2>/dev/null \
-    | env -u FM_SUPERVISION_ACTOR "$SCRIPT_DIR/fm-captain-hold.sh" answers "$origin" \
+    | env -u FM_SUPERVISION_ACTOR -u FM_TASK_ID "$SCRIPT_DIR/fm-captain-hold.sh" answers "$origin" \
         --source "the captured result $id sequence $seq" >/dev/null 2>&1
 }
 

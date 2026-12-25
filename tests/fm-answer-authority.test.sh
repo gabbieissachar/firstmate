@@ -136,6 +136,47 @@ test_a_task_worker_cannot_bind_an_answer_source() {
   pass "a task worker cannot mark a source as carrying the captain's answers"
 }
 
+# Closing or noting a call the captain asked to have re-checked is the
+# supervisor's work too. Each call here has the captain's request pending.
+test_a_worker_or_gate_agent_cannot_reconcile_a_call() {
+  local home words id pending
+  home=$(make_home reconcile)
+  words="$home/evidence.txt"
+  printf 'The plan was dropped.\n' > "$words"
+  run_captain "$home" bind board-source >/dev/null || fail "could not bind the invented board"
+  for id in gate-a gate-b gate-c; do
+    hold_call "$home" "$id"
+    printf '%s\n' "$id" | run_captain "$home" reconcile-requests \
+      --source-id board-source --source "an invented board" >/dev/null \
+      || fail "could not file the request for $id"
+  done
+  FM_TASK_ID=ship-one expect_refusal 1 "fm-captain-hold.sh reconcile close refused" "worker reconcile close" \
+    run_captain "$home" reconcile close gate-a --evidence-file "$words"
+  FM_TASK_ID=ship-one expect_refusal 1 "fm-captain-hold.sh reconcile note refused" "worker reconcile note" \
+    run_captain "$home" reconcile note gate-a --note-file "$words"
+  FM_GATE_REFUSE_BYPASS=0 NO_MISTAKES_GATE=1 \
+    expect_refusal 3 "gate agent must not drive the fleet" "gate agent reconcile close" \
+    run_captain "$home" reconcile close gate-a --evidence-file "$words"
+  FM_GATE_REFUSE_BYPASS=0 NO_MISTAKES_GATE=1 \
+    expect_refusal 3 "gate agent must not drive the fleet" "gate agent reconcile note" \
+    run_captain "$home" reconcile note gate-a --note-file "$words"
+  assert_still_held "$home" gate-a "refused reconcile"
+  assert_not_contains "$(tasks_in "$home" show gate-a --full)" "The plan was dropped." \
+    "a refused note was written on the call"
+  pending=$(run_captain "$home" reconcile list) || fail "could not list the requests"
+  assert_contains "$pending" "gate-a" "a refused command used up the captain's request"
+  run_captain "$home" reconcile note gate-a --note-file "$words" >/dev/null \
+    || fail "the supervisor could not note a call"
+  run_captain "$home" reconcile close gate-b --evidence-file "$words" >/dev/null \
+    || fail "the supervisor could not close a call"
+  # The attended supervision branch may have to work off a request.
+  FM_SUPERVISION_ACTOR=branch run_captain "$home" reconcile close gate-c --evidence-file "$words" >/dev/null \
+    || fail "the supervision branch could not work off a request"
+  assert_contains "$(tasks_in "$home" show gate-b --full)" "state: done" "the supervisor's close did not close"
+  assert_contains "$(tasks_in "$home" show gate-c --full)" "state: done" "the branch's close did not close"
+  pass "a worker or gate agent cannot reconcile a call; the supervisor and its branch can"
+}
+
 test_the_attended_supervision_branch_cannot_record_an_answer() {
   local home decision
   home=$(make_home branch-attended)
@@ -261,8 +302,9 @@ test_the_command_the_drain_names_still_records_the_answer() {
 }
 
 # One captured board answer, polled by a runner started under <env assignment>.
-board_answer() {  # <home> <source-id> <task> [VAR=value]
-  local home=$1 sid=$2 task=$3 assignment=${4:-FM_BOARD_PLAIN=1} stub
+# With <owner> the board is one that task hosts.
+board_answer() {  # <home> <source-id> <task> [VAR=value] [owner]
+  local home=$1 sid=$2 task=$3 assignment=${4:-FM_BOARD_PLAIN=1} owner=${5:-} stub
   stub="$home/$sid.sh"
   cat > "$stub" <<SH
 #!/usr/bin/env bash
@@ -276,8 +318,13 @@ OUT
 SH
   chmod +x "$stub"
   hold_call "$home" "$task"
-  run_procevent "$home" register lavish "$sid" -- "$stub" >/dev/null \
-    || fail "could not register the board source $sid"
+  if [ -n "$owner" ]; then
+    run_procevent "$home" register-task lavish "$sid" "$owner" -- "$stub" >/dev/null \
+      || fail "could not register the board source $sid for $owner"
+  else
+    run_procevent "$home" register lavish "$sid" -- "$stub" >/dev/null \
+      || fail "could not register the board source $sid"
+  fi
   run_captain "$home" bind "$sid" >/dev/null || fail "could not bind the board source $sid"
   (export "${assignment?}"; run_procevent "$home" start "$sid" 2>&1)
 }
@@ -298,20 +345,33 @@ test_a_captured_board_answer_still_reaches_the_intake() {
   pass "a captured board answer still reaches the intake, even from a runner the branch started"
 }
 
-# A worker cannot bind a source, so this is a source the supervisor bound whose
-# poll a worker's shell started. It stays captured and announced for the
-# supervisor to record.
-test_a_worker_started_poll_records_no_answer() {
+# Binding is what makes a source's answers the captain's, and a worker cannot
+# bind. Who started the poll therefore does not decide whether they are recorded.
+test_a_worker_started_poll_still_records_the_captains_answer() {
   local home out sid=lavish-000000000000aa03
   home=$(make_home board-worker)
   fm_test_track_procevent_home "$home" "$home/procevent-claims"
   out=$(board_answer "$home" "$sid" board-call-c FM_TASK_ID=ship-one) || fail "the runner failed: $out"
-  assert_not_contains "$out" "answers-fed: $sid" "a worker-started poll recorded an answer: $out"
-  assert_still_held "$home" board-call-c "worker-started poll"
-  assert_present "$home/state/procevent-inbox/$sid.1.result" "the captured answer was lost"
-  assert_grep "check: procevent lavish $sid 1" "$home/state/.wake-queue" \
-    "the supervisor was not told about the captured answer"
-  pass "a poll a worker started records nothing, and the captured answer still reaches the supervisor"
+  assert_contains "$out" "answers-fed: $sid" "a worker-started poll dropped the captain's answer: $out"
+  assert_answered "$home" board-call-c "worker-started poll"
+  pass "a poll a worker started still records the captain's selection on a bound source"
+}
+
+# The captured round of a board a worker hosts goes to that worker alone, so
+# nobody else would notice an answer that was not recorded.
+test_a_worker_hosted_board_records_the_captains_answer() {
+  local home out sid=lavish-000000000000aa04
+  home=$(make_home board-hosted)
+  fm_test_track_procevent_home "$home" "$home/procevent-claims"
+  # A task hosts a board only when its record names a whole endpoint.
+  fm_write_meta "$home/state/ship-one.meta" "kind=ship" "window=fmtest:fm-ship-one" \
+    "worktree=$home/worktree-ship-one" "project=fmtest"
+  out=$(board_answer "$home" "$sid" board-call-d FM_TASK_ID=ship-one ship-one) \
+    || fail "the worker's runner failed: $out"
+  assert_contains "$out" "answers-fed: $sid" "an answer on a worker-hosted board was dropped: $out"
+  assert_answered "$home" board-call-d "worker-hosted board"
+  assert_present "$home/state/ship-one.inbox/001.msg" "the board was not hosted by the worker"
+  pass "the captain's selection on a worker-hosted board is recorded"
 }
 
 fm_test_run \
@@ -319,6 +379,7 @@ fm_test_run \
   test_a_task_worker_cannot_feed_the_keyed_answer_intake \
   test_a_task_worker_cannot_record_a_card_reply \
   test_a_task_worker_cannot_bind_an_answer_source \
+  test_a_worker_or_gate_agent_cannot_reconcile_a_call \
   test_the_attended_supervision_branch_cannot_record_an_answer \
   test_the_supervision_branch_answers_under_the_away_record \
   test_a_gate_agent_cannot_record_an_answer \
@@ -326,4 +387,5 @@ fm_test_run \
   test_a_second_mate_answers_in_its_own_home \
   test_the_command_the_drain_names_still_records_the_answer \
   test_a_captured_board_answer_still_reaches_the_intake \
-  test_a_worker_started_poll_records_no_answer
+  test_a_worker_started_poll_still_records_the_captains_answer \
+  test_a_worker_hosted_board_records_the_captains_answer
