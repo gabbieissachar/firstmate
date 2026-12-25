@@ -4,14 +4,18 @@
 # Every backlog item that should be progressing - In flight, or Queued and
 # dispatchable now - must at every moment carry exactly one typed reason it is
 # not progressing. An item with none is an orphan, and firstmate must act on it.
-# This command is the single owner of that predicate: the watcher's heartbeat
-# (bin/fm-watch.sh) turns each orphan into a `check: progress-orphan` wake in a
-# home with the opt-in config/progress-sweep flag.
+# This command is the single owner of that predicate. bin/fm-watch.sh consumes it
+# twice, each behind its own opt-in flag: the heartbeat turns each orphan into a
+# `check: progress-orphan` wake (config/progress-sweep), and a daily tick counts
+# them into one `check: idle work` wake (config/idle-work).
 #
 # It is a pure read of structured state only, and never parses prose:
 #   - this home's backlog rows, through bin/fm-tasks-axi.sh `list` and `ready`
 #     (state, kind, repo, blocked, held, hold_kind - never a title or body);
-#   - state/<id>.meta (kind, yolo, remote_host, the recorded endpoint);
+#   - state/<id>.meta (kind, yolo, remote_host, the recorded endpoint, and the
+#     captain-driven mark bin/fm-driver-lib.sh reads);
+#   - whether a park record stands, state/<id>.review-park or
+#     state/<id>.control-parked;
 #   - the current-state verb from bin/fm-crew-state.sh (FM_CREW_STATE_BIN
 #     overrides it, as for bin/fm-classify-lib.sh);
 #   - the status-log folds bin/fm-classify-lib.sh owns (the declared-wait line
@@ -33,8 +37,10 @@
 #   blocked-by      an open blocked-by edge on an open item
 #   hold-<kind>     an active backlog hold (hold-captain for a captain hold;
 #                   plain hold for a dated hold with no kind)
-#   paused          the status log's current declared paused: wait
 #   captain-held    the status log's verified captain-held transfer
+#   captain-driven  the record is captain-driven and its endpoint is there
+#   paused          the status log's current declared paused: wait, while someone
+#                   will still end it (the rule below)
 #   grace           under FM_PROGRESS_GRACE_SECS (default 600) since the newest
 #                   of the status log, the task record, or a steering-inbox
 #                   message - so a just-answered worker has time to restart
@@ -45,9 +51,21 @@
 #                   the backend cannot answer the recorded endpoint's read
 #                   (such as a failed tmux window inventory), so the next
 #                   sweep looks again rather than calling the worker dead
+#                   (also for a captain-driven or paused record)
 #   idle-watched    a live, idle worker whose current declaration is not
 #                   terminal; stale-pane supervision in bin/fm-watch.sh owns it
+# A declared pause is a typed reason only while someone will end it: a live
+# worker, a park record, or a wait the line itself states - `until <UTC>` still
+# ahead, `[on=<date>]` not passed (UTC day), or `[on=stakeholder|partner|system]`
+# written in the last 14 days. A `[wait=job]` line states no wait once the worker
+# is gone, since the job went with it. The 14 days only bring the question back;
+# nothing is closed by age. A paused row with no task record is judged like any
+# other (grace, then no-task-record).
 # Orphan reasons for an In-flight row, past every typed reason above:
+#   captain-driven-no-window
+#                   the record is captain-driven and its endpoint is gone
+#   wait-no-worker  the declared pause has no live worker, park record, or
+#                   stated wait
 #   no-task-record  the backlog says In flight but state/<id>.meta is absent
 #   worker-dead     the recorded endpoint is gone, or none is recorded
 #                   (worker-dead-after-done when its current declaration is
@@ -72,6 +90,10 @@
 #   project-capacity-full  the project's declared capacity is reached
 # otherwise it is the orphan queued-ready. A capacity read that fails or
 # cannot be determined never counts as full.
+# A ship or scout task record with no In-flight row is the orphan
+# record-not-in-flight once it is older than the grace window (grace before
+# that), so a record the backlog no longer runs is still named. A captain-driven
+# one is judged by its window alone, as an In-flight row is.
 #
 # Rows owned by secondmate homes are out of scope: only this home's backlog is
 # read, and a row or task record of kind secondmate, or a task record naming a
@@ -122,6 +144,8 @@ done
 . "$SCRIPT_DIR/fm-backend.sh"
 # shellcheck source=bin/fm-classify-lib.sh
 . "$SCRIPT_DIR/fm-classify-lib.sh"
+# shellcheck source=bin/fm-driver-lib.sh
+. "$SCRIPT_DIR/fm-driver-lib.sh"
 # shellcheck source=bin/fm-secondmate-registry-lib.sh
 . "$SCRIPT_DIR/fm-secondmate-registry-lib.sh"
 # shellcheck source=bin/fm-project-capacity-lib.sh
@@ -172,6 +196,67 @@ endpoint_alive() {  # <meta>
   [ -n "$target" ] || return 1
   id=$(basename "$meta" .meta)
   fm_backend_target_exists "$backend" "$target" "fm-$id" >/dev/null 2>&1
+}
+
+# For an endpoint that was not found: 0 when the backend says the read itself
+# failed (tmux or its server briefly cannot answer), so nothing says the worker
+# is gone. A bare tmux pane id is answered by the pane list itself, so there a
+# failed lookup stays the authoritative "gone".
+endpoint_unreadable() {  # <meta>
+  local target
+  target=$(fm_backend_target_of_meta "$1")
+  [ -n "$target" ] && [ "${target#%}" = "$target" ] \
+    && [ "$(fm_backend_agent_state "$(fm_backend_of_meta "$1")" "$target")" = unreadable ]
+}
+
+# 0 when the backend reports the agent at a present endpoint dead or missing,
+# such as a worker that exited to its shell.
+agent_exited() {  # <meta>
+  case "$(fm_backend_agent_state "$(fm_backend_of_meta "$1")" "$(fm_backend_target_of_meta "$1")")" in
+    dead|missing) return 0 ;;
+  esac
+  return 1
+}
+
+# How long a stakeholder, partner, or system wait stands before the sweep asks
+# about it again.
+ON_WAIT_SECS=$((14 * 86400))
+
+# 0 when a pause line states, by itself, when the wait ends or whom it is on.
+wait_stated() {  # <pause-line>
+  local until on at now
+  ! status_is_job_wait "$1" || return 1
+  fm_epoch_seconds_to now
+  if until=$(status_paused_until "$1") && [ "$until" -gt "$now" ]; then return 0; fi
+  on=$(status_line_wait_on "$1") || return 1
+  case "$on" in
+    stakeholder|partner|system)
+      at=$(status_line_at_epoch "$1") && [ "$((now - at))" -le "$ON_WAIT_SECS" ] ;;
+    *) [[ ! "$on" < "$(date -u +%Y-%m-%d)" ]] ;;
+  esac
+}
+
+# Emit the row for a captain-driven record: the captain works in its window, so
+# only a window that is gone is anyone else's business.
+emit_driven() {  # <id> <meta>
+  if endpoint_alive "$2"; then emit progressing "$1" captain-driven
+  elif endpoint_unreadable "$2"; then emit progressing "$1" endpoint-unreadable
+  else emit orphan "$1" captain-driven-no-window
+  fi
+}
+
+# Emit the row for a task record whose declared wait is a pause.
+emit_paused() {  # <id> <meta> <pause-line>
+  local id=$1 meta=$2
+  if [ -e "$STATE/$id.review-park" ] || [ -e "$STATE/$id.control-parked" ]; then
+    emit progressing "$id" paused; return
+  fi
+  if endpoint_alive "$meta"; then
+    agent_exited "$meta" || { emit progressing "$id" paused; return; }
+  elif endpoint_unreadable "$meta"; then
+    emit progressing "$id" endpoint-unreadable; return
+  fi
+  if wait_stated "$3"; then emit progressing "$id" paused; else emit orphan "$id" wait-no-worker; fi
 }
 
 # Read the rows of the one tasks-axi table labelled <label>; any other table in
@@ -226,8 +311,10 @@ if ! ready_out=$(tasks_axi ready 2>&1); then
 fi
 
 # --- In flight ----------------------------------------------------------------
+inflight_ids=$'\n'
 while IFS=$'\t' read -r id kind _repo blocked held hold_kind; do
   [ -n "$id" ] || continue
+  inflight_ids="$inflight_ids$id"$'\n'
   [ "$kind" != secondmate ] || continue
   meta="$STATE/$id.meta"
   if [ -f "$meta" ]; then
@@ -241,7 +328,11 @@ while IFS=$'\t' read -r id kind _repo blocked held hold_kind; do
   fi
   wait_line=$(status_declared_wait_line "$STATE/$id.status")
   if status_is_captain_held "$wait_line"; then emit progressing "$id" captain-held; continue; fi
-  if status_is_paused "$wait_line"; then emit progressing "$id" paused; continue; fi
+  if fm_driver_marked "$STATE" "$id"; then emit_driven "$id" "$meta"; continue; fi
+  if [ -f "$meta" ] && status_is_paused "$wait_line"; then
+    emit_paused "$id" "$meta" "$wait_line"
+    continue
+  fi
   if [ "$(newest_anchor_age "$id")" -lt "$GRACE" ]; then emit progressing "$id" grace; continue; fi
   if [ ! -f "$meta" ]; then emit orphan "$id" no-task-record; continue; fi
   verb=$(crew_state_verb "$id")
@@ -251,14 +342,9 @@ while IFS=$'\t' read -r id kind _repo blocked held hold_kind; do
   esac
   last=$(status_current_line "$STATE/$id.status" "$(fm_meta_get "$meta" kind)")
   if ! endpoint_alive "$meta"; then
-    # A failed read is not a death: when the backend says the endpoint is
-    # unreadable (tmux or its server briefly cannot answer), report that and
-    # let the next sweep look again instead of claiming the worker died. A bare
-    # tmux pane id is answered by the pane list itself, so there a failed
-    # lookup stays the authoritative "gone".
-    target=$(fm_backend_target_of_meta "$meta")
-    if [ -n "$target" ] && [ "${target#%}" = "$target" ] \
-      && [ "$(fm_backend_agent_state "$(fm_backend_of_meta "$meta")" "$target")" = unreadable ]; then
+    # A failed read is not a death: report it and let the next sweep look again
+    # instead of claiming the worker died.
+    if endpoint_unreadable "$meta"; then
       emit progressing "$id" endpoint-unreadable
       continue
     fi
@@ -284,11 +370,23 @@ while IFS=$'\t' read -r id kind _repo blocked held hold_kind; do
   case "$verb" in
     parked|blocked|failed) emit orphan "$id" "stopped-$verb"; continue ;;
   esac
-  case "$(fm_backend_agent_state "$(fm_backend_of_meta "$meta")" "$(fm_backend_target_of_meta "$meta")")" in
-    dead|missing) emit orphan "$id" worker-dead; continue ;;
-  esac
+  if agent_exited "$meta"; then emit orphan "$id" worker-dead; continue; fi
   emit progressing "$id" idle-watched
 done < <(printf '%s\n' "$inflight_out" | listing_rows tasks 3)
+
+# --- Task records with no In-flight row -----------------------------------------
+for meta in "$STATE"/*.meta; do
+  [ -f "$meta" ] || continue
+  id=${meta##*/}; id=${id%.meta}
+  case "$inflight_ids" in *$'\n'"$id"$'\n'*) continue ;; esac
+  kind=$(fm_meta_get "$meta" kind)
+  case "${kind:-ship}" in ship|scout) ;; *) continue ;; esac
+  [ -z "$(fm_meta_get "$meta" remote_host)" ] || continue
+  if fm_driver_marked "$STATE" "$id"; then emit_driven "$id" "$meta"; continue; fi
+  if [ "$(newest_anchor_age "$id")" -lt "$GRACE" ]; then emit progressing "$id" grace
+  else emit orphan "$id" record-not-in-flight
+  fi
+done
 
 # --- Queued and dispatchable now ------------------------------------------------
 away_full=0

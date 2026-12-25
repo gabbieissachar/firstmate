@@ -121,7 +121,8 @@ seed_oct31() {  # <home>
   add_inflight "$1" accessory %92 "done [at=$OLD]: fix landed on the local branch"
 }
 
-# A paused, a held, and a blocked row: each has one typed reason.
+# A paused, a held, and a blocked row: each has one typed reason. The paused row
+# (%93) is quiet only while its worker is live, so callers name that pane live.
 seed_quiet() {  # <home>
   add_inflight "$1" waiting %93 "paused [at=$OLD]: upstream CI queued for runners"
   add_inflight "$1" held %94 "needs-decision [at=$OLD]: which route"
@@ -148,7 +149,7 @@ test_sweep_paused_held_blocked_rows_have_reasons() {
   local home out
   home=$(make_home pred-quiet)
   seed_quiet "$home"
-  out=$(run_sweep "$home") || fail "sweep failed: $out"
+  out=$(run_sweep "$home" FM_FAKE_LIVE_PANES="%93") || fail "sweep failed: $out"
   assert_equals "progressing paused" "$(row_of "$out" waiting)" "a declared paused wait is a typed reason"
   assert_equals "progressing hold-captain" "$(row_of "$out" held)" "an active captain hold is a typed reason"
   assert_equals "progressing blocked-by" "$(row_of "$out" blocked)" "an open blocked-by edge is a typed reason"
@@ -357,6 +358,144 @@ test_sweep_unquotes_numeric_and_boolean_ids() {
   pass "sweep: TOON-quoted numeric and boolean ids are read as their real ids"
 }
 
+# --- resting work ---------------------------------------------------------------
+
+utc_at() {  # <epoch> <date format>
+  date -u -d "@$1" +"$2" 2>/dev/null || date -u -r "$1" +"$2"
+}
+
+test_sweep_paused_row_needs_a_worker_or_a_stated_wait() {
+  local home out now ahead passed today
+  home=$(make_home pred-wait)
+  now=$(date +%s)
+  ahead=$(utc_at "$((now + 86400))" %Y-%m-%dT%H:%MZ)
+  passed=$(utc_at "$((now - 86400))" %Y-%m-%dT%H:%MZ)
+  today=$(utc_at "$now" %Y-%m-%d)
+  add_inflight "$home" resting %93 "paused [at=$OLD]: waiting for the next step"
+  add_inflight "$home" alive %94 "paused [at=$OLD]: waiting for the next step"
+  add_inflight "$home" until-ahead %10 "paused [at=$OLD]: until $ahead the sandbox opens"
+  add_inflight "$home" until-passed %11 "paused [at=$OLD]: until $passed the sandbox opens"
+  add_inflight "$home" date-ahead %12 "paused [on=2999-01-01] [at=$OLD]: the release train"
+  add_inflight "$home" date-today %13 "paused [on=$today] [at=$OLD]: the release train"
+  add_inflight "$home" date-passed %14 "paused [on=2000-01-01] [at=$OLD]: the release train"
+  add_inflight "$home" partner-13 %15 "paused [on=partner] [at=$((now - 13 * 86400))]: their keys"
+  add_inflight "$home" partner-15 %16 "paused [on=partner] [at=$((now - 15 * 86400))]: their keys"
+  add_inflight "$home" partner-undated %17 "paused [on=partner]: their keys"
+  add_inflight "$home" stakeholder-new %18 "paused [on=stakeholder] [at=$OLD]: the sign-off"
+  add_inflight "$home" system-new %19 "paused [on=system] [at=$OLD]: the queue drains"
+  add_inflight "$home" own-job %20 "paused [wait=job] [at=$OLD]: until $ahead my own build"
+  add_inflight "$home" review-parked %21 "paused [at=$OLD]: parked on review"
+  : > "$home/state/review-parked.review-park"
+  add_inflight "$home" control-parked %22 "paused [at=$OLD]: stopped on purpose"
+  : > "$home/state/control-parked.control-parked"
+  axi "$home" add unrecorded "No record" --kind ship --repo demo
+  axi "$home" start unrecorded
+  printf 'paused [at=%s]: waiting\n' "$OLD" > "$home/state/unrecorded.status"
+  fm_touch_epoch "$OLD" "$home/state/unrecorded.status"
+  out=$(run_sweep "$home" FM_FAKE_LIVE_PANES="%94") || fail "sweep failed: $out"
+  assert_equals "orphan wait-no-worker" "$(row_of "$out" resting)" "a pause nobody is left to resume is not a reason"
+  assert_equals "progressing paused" "$(row_of "$out" alive)" "a live paused worker is rechecked by the watcher"
+  assert_equals "progressing paused" "$(row_of "$out" until-ahead)" "a time still ahead states the wait"
+  assert_equals "orphan wait-no-worker" "$(row_of "$out" until-passed)" "a time that passed states no wait"
+  assert_equals "progressing paused" "$(row_of "$out" date-ahead)" "a date still ahead states the wait"
+  assert_equals "progressing paused" "$(row_of "$out" date-today)" "today's date has not passed"
+  assert_equals "orphan wait-no-worker" "$(row_of "$out" date-passed)" "a date that passed states no wait"
+  assert_equals "progressing paused" "$(row_of "$out" partner-13)" "a partner wait written 13 days ago still stands"
+  assert_equals "orphan wait-no-worker" "$(row_of "$out" partner-15)" "a partner wait written 15 days ago is asked about again"
+  assert_equals "orphan wait-no-worker" "$(row_of "$out" partner-undated)" "a partner wait with no written time cannot be aged"
+  assert_equals "progressing paused" "$(row_of "$out" stakeholder-new)" "a new stakeholder wait is stated"
+  assert_equals "progressing paused" "$(row_of "$out" system-new)" "a new system wait is stated"
+  assert_equals "orphan wait-no-worker" "$(row_of "$out" own-job)" "a worker's own job died with it"
+  assert_equals "progressing paused" "$(row_of "$out" review-parked)" "a parked-on-review lane resumes by itself"
+  assert_equals "progressing paused" "$(row_of "$out" control-parked)" "a deliberate stop is a park"
+  assert_equals "orphan no-task-record" "$(row_of "$out" unrecorded)" "a paused row with no record is a missing record"
+  pass "sweep: a paused row needs a live worker, a park record, or a stated wait"
+}
+
+test_sweep_paused_row_behind_a_shell_or_an_unreadable_window() {
+  local home out
+  home=$(make_home pred-wait-window)
+  add_inflight "$home" exited fm:exited "paused [at=$OLD]: waiting for the next step"
+  out=$(run_sweep "$home" FM_FAKE_WINDOWS=exited FM_FAKE_PANE_CMD=zsh) || fail "sweep failed: $out"
+  assert_equals "orphan wait-no-worker" "$(row_of "$out" exited)" "a worker that exited to its shell is gone"
+  out=$(run_sweep "$home" FM_FAKE_WINDOWS=exited FM_FAKE_PANE_CMD=claude) || fail "sweep failed: $out"
+  assert_equals "progressing paused" "$(row_of "$out" exited)" "a live agent in the window is a worker"
+  out=$(run_sweep "$home" FM_FAKE_INVENTORY_DOWN=1) || fail "sweep failed: $out"
+  assert_equals "progressing endpoint-unreadable" "$(row_of "$out" exited)" "an unreadable window says nothing about the worker"
+  pass "sweep: a paused worker is gone only when its window reads as gone"
+}
+
+test_sweep_captain_driven_rows() {
+  local home out
+  home=$(make_home pred-driven)
+  add_inflight "$home" here %60 "done [at=$OLD]: ready" driver=captain
+  add_inflight "$home" gone %61 "paused [on=2999-01-01] [at=$OLD]: waiting" driver=captain
+  add_inflight "$home" returned %62 "done [at=$OLD]: ready" driver=captain driver=leader
+  add_inflight "$home" flaky fm:flaky "working [at=$OLD]: reading" driver=captain
+  add_inflight "$home" held %63 "working [at=$OLD]: reading" driver=captain
+  axi "$home" hold held --kind captain --reason "which route"
+  fm_write_meta "$home/state/adrift-here.meta" window=%64 backend=tmux kind=ship driver=captain
+  fm_write_meta "$home/state/adrift-gone.meta" window=%65 backend=tmux kind=ship driver=captain
+  age_anchors "$home" adrift-here
+  age_anchors "$home" adrift-gone
+  out=$(run_sweep "$home" FM_FAKE_LIVE_PANES="%60 %62 %64" FM_FAKE_INVENTORY_DOWN=1 \
+    "FM_FAKE_CREW_STATE_returned=state: done · source: status-log · ready") || fail "sweep failed: $out"
+  assert_equals "progressing captain-driven" "$(row_of "$out" here)" "a captain-driven crew with its window is the captain's"
+  assert_equals "orphan captain-driven-no-window" "$(row_of "$out" gone)" "a captain-driven crew whose window is gone is named"
+  assert_equals "orphan finished-needs-landing-call" "$(row_of "$out" returned)" "a mark handed back to the leader no longer applies"
+  assert_equals "progressing endpoint-unreadable" "$(row_of "$out" flaky)" "an unreadable window is not a gone one"
+  assert_equals "progressing hold-captain" "$(row_of "$out" held)" "a hold still comes first"
+  assert_equals "progressing captain-driven" "$(row_of "$out" adrift-here)" \
+    "a captain-driven record with no In-flight row and a window is not offered for closing"
+  assert_equals "orphan captain-driven-no-window" "$(row_of "$out" adrift-gone)" \
+    "a captain-driven record with no In-flight row is named once its window is gone"
+  pass "sweep: a captain-driven crew is named only when its window is gone"
+}
+
+test_sweep_records_without_an_inflight_row() {
+  local home out
+  home=$(make_home pred-records)
+  add_inflight "$home" running %30 "working [at=$OLD]: reading"
+  for id in adrift queued-back closed scout-left legacy remote mate young; do
+    fm_write_meta "$home/state/$id.meta" window=%31 backend=tmux kind=ship
+    age_anchors "$home" "$id"
+  done
+  fm_write_meta "$home/state/scout-left.meta" window=%32 backend=tmux kind=scout
+  fm_write_meta "$home/state/legacy.meta" window=%33 backend=tmux
+  fm_write_meta "$home/state/remote.meta" window=%34 backend=tmux kind=ship remote_host=build-box
+  fm_write_meta "$home/state/mate.meta" window=%35 backend=tmux kind=secondmate
+  for id in scout-left legacy remote mate; do age_anchors "$home" "$id"; done
+  touch "$home/state/young.meta"
+  axi "$home" add queued-back "Back in the queue" --repo demo
+  axi "$home" add closed "Closed" --repo demo
+  axi "$home" done closed
+  out=$(run_sweep "$home" FM_FAKE_LIVE_PANES="%30") || fail "sweep failed: $out"
+  assert_equals "orphan record-not-in-flight" "$(row_of "$out" adrift)" "a record with no row is named"
+  assert_contains "$(row_of "$out" queued-back)" "record-not-in-flight" "a record whose row is queued is named"
+  assert_equals "orphan record-not-in-flight" "$(row_of "$out" closed)" "a record whose row is done is named"
+  assert_equals "orphan record-not-in-flight" "$(row_of "$out" scout-left)" "a scout record counts"
+  assert_equals "orphan record-not-in-flight" "$(row_of "$out" legacy)" "a record with no kind is a ship"
+  assert_equals "progressing grace" "$(row_of "$out" young)" "a new record is given the grace window"
+  assert_equals "" "$(row_of "$out" remote)" "a remote record is out of scope"
+  assert_equals "" "$(row_of "$out" mate)" "a secondmate record is out of scope"
+  assert_equals "progressing idle-watched" "$(row_of "$out" running)" "a record with a running row is judged once, on its row"
+  assert_equals 1 "$(printf '%s\n' "$out" | awk -F '\t' '$2 == "running"' | wc -l | tr -d ' ')" "an In-flight record is listed once"
+  pass "sweep: a task record with no In-flight row is named once it is old"
+}
+
+test_sweep_held_row_speaks_once_its_date_passes() {
+  local home out
+  home=$(make_home pred-held-date)
+  add_inflight "$home" later %37 "paused [at=$OLD]: waiting"
+  axi "$home" hold later --kind external --until 2999-01-01 --reason "the partner's window"
+  out=$(run_sweep "$home") || fail "sweep failed: $out"
+  assert_equals "progressing hold-external" "$(row_of "$out" later)" "a dated hold is a reason until its date"
+  axi "$home" hold later --kind external --until 2000-01-01 --reason "the partner's window"
+  out=$(run_sweep "$home") || fail "sweep failed: $out"
+  assert_equals "orphan wait-no-worker" "$(row_of "$out" later)" "a hold whose date passed no longer explains the rest"
+  pass "sweep: a held row stays quiet until its date and then speaks"
+}
+
 seed_full_lanes() {  # <home> <lane-capacity-content>
   local i
   printf '%s\n' "$2" > "$1/config/lane-capacity"
@@ -485,7 +624,7 @@ test_heartbeat_absorbs_paused_held_blocked_rows() {
   home=$(make_home hb-quiet)
   seed_quiet "$home"
   out="$home/watch.out"
-  start_heartbeat_watcher "$home" "$out"
+  FM_FAKE_LIVE_PANES="%93" start_heartbeat_watcher "$home" "$out"
   pid=$!
   i=0
   while [ "$i" -lt 300 ]; do
@@ -565,6 +704,11 @@ fm_test_run \
   test_sweep_queued_and_out_of_scope_rows \
   test_sweep_ignores_ready_public_followups \
   test_sweep_unquotes_numeric_and_boolean_ids \
+  test_sweep_paused_row_needs_a_worker_or_a_stated_wait \
+  test_sweep_paused_row_behind_a_shell_or_an_unreadable_window \
+  test_sweep_captain_driven_rows \
+  test_sweep_records_without_an_inflight_row \
+  test_sweep_held_row_speaks_once_its_date_passes \
   test_sweep_full_lane_capacity_is_a_reason \
   test_sweep_undeterminable_lane_capacity_still_orphans \
   test_heartbeat_wakes_on_oct31_orphan \
