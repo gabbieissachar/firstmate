@@ -63,6 +63,6 @@ Each lives in one place.
 
 `tests/fm-captain-ask.test.sh` covers a two-card gate, a partial reply, `later`, tampering, a key collision, a key that matches no open card, a gate that is not an open captain call, the worker rule, the derived states and `list --all-homes`.
 It also covers the `card` object, duplicate rows, the go choice, `--choices-only`, `close`, `bring-back`, `missing`, `skip` and `free-keys`.
-`tests/fm-call-cards.test.sh` covers the day's number, the order, what `next` gathers, and running the commands it prints.
 `tests/fm-captain-hold-lifecycle.test.sh` runs the card command that `hold` prints, and `tests/fm-wake-drain-open-decisions.test.sh` covers the drain's line for calls with no card.
 `tests/fm-wake-drain-ack-marker.test.sh` covers the marker verdicts for the main and branch actors.
+`tests/fm-call-cards.test.sh` covers the day's number, the order, what `next` gathers, and running the commands it prints.
