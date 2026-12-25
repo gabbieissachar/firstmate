@@ -629,6 +629,83 @@ test_before_shows_what_was_said_after_a_card_answered_the_row() {
   pass "before: a later answer on a row is shown beside the card that answered it once"
 }
 
+# A record that no longer reads prints no answer, so its row must.
+test_before_shows_the_answer_when_its_card_record_cannot_be_read() {
+  local home out id record events damage
+  home=$(make_home damaged)
+  hold "$home" tank "start the tank or not"
+  out=$(printf 'B1 | Start the tank? | yes | no\n' | ask "$home" open --title "Start the tank?" --gate B1=tank 2>&1) \
+    || fail "open failed: $out"
+  id=$(id_of "$out")
+  printf 'B1=no\n' | ask "$home" answered >/dev/null 2>&1 || fail "answered failed"
+  record=$(record_of "$home" "$id")
+  events="$home/state/ask-records/$id.events"
+  cp "$record" "$home/record" || fail "fixture: copy failed"
+  cp "$events" "$home/events" || fail "fixture: copy failed"
+  assert_not_contains "$(ask "$home" before tank)" "no card tank" "a record that reads prints the answer itself"
+
+  for damage in cut schema events; do
+    case "$damage" in
+      cut) head -c 40 "$home/record" > "$record" ;;
+      schema) jq -c '.schema = "fm-ask.v2"' "$home/record" > "$record" ;;
+      events) rm -- "$events" ;;
+    esac || fail "fixture: could not damage the record ($damage)"
+    out=$(ask "$home" before tank 2>&1) || fail "before failed ($damage): $out"
+    assert_contains "$out" "no card tank: Typed ask $id: " "the row shows the answer ($damage)"
+    assert_contains "$out" "(Start the tank?) = no" "with what was answered ($damage)"
+    cp "$home/record" "$record" || fail "fixture: restore failed"
+    cp "$home/events" "$events" || fail "fixture: restore failed"
+  done
+
+  ask "$home" bring-back "$id" --gate tank >/dev/null 2>&1 || fail "bring-back failed"
+  out=$(ask "$home" before tank 2>&1) || fail "before failed: $out"
+  assert_not_contains "$out" "= no" "a taken-back answer is shown neither from its record nor from the row"
+  pass "before: an answer whose card record cannot be read is shown from the row"
+}
+
+# A tank card on work, answered with <reply> on a row held for the captain.
+tank_card() {  # <home> <reply>
+  local home=$1 out
+  out=$(printf 'S1 | Start the tank? | yes* | no\n' \
+    | work_open "$home" --title "Start the tank?" --short s --gate S1=tank:release --go S1=yes 2>&1) || fail "open failed: $out"
+  printf '%b\n' "$2" | ask "$home" answered >/dev/null 2>&1 || fail "answered failed"
+  id_of "$out"
+}
+
+# The card line and the row line carry no order of their own, so the row's says
+# when its words came after the card closed it, and only then.
+test_before_says_a_rows_words_came_after_the_card_that_closed_it() {
+  local home out id after held='the row is held now, so these words may answer an earlier question'
+  home=$(make_home after-card)
+  add_row "$home" tank ship 'Notes.'
+  hold_row "$home" tank "start the tank or not"
+  id=$(tank_card "$home" 'S1=yes') || exit 1
+  after="said after $id closed this row"
+  hold_row "$home" tank "and the paint"
+  release_with "$home" tank 'No, never.'
+  assert_contains "$(ask "$home" before tank)" "no card tank ($after): No, never." "the newer words say so"
+  assert_equals "$id" "$(ask "$home" before tank --json | jq -r '.resolutions[0].said_after')" "as JSON too"
+  hold_row "$home" tank "paint colour"
+  assert_contains "$(ask "$home" before tank)" "no card tank ($after; $held): No, never." "also on a row held again"
+
+  # The other way round: the words first, then a card that waits for the leader.
+  home=$(make_home before-card)
+  add_row "$home" tank ship 'Notes.'
+  hold_row "$home" tank "start the tank or not"
+  release_with "$home" tank 'No, never.'
+  hold_row "$home" tank "start the tank after all"
+  id=$(tank_card "$home" 'S1=yes\nwhen the paint is dry') || exit 1
+  out=$(ask "$home" before tank) || fail "before failed: $out"
+  assert_contains "$out" "Start the tank? = yes" "the newer card answer is listed"
+  assert_contains "$out" "no card tank ($held): No, never." "and the older words claim no order"
+  assert_equals null "$(ask "$home" before tank --json | jq -r '.resolutions[0].said_after')" "as JSON too"
+  # Left held, the card counts the row as dealt with but wrote nothing on it.
+  ask "$home" close "$id" --gate tank --no-start >/dev/null 2>&1 || fail "close --no-start failed"
+  assert_contains "$(ask "$home" before tank)" "no card tank ($held): No, never." \
+    "a close that wrote nothing puts no words after it"
+  pass "before: a row's words are marked as said after a card only when that card had closed the row"
+}
+
 test_an_answer_from_before_a_new_hold_is_marked_as_such() {
   local home held='(the row is held now, so these words may answer an earlier question)'
   home=$(make_home held-again)
@@ -704,6 +781,8 @@ fm_test_run \
   test_before_shows_a_call_answered_by_hand_in_full \
   test_before_never_prints_a_rows_own_text_as_an_answer \
   test_before_shows_what_was_said_after_a_card_answered_the_row \
+  test_before_shows_the_answer_when_its_card_record_cannot_be_read \
+  test_before_says_a_rows_words_came_after_the_card_that_closed_it \
   test_an_answer_from_before_a_new_hold_is_marked_as_such \
   test_before_lists_the_asked_tasks_own_answer_first \
   test_before_reads_an_answer_recorded_by_the_retired_script \

@@ -80,7 +80,8 @@
 # EARLIER ANSWERS. `before <task>` prints what the captain answered on the same
 # work (the task, the ids its text names, its prefix parent and their origins),
 # newest first, then the calls there that were answered without a card: at most
-# five, the task's own first and marked when it is held again, and "not readable"
+# five, the task's own first and marked when it is held again, marked as said
+# after a card listed above when that card had closed the row, and "not readable"
 # where the words cannot be cut from the row. An
 # `earlier` entry names ask, key, fit (keeps|changes) and words. `open` refuses a
 # question whose words were answered on that work in the last 30 days, unless
@@ -1414,7 +1415,7 @@ cmd_template() {
 # The captain's earlier answers on the work of one task, then the calls on it that
 # were answered without a card.
 cmd_before() {
-  local task=${1:-} json=0 rows family views answers id held words rc plain='[]'
+  local task=${1:-} json=0 rows family views answers id held after words rc plain='[]'
   [ -n "$task" ] || usage
   case "${2:-}" in
     '') [ "$#" -eq 1 ] || usage ;;
@@ -1430,7 +1431,7 @@ cmd_before() {
   # Another call that is held is still open, so it is left out. The task asked
   # about is read also when held, comes first, and is marked: its row keeps the
   # words said before it was held again.
-  while read -r id held; do
+  while read -r id held after; do
     [ -n "$id" ] || continue
     rc=0
     words=$(hold_in_home resolution "$id" </dev/null 2>/dev/null) || rc=$?
@@ -1440,12 +1441,21 @@ cmd_before() {
       3) words="(not readable: bin/fm-tasks-axi.sh show $id --full)" ;;
       *) continue ;;
     esac
-    plain=$(printf '%s' "$plain" | jq -c --arg t "$id" --arg w "$words" --argjson h "$held" \
-      '. + [{task: $t, words: $w, held_now: $h}]')
+    # A card's own text is not something said after it.
+    case "$words" in "Typed ask ask-"*) after=- ;; esac
+    plain=$(printf '%s' "$plain" | jq -c --arg t "$id" --arg w "$words" --argjson h "$held" --arg a "$after" \
+      '. + [{task: $t, words: $w, held_now: $h, said_after: (if $a == "-" then null else $a end)}]')
     [ "$(printf '%s' "$plain" | jq 'length')" -lt 5 ] || break
   done <<EOF
-$(printf '%s' "$rows" | jq -r --arg task "$task" --argjson family "$family" --slurpfile views <(printf '%s' "$views") '
-    [$views[0][].id] as $listed
+$(printf '%s' "$rows" | jq -r --arg task "$task" --argjson family "$family" --slurpfile views <(printf '%s' "$views") \
+    --slurpfile answers <(printf '%s' "$answers") '
+    # A record that cannot be read lists no answer, so it stands for none.
+    [$views[0][] | select(any(.cards[]?; .value != null)) | .id] as $listed
+    # The rows a card printed above wrote its answer on. A `--no-start` close
+    # counts the row as dealt with and writes nothing there.
+    | [$answers[0][:10][].ask] as $printed
+    | (reduce ($views[0][] | select(.id as $v | $printed | index($v))) as $v ({};
+         reduce (($v.closed_tasks // []) - ($v.dealt // []))[] as $t (.; .[$t] = $v.id))) as $after
     | [.[] | select((.captain | not) or .id == $task) | .id as $id
        | select(any($family[]; . == $id)
                 and (.cut or ((.body // "") | test("Resolution recorded by fm-(captain|decision)-hold\\."))))
@@ -1455,13 +1465,17 @@ $(printf '%s' "$rows" | jq -r --arg task "$task" --argjson family "$family" --sl
            | capture("\\A(captain|decision)-hold\\.\\n(?:[^\\n]+\\n)+\\nCaptain decision:\\nTyped ask (?<ask>ask-[A-Za-z0-9-]+):").ask]
           | .[0]) as $card
        | select($card == null or ($listed | index($card)) == null)]
-    | sort_by(.id != $task) | .[] | "\(.id) \(.captain)"')
+    | sort_by(.id != $task) | .[] | "\(.id) \(.captain) \($after[.id] // "-")"')
 EOF
   if [ "$json" = 1 ]; then
     printf '%s' "$answers" | jq -c --argjson plain "$plain" '{answers: .[0:10], resolutions: $plain}'
   else
     printf '%s' "$answers" | jq -r --arg mode before -f "$JQ_PROG"
-    printf '%s' "$plain" | jq -r '.[] | "no card \(.task)\(if .held_now then " (the row is held now, so these words may answer an earlier question)" else "" end): \(.words)"'
+    printf '%s' "$plain" | jq -r '.[]
+      | ([(if .said_after then "said after \(.said_after) closed this row" else empty end),
+          (if .held_now then "the row is held now, so these words may answer an earlier question" else empty end)]
+         | join("; ")) as $note
+      | "no card \(.task)\(if $note == "" then "" else " (\($note))" end): \(.words)"'
     [ "$(printf '%s' "$answers" | jq 'length')$(printf '%s' "$plain" | jq 'length')" != 00 ] \
       || printf 'fm-captain-ask: nothing answered yet on the work of %s\n' "$task" >&2
   fi
