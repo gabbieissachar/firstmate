@@ -1424,6 +1424,8 @@ cmd_before() {
   views=$(fm_ask_derive "$ASK_STATE") || die "could not read the records"
   answers=$(printf '%s' "$views" | jq -c --arg mode answers --argjson family "$family" -f "$JQ_PROG") \
     || die "could not read the earlier answers"
+  # Another call that is held is still open, so it is left out; the task asked
+  # about is read also when held, since its own row keeps its earlier answer.
   while IFS= read -r id; do
     [ -n "$id" ] || continue
     words=$(hold_in_home resolution "$id" </dev/null 2>/dev/null) || continue
@@ -1432,10 +1434,10 @@ cmd_before() {
     plain=$(printf '%s' "$plain" | jq -c --arg t "$id" --arg w "$words" '. + [{task: $t, words: $w}]')
     [ "$(printf '%s' "$plain" | jq 'length')" -lt 5 ] || break
   done <<EOF
-$(printf '%s' "$rows" | jq -r --argjson family "$family" --slurpfile views <(printf '%s' "$views") '
+$(printf '%s' "$rows" | jq -r --arg task "$task" --argjson family "$family" --slurpfile views <(printf '%s' "$views") '
     ([$views[0][] | .cards[]? | select(.value != null and .value != "later")
       | .gate | select(. != null) | .task, (.also[]?.task)]) as $carded
-    | .[] | select(.captain | not) | .id as $id
+    | .[] | select((.captain | not) or .id == $task) | .id as $id
     | select(any($family[]; . == $id) and (any($carded[]; . == $id) | not)
              and (.cut or ((.body // "") | contains("Resolution recorded by fm-captain-hold."))))
     | $id')
