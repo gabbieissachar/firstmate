@@ -592,6 +592,19 @@ EOF
           | select(. != null)] | .[0]) as $talk
       | $card + (if $talk then {talk: $talk} else {} end)') || die "could not carry the talk over"
   fi
+  if [ -n "$card" ]; then
+    local covered
+    covered=$(printf '%s' "$existing" | jq -r --argjson cards "$cards" --argjson rev "$revises" '
+      ([$cards[].gate | select(. != null) | .task, (.also[]?.task)]) as $mine
+      | [.[] | select(.card != null) | .id as $id | .cards[]?
+         | select(.matchable and .gate != null) | .key as $k
+         | select(any($rev[]; .id == $id and .key == $k) | not)
+         | (.gate.also[]?.task) as $t | select(any($mine[]; . == $t))
+         | "\($t) by \($id)#\($k)"]
+      | unique | join(", ")') || die "could not read the existing records"
+    [ -z "$covered" ] \
+      || die "already covered through --also: $covered; pass --revises <ask-id>#KEY to replace that card, or withdraw it first"
+  fi
   local clash
   clash=$(printf '%s' "$existing" | jq -r --argjson cards "$cards" --argjson rev "$revises" '
     [.[] | .id as $id | .cards[]? | select(.matchable) | {id: $id, key: .key}] as $live
@@ -733,7 +746,11 @@ close_gate() {  # <id> <record-view> <gate-json> <start-work 1|0> <redo true|fal
     case $'\n'"$closed_before"$'\n' in
       *$'\n'"$task"$'\n'*)
         case $'\n'"$dealt"$'\n' in
-          *$'\n'"$task"$'\n'*) ;;
+          *$'\n'"$task"$'\n'*)
+            [ "$start" != 1 ] || [ "$mode" != release ] \
+              || printf 'gate %s: still held, because it was left not started; fm-captain-ask.sh close %s --gate %s --go starts it\n' \
+                "$task" "$id" "$primary"
+            ;;
           *) earlier_answer "$id" "$primary" "$task" "$decision" ;;
         esac
         continue

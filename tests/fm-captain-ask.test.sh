@@ -758,6 +758,49 @@ test_two_answers_at_once_never_start_work_past_a_note() {
   pass "answered: two answers at once never start work past a note"
 }
 
+test_an_answer_waits_for_the_answers_lock() {
+  local home out id holder answer i
+  home=$(make_home lock)
+  hold "$home" gate-a
+  out=$(printf 'L1 | q | a*\n' | ask "$home" open --title "Lock" --short s --gate L1=gate-a 2>&1) || fail "open failed: $out"
+  id=$(id_of "$out")
+
+  FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
+    bash -c '. "$1/bin/fm-wake-lib.sh"; fm_lock_acquire_wait "$2" && : > "$3" && sleep 60' _ \
+    "$ROOT" "$home/state/.ask-answers.lock" "$home/lock-held" &
+  holder=$!
+  for i in $(seq 1 100); do [ -e "$home/lock-held" ] && break; sleep 0.1; done
+  [ -e "$home/lock-held" ] || fail "the answers lock was not taken after $i tries"
+  printf 'L1=a\n' | ask "$home" answered > "$home/answer.out" 2>&1 &
+  answer=$!
+  sleep 5
+  ! grep -q '"event":"card_answered"' "$home/state/ask-records/$id.events" \
+    || fail "an answer was recorded while another one held the lock"
+  # The waiting answer reclaims the dead holder's lock itself.
+  pkill -P "$holder" 2>/dev/null || true
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  wait "$answer" || fail "the waiting answer failed: $(cat "$home/answer.out")"
+  assert_contains "$(cat "$home/answer.out")" "gate gate-a: closed" "and then it answers"
+  pass "answered: one answer at a time, under the home's answers lock"
+}
+
+test_a_task_covered_by_also_takes_no_second_card() {
+  local home out id status
+  home=$(make_home covered)
+  hold "$home" gate-a
+  hold "$home" gate-b
+  out=$(printf 'G1 | q | a*\n' | ask "$home" open --title "Both" --short s --gate G1=gate-a --also G1=gate-b 2>&1) \
+    || fail "open failed: $out"
+  id=$(id_of "$out")
+  out=$(printf 'H1 | r | a*\n' | ask "$home" open --title "Again" --short s --gate H1=gate-b 2>&1); status=$?
+  expect_code 1 "$status" "a second card on a covered task is refused: $out"
+  assert_contains "$out" "gate-b by $id#G1" "and names the card"
+  out=$(printf 'H1 | r | a*\n' | ask "$home" open --title "Again" --short s --gate H1=gate-b --revises "$id#G1" 2>&1) \
+    || fail "--revises replaces it: $out"
+  pass "open: a task another card covers with --also takes a card only as its replacement"
+}
+
 test_a_call_re_held_with_another_question_is_left_to_the_leader() {
   local home out old new status
   home=$(make_home reworded)
@@ -852,6 +895,45 @@ test_a_row_closed_with_an_earlier_answer_is_named() {
   out=$(printf 'H1=b\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
   assert_contains "$out" "gate gate-a: it was closed with an earlier answer of this card" "the difference is said"
   pass "answered: a row already closed with an earlier answer is named"
+}
+
+test_the_same_go_after_no_start_says_it_stays_held() {
+  local home out id status
+  home=$(make_home samego)
+  hold_work "$home" work-row
+  out=$(open_start_card "$home" E1 work-row) || fail "open failed: $out"
+  id=$(id_of "$out")
+  # Away mode refuses a release, so the go is recorded and the work is not started.
+  printf 'away\n%s\n' "$(date +%s)" > "$home/state/.afk"
+  out=$(printf 'E1=yes\n' | ask "$home" answered 2>&1); status=$?
+  expect_code 1 "$status" "a release refused while away is reported: $out"
+  ask "$home" close "$id" --gate work-row --no-start >/dev/null 2>&1 || fail "close --no-start failed"
+  command rm -f "$home/state/.afk"
+  out=$(printf 'E1=yes\n' | ask "$home" answered 2>&1) || fail "answered failed: $out"
+  assert_contains "$out" "gate work-row: still held, because it was left not started; fm-captain-ask.sh close $id --gate work-row --go starts it" \
+    "the same go again says why nothing started"
+  assert_equals yes "$(task_held "$home" work-row)" "and the work stays held"
+  out=$(ask "$home" close "$id" --gate work-row --go 2>&1) || fail "the command it names failed: $out"
+  assert_equals no "$(task_held "$home" work-row)" "and starts the work"
+  pass "answered: the same go after --no-start says the work stays held"
+}
+
+test_a_call_whose_record_cannot_be_decoded_has_no_identity() {
+  local home out status
+  home=$(make_home undecodable)
+  hold "$home" gate-a
+  # shellcheck disable=SC2016 # the stand-in expands these itself
+  printf '#!/usr/bin/env bash\ncase "$*" in *JSON::PP*) [ ! -f "$FM_HOME/no-decode" ] || exit 1 ;; esac\nexec %q "$@"\n' \
+    "$(command -v perl)" > "$home/fakebin/perl"
+  chmod +x "$home/fakebin/perl"
+  out=$(env_of "$home" "$ROOT/bin/fm-captain-hold.sh" open gate-a --identity 2>&1) || fail "open --identity failed: $out"
+  assert_contains "$out" "#0" "a readable record has an identity"
+  : > "$home/no-decode"
+  out=$(env_of "$home" "$ROOT/bin/fm-captain-hold.sh" open gate-a --identity 2>"$home/decode.err"); status=$?
+  expect_code 2 "$status" "a record that cannot be decoded is not an identity: $out"
+  assert_equals "" "$out" "and nothing is printed as one"
+  assert_contains "$(cat "$home/decode.err")" "could not be decoded" "and it says why"
+  pass "open --identity: a record that cannot be decoded is an error, never an identity"
 }
 
 test_no_start_holds_until_the_answer_or_the_date_changes() {
@@ -1001,10 +1083,14 @@ fm_test_run \
   test_words_beside_the_go_choice_leave_work_held \
   test_later_in_any_case_and_an_empty_value \
   test_two_answers_at_once_never_start_work_past_a_note \
+  test_an_answer_waits_for_the_answers_lock \
+  test_a_task_covered_by_also_takes_no_second_card \
   test_a_call_re_held_with_another_question_is_left_to_the_leader \
   test_a_duplicate_row_that_cannot_be_read_stops_the_gate \
   test_a_duplicate_released_and_re_held_is_skipped \
   test_a_row_closed_with_an_earlier_answer_is_named \
+  test_the_same_go_after_no_start_says_it_stays_held \
+  test_a_call_whose_record_cannot_be_decoded_has_no_identity \
   test_no_start_holds_until_the_answer_or_the_date_changes \
   test_withdrawing_a_new_card_gives_the_waiting_answer_back \
   test_a_new_card_replaces_every_question_of_the_old_one_on_that_call \

@@ -2465,7 +2465,7 @@ command_resolution() {  # <task-id>
 }
 
 command_open() {  # <task-id> [--identity] [--distinguish-absent]
-  local id='' identity=0 distinguish_absent=0 data state root file backend show shown_body
+  local id='' identity=0 distinguish_absent=0 data state root file backend show shown_body decoded records
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --identity) identity=1 ;;
@@ -2514,9 +2514,11 @@ command_open() {  # <task-id> [--identity] [--distinguish-absent]
         }
         show=$TASK_SHOW_OUTPUT
         shown_body=$(show_field "$show" body)
-        printf '%s#%s\n' \
-          "$(body_hold_set_timestamp "$(decode_shown_value "$shown_body")")" \
-          "$(resolution_record_count "$shown_body")"
+        decoded=$(decode_shown_value "$shown_body") && records=$(resolution_record_count "$shown_body") || {
+          printf 'fm-captain-hold: captain call %s is open but its record could not be decoded\n' "$id" >&2
+          exit 2
+        }
+        printf '%s#%s\n' "$(body_hold_set_timestamp "$decoded")" "$records"
       fi
       return 0
     fi
