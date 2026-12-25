@@ -26,7 +26,7 @@ This page records how the pieces fit and where each early design choice can be c
   `bring-back <id> --key K --card` is the same step after a wrong answer: the whole card comes back as one live version with that question open, and its author is told to stop.
 - **Steps of a message.**
   The approved words leave the record once, through `take-text`, and what happened next is recorded with `drafted`, `sent` or `take-text --not-sent`.
-  While a text is out nothing else may ask to send it, and a sent message is never asked about again.
+  While a text is out nothing else may ask to send it, and after `sent` a call that still asks what the message asked takes no new card.
   The captain's own wording travels in the answer's event, so the leader sends what the captain read.
 - **Chat on a card.**
   The captain's question about a card is kept as `chat` lines in the events file of the card's first record, and a newer version keeps the same talk.

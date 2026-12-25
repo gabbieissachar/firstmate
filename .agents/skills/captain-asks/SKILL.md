@@ -42,6 +42,7 @@ Write the card as above, or record why it needs none with `skip <task> --reason 
    For a piece of work add `--go` only when the captain took the go choice, and `--no-start` otherwise.
    When it says the task is now held for another reason than the card asked about, open a new card instead.
 5. Undo a wrong close with `bring-back <ask-id> --gate <task>`, or with `bring-back <ask-id> --key <KEY> --card`, which also puts the question back on the captain's card and tells the author to stop.
+   A question whose call now asks something else is left off that card and named on stderr: open a new card on that call.
 6. A reply that answers an earlier ask under the same key goes to the record that is still open; name the record with `answered <ask-id>` when two are open.
 
 ## When the captain asks about a card
@@ -60,11 +61,12 @@ Keep this order, one step per card.
 1. Run `bin/fm-captain-ask.sh take-text <ask-id>` and use exactly the bytes it prints, never the text from the card file or your memory.
    A note the captain added to the answer prints beside the text, on stderr: read it before you send.
 2. Save the draft or send it, then record it at once: `drafted <ask-id> --link <url>` or `sent <ask-id> --link <url>`.
-   When `sent` says a gate was not closed, that call now asks something else or holds work: read it and deal with it yourself, or open a new card.
+   When `sent` says a gate was not closed, that call now asks something else or holds work: read it, then open a new card on it with `open --revises <ask-id>#<KEY>`, which keeps the talk, or answer it yourself with `bin/fm-captain-hold.sh answer`.
 3. When it did not go out, look in the place first, then run `take-text <ask-id> --not-sent "<where you looked>"`.
 4. A refusal means do not send: answer the captain's waiting message with `say`, or open a new card, as it says.
 
 On a draft card, `I sent it` closes the call by itself; on `throw it away`, remove the draft and then run `close`.
+When the captain typed a choice the card does not offer, nothing is approved: open a new words card with `--revises <ask-id>#<KEY>`.
 When the captain asks for other words, place or recipient, remove or replace the old draft first, then `revise`, and say which in `--say`.
 
 ## Act on the two exit conditions

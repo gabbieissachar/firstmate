@@ -351,7 +351,7 @@ def card_key_errors($form; $kind; $q):
      | "\"\($o.value)\" on \($k) needs gets and gives, or a picture"),
     (select($form == "settled" and $e.because == null) | "\($k) needs because: the proof that it is done");
 
-def check_mode($checked):
+def check_mode($checked; $revising):
   .card as $card | .cards as $cards | $card.form as $form | kinds[$form] as $kind | ($card.q // {}) as $q
   | any($cards[].options[]?; .recommended == true) as $advised
   | [(("short", "why") as $k | select($card[$k] == null) | "a card needs \($k)"),
@@ -366,7 +366,8 @@ def check_mode($checked):
       | ([(.gate | select(.mode == "release") | .task), (.gate.also[]? | select(.mode == "release") | .task)]
          | .[0]) as $t
       | "\($t) is a piece of work: use --form work, compare, live or you"),
-     (select($form == "work" and (any($cards[]; work_gate) | not))
+     # A new version may outlive its work: that was closed, or left off.
+     (select($form == "work" and ($revising | not) and (any($cards[]; work_gate) | not))
       | "--form work starts a piece of work: gate one with --gate, or use --form decision"),
      (select($kind.fixed == null) | $cards[] | .key as $k | .options[]?
       | (.value | ascii_downcase) as $v
@@ -1175,16 +1176,18 @@ def changed_words:
             else "the choice \"\(sub("^[A-Z][0-9]{1,2}\\."; ""))\"" end))
   | join(", ");
 
-# What an answer to <key> stands on: the proof under the question, the names of
-# its table, and the picked choice with its note and its row. A picture is told
-# by its content, because every version keeps its own copy.
+# What an answer to <key> stands on: the card's drawing, the proof under the
+# question, the names of its table, and the picked choice with its note and its
+# row. A picture is told by its content, because every version keeps its own copy.
 def stands_on($card; $options; $key; $value; $pictures):
   ($card.q[$key] // {}) as $q
   | {because: $q.because, trade: $q.trade,
      note: ([$options[]? | select(.value == $value) | .note] | .[0]),
-     row: ($q.choices[$value] | if .picture? then .picture |= ($pictures[.] // .) else . end)};
+     row: ($q.choices[$value] | if .picture? then .picture |= ($pictures[.] // .) else . end),
+     drawing: ($card.drawing | if .path? then .path |= ($pictures[.] // .) else . end)};
 
-# The events that carry the answers of <old record> to its next version. An
+# The events that carry the answers of <old record> to its next version. Work the
+# leader left not started stays so there while every answer on it goes along. An
 # answer goes along while its gate still waits for another question, unless the
 # question or what the answer stands on changed. When every question of a gate
 # has its answer, all start open. $all carries every answer ($skip aside), as a
@@ -1212,7 +1215,12 @@ def carried($all):
      | ($c.answer_event // {}) as $e
      | {event: "card_answered", key: $p.key, value: $c.value, note: ($c.note // ""),
         at: $e.at, from: ($e.from // $old.id)}
-       + ($e | with_entries(select(.key == "by" or .key == "re" or .key == "text" or .key == "text_sha")))];
+       + ($e | with_entries(select(.key == "by" or .key == "re" or .key == "text" or .key == "text_sha")))]
+  | . as $events
+  | . + [($old.dealt_at // {}) | to_entries[] | .key as $t | .value as $at
+         | [$pairs[] | select(.c.gate != null and any(.c.gate, .c.gate.also[]?; .task == $t)) | .key] as $keys
+         | select(($keys | length) > 0 and all($keys[]; . as $k | any($events[]; .key == $k)))
+         | {event: "gate_closed", task: $t, outcome: "no-start", at: $at}];
 
 # Whether a message of this home's records is out, so no new card may ask to
 # send it again. {views, gates, revised, allow}: the records behind `revised`
@@ -1231,19 +1239,24 @@ def stamp_of: (. // "") | split("#")[0];
 
 def text_out:
   .views as $views | INDEX($views[]; .id) as $by | (.revised | talk_ancestors($by)) as $chain
-  | ([.gates[] | ., (.also[]?) | {key: .task, value: .identity}] | from_entries) as $tasks
+  | ([.gates[] | ., (.also[]?) | {key: .task, value: {identity, mode, asked}}] | from_entries) as $tasks
   | .allow as $allow
   | [$views[] | . as $v | select($v.taken != null or $v.sent != null)
      | select($v.id != $allow or $v.sent != null)
      | (any($chain[]; . == $v.id)) as $same
-     | ([$v.cards[]?.gate | select(. != null) | {task, identity}, (.also[]? | {task, identity})
-         | select($tasks[.task] != null)]) as $shared
-     | select($same or ($shared | length) > 0)
+     | ([$v.cards[]?.gate | select(. != null) | ., (.also[]?) | select($tasks[.task] != null)]) as $shared
      | if $v.sent != null then
-         select($same or any($shared[]; (.identity | stamp_of) == ($tasks[.task] | stamp_of)))
-         | "This message went out at \($v.sent.at): \($v.sent.link). Run `sent \($v.id)` again to finish closing."
+         # A message that is out holds back only a call that still asks what its
+         # card asked, and, with no call in common, the card's own next version.
+         select(if ($shared | length) == 0 then $same
+                else any($shared[]; . as $g | $tasks[.task] as $now
+                  | ($g.identity | stamp_of) == ($now.identity | stamp_of) and $g.mode == $now.mode
+                    and ($g.asked == null or $now.asked == null or $g.asked == $now.asked))
+                end)
+         | "This message went out at \($v.sent.at): \($v.sent.link). Run `sent \($v.id)` again to close each call that still asks what the card asked; one that asks something else now takes a new card (`open`, with --revises \($v.id)#<KEY> to keep the talk)."
        else
-         select(drafted_since($views; $v.id) | not)
+         select($same or ($shared | length) > 0)
+         | select(drafted_since($views; $v.id) | not)
          | "The text was taken at \($v.taken.at). Look in the place first. When it was sent: `sent \($v.id) --link <address>`. When it was not: `take-text \($v.id) --not-sent \"<where you looked>\"`"
        end]
   | .[0] // "";
@@ -1258,14 +1271,13 @@ def texts_out($now):
   | sort_by([-.minutes, .card]);
 
 # What one talk holds against an answer given past the captain: the lines of it
-# (-s) -> {waiting: [seq], remark: bool, said: text}.
+# (-s) -> {waiting: [seq], remark: bool}.
 def talk_facts:
   ([.[] | select(.event == "chat" and .who != "owner") | .re | numbers] | max // 0) as $done
   | [.[] | select(.event == "chat" and .who == "owner")] as $mine
   | [$mine[] | select(.seq > $done and (guide_only | not))] as $waiting
   | {waiting: [$waiting[] | .seq],
-     remark: any($waiting[]; any(.on[]?; .where == "message")),
-     said: ([$mine[] | .text // "", (.on[]? | .text // "")] | join("\n"))};
+     remark: any($waiting[]; any(.on[]?; .where == "message"))};
 
 # "This card missed something": the captain's comments for the next card.
 def guide_notes:
@@ -1282,7 +1294,7 @@ $ARGS.named as $a
 | if $a.mode == "cards" then cards_mode
   elif $a.mode == "card" then card_mode($a.file; $a.flags)
   elif $a.mode == "fixed" then fixed_mode($a.form; $a.draft // false)
-  elif $a.mode == "check" then check_mode($a.checked)
+  elif $a.mode == "check" then check_mode($a.checked; $a.revising // false)
   elif $a.mode == "template" then template_mode($a.form)
   elif $a.mode == "render" then render_mode
   elif $a.mode == "answers" then answers_mode($a.family)
