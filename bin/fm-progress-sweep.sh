@@ -38,7 +38,8 @@
 #   hold-<kind>     an active backlog hold (hold-captain for a captain hold;
 #                   plain hold for a dated hold with no kind)
 #   captain-held    the status log's verified captain-held transfer
-#   captain-driven  the record is captain-driven and its endpoint is there
+#   captain-driven  the record is captain-driven and its worker is still at
+#                   the endpoint
 #   paused          the status log's current declared paused: wait, while someone
 #                   will still end it (the rule below)
 #   grace           under FM_PROGRESS_GRACE_SECS (default 600) since the newest
@@ -63,7 +64,8 @@
 # other (grace, then no-task-record).
 # Orphan reasons for an In-flight row, past every typed reason above:
 #   captain-driven-no-window
-#                   the record is captain-driven and its endpoint is gone
+#                   the record is captain-driven and its endpoint is gone, or
+#                   remains while the backend reports its agent dead or missing
 #   wait-no-worker  the declared pause has no live worker, park record, or
 #                   stated wait
 #   no-task-record  the backlog says In flight but state/<id>.meta is absent
@@ -82,7 +84,10 @@
 #   stopped-<verb>  bin/fm-crew-state.sh reports the worker parked, blocked,
 #                   or failed
 # A Queued row that `tasks-axi ready` lists (unblocked, unheld, no active date
-# gate) is progressing only while capacity is genuinely full:
+# gate) and that still carries a captain hold is the orphan captain-date-passed:
+# the date the call was put off to has come, so it is owed a word whatever the
+# capacity. Any other ready row is progressing only while capacity is genuinely
+# full:
 #   away-capacity-full     the away-posture spend cap is reached
 #   lane-capacity-full     bin/fm-capacity.sh reports free_lanes=0: the
 #                          config/lane-capacity cap is reached or a host
@@ -237,9 +242,10 @@ wait_stated() {  # <pause-line>
 }
 
 # Emit the row for a captain-driven record: the captain works in its window, so
-# only a window that is gone is anyone else's business.
+# only a worker that is gone is anyone else's business, whether its window went
+# with it or is left at a shell.
 emit_driven() {  # <id> <meta>
-  if endpoint_alive "$2"; then emit progressing "$1" captain-driven
+  if endpoint_alive "$2" && ! agent_exited "$2"; then emit progressing "$1" captain-driven
   elif endpoint_unreadable "$2"; then emit progressing "$1" endpoint-unreadable
   else emit orphan "$1" captain-driven-no-window
   fi
@@ -309,6 +315,12 @@ if ! ready_out=$(tasks_axi ready 2>&1); then
   printf 'fm-progress-sweep: cannot read dispatchable Queued rows: %s\n' "$(printf '%s\n' "$ready_out" | sed -n '1p')" >&2
   exit 1
 fi
+# `ready` does not say how a row was held, and a passed date leaves hold_kind on.
+if ! queued_out=$(tasks_axi list --state queued --fields hold_kind --limit 100000 2>&1); then
+  printf 'fm-progress-sweep: cannot read Queued backlog rows: %s\n' "$(printf '%s\n' "$queued_out" | sed -n '1p')" >&2
+  exit 1
+fi
+captain_queued=$'\n'"$(printf '%s\n' "$queued_out" | listing_rows tasks 1 | awk -F '\t' '$4 == "captain" { print $1 }')"$'\n'
 
 # --- In flight ----------------------------------------------------------------
 inflight_ids=$'\n'
@@ -428,6 +440,7 @@ project_full() {  # <repo>
 while IFS=$'\t' read -r id kind repo _title; do
   [ -n "$id" ] || continue
   [ "$kind" != secondmate ] || continue
+  case "$captain_queued" in *$'\n'"$id"$'\n'*) emit orphan "$id" captain-date-passed; continue ;; esac
   if [ "$away_full" -eq 1 ]; then emit progressing "$id" away-capacity-full; continue; fi
   if [ "$lane_full" -eq 1 ]; then emit progressing "$id" lane-capacity-full; continue; fi
   if project_full "$repo"; then emit progressing "$id" project-capacity-full; continue; fi

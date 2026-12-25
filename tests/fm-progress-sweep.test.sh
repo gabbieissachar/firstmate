@@ -453,6 +453,26 @@ test_sweep_captain_driven_rows() {
   pass "sweep: a captain-driven crew is named only when its window is gone"
 }
 
+test_sweep_captain_driven_worker_that_exited_is_named() {
+  local home out id
+  home=$(make_home pred-driven-shell)
+  add_inflight "$home" asked fm:asked "needs-decision [at=$OLD]: which route" driver=captain
+  add_inflight "$home" finished fm:finished "done [at=$OLD]: ready" driver=captain
+  fm_write_meta "$home/state/adrift.meta" window=fm:adrift backend=tmux kind=ship driver=captain
+  age_anchors "$home" adrift
+  out=$(run_sweep "$home" FM_FAKE_WINDOWS="asked finished adrift" FM_FAKE_PANE_CMD=zsh) || fail "sweep failed: $out"
+  for id in asked finished adrift; do
+    assert_equals "orphan captain-driven-no-window" "$(row_of "$out" "$id")" \
+      "$id: a captain-driven worker that exited to its shell is gone"
+  done
+  out=$(run_sweep "$home" FM_FAKE_WINDOWS="asked finished adrift" FM_FAKE_PANE_CMD=claude) || fail "sweep failed: $out"
+  for id in asked finished adrift; do
+    assert_equals "progressing captain-driven" "$(row_of "$out" "$id")" \
+      "$id: a captain-driven worker still in its window is the captain's"
+  done
+  pass "sweep: a captain-driven worker that exited is named although its window remains"
+}
+
 test_sweep_records_without_an_inflight_row() {
   local home out
   home=$(make_home pred-records)
@@ -625,6 +645,35 @@ test_idle_tick_through_the_real_watcher() {
     || fail "the real watcher did not print the wake: $(cat "$out")"
   assert_equals 1 "$(idle_wakes "$home")" "the real watcher queues exactly one wake"
   pass "idle-work tick: the actual watcher queues the day's wake and exits"
+}
+
+test_sweep_queued_captain_call_whose_date_passed_is_counted() {
+  local home out
+  home=$(make_idle_home pred-due-call)
+  axi "$home" add question "Owner question" --kind captain --repo demo
+  axi "$home" hold question --kind captain --until 2000-01-01 --reason "which store"
+  axi "$home" add work-call "Work to start or not" --kind ship --repo "demo,tools"
+  axi "$home" hold work-call --kind captain --until 2000-01-01 --reason "start it or not"
+  axi "$home" add later-call "Asked again later" --kind captain --repo demo
+  axi "$home" hold later-call --kind captain --until 2999-01-01 --reason "which store"
+  axi "$home" add partner-wait "Their window" --kind ship --repo demo
+  axi "$home" hold partner-wait --kind external --until 2000-01-01 --reason "their window"
+  axi "$home" add next-unit "Next unit" --repo demo
+  out=$(run_sweep "$home") || fail "sweep failed: $out"
+  assert_equals "orphan captain-date-passed" "$(row_of "$out" question)" "a question whose date passed is owed a word"
+  assert_equals "orphan captain-date-passed" "$(row_of "$out" work-call)" "so is work held for the captain"
+  assert_equals "" "$(row_of "$out" later-call)" "a call whose date is ahead stays quiet"
+  assert_equals "orphan queued-ready" "$(row_of "$out" partner-wait)" "another wait that ended only leaves the row to dispatch"
+  assert_equals "orphan queued-ready" "$(row_of "$out" next-unit)" "a row never held is only to dispatch"
+  out=$(idle_tick "$home" "$DAY_ONE") || fail "the tick failed: $out"
+  assert_equals "check: idle work: 2 open items have no next step - load the idle-work skill" "$out" \
+    "the day's count includes the calls whose date passed"
+  # A full lane cap holds dispatch, not a call the captain owes a word on.
+  printf '0\n' > "$home/config/lane-capacity"
+  out=$(run_sweep "$home") || fail "sweep failed: $out"
+  assert_equals "orphan captain-date-passed" "$(row_of "$out" question)" "full lanes do not explain a call that is due"
+  assert_equals "progressing lane-capacity-full" "$(row_of "$out" next-unit)" "they do explain a row waiting for dispatch"
+  pass "sweep: a queued captain call whose date passed is counted each day"
 }
 
 seed_full_lanes() {  # <home> <lane-capacity-content>
@@ -838,6 +887,7 @@ fm_test_run \
   test_sweep_paused_row_needs_a_worker_or_a_stated_wait \
   test_sweep_paused_row_behind_a_shell_or_an_unreadable_window \
   test_sweep_captain_driven_rows \
+  test_sweep_captain_driven_worker_that_exited_is_named \
   test_sweep_records_without_an_inflight_row \
   test_sweep_held_row_speaks_once_its_date_passes \
   test_idle_tick_wakes_once_a_day_with_the_count \
@@ -846,6 +896,7 @@ fm_test_run \
   test_idle_tick_is_silent_while_away \
   test_idle_tick_says_it_could_not_count \
   test_idle_tick_through_the_real_watcher \
+  test_sweep_queued_captain_call_whose_date_passed_is_counted \
   test_sweep_full_lane_capacity_is_a_reason \
   test_sweep_undeterminable_lane_capacity_still_orphans \
   test_heartbeat_wakes_on_oct31_orphan \

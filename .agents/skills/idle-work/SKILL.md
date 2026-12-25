@@ -23,7 +23,8 @@ Work through this home's own records; nothing here stops a session.
 | "Done", not landed | `ship-landing`. If landing needs the captain's word, hold the row for them |
 | Scout, stopped at its gate | `scout-completion`: read the report, list its calls, then plain teardown. No report: resume it to write one |
 | Paused, no worker, no stated wait | Read why. Resume it (`stuck-crewmate-recovery`), or state the wait (below). Close it only when nothing is left to do and `--check` passes |
-| Captain-driven, window gone | Hold it with one question: "finished, or start it again?" Only after "finished": teardown with `--captain-released` |
+| Captain-driven, window gone or left at a shell | Hold it with one question: "finished, or start it again?" Only after "finished": teardown with `--captain-released` |
+| Call whose date passed (`captain-date-passed`) | Put it to the captain again (`captain-asks`). Only their answer closes it or moves its date |
 | No row in flight | Row done and `--check` passes: plain teardown. Otherwise put the row back in flight, then as above |
 
 A row with any other reason gets its next step the same way: resume or steer the worker, answer or hold its question, or state the wait.
