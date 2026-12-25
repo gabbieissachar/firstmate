@@ -384,6 +384,38 @@ SH
   pass "fm_read_file_to captures a file exactly as cat did, in the wake library and the classifier alone"
 }
 
+test_file_read_of_a_vanished_file_survives_errexit() {
+  local script="$TMP_ROOT/vanished.sh"
+  # A lock file can vanish between two commands. Bash 5.2 ends an errexit shell
+  # on $(<missing) even when || follows, so the helper must not read that way.
+  cat > "$script" <<'SH'
+set -eu
+. "$1/bin/fm-wake-lib.sh"
+if fm_read_file_to got "$2/no-such-file"; then printf 'a missing file read as present\n'; fi
+SH
+  run_everywhere "vanished file read under errexit" "$script" "$TMP_ROOT"
+  pass "reading a vanished file returns failure and leaves an errexit shell running"
+}
+
+test_lock_release_from_the_trap_of_a_failing_shell() {
+  local script="$TMP_ROOT/trap-release.sh"
+  # Bash 5.2 gives a bare return reached from a trap the status the shell had
+  # before the trap, which once made release believe it did not own the lock.
+  cat > "$script" <<'SH'
+. "$1/bin/fm-wake-lib.sh"
+lock=$2/trap-release.lock
+(
+  fm_lock_try_acquire "$lock" || printf 'lock not acquired\n'
+  trap 'fm_lock_release "$lock"' EXIT
+  exit 7
+)
+[ ! -L "$lock" ] || printf 'lock still held after the exit trap released it\n'
+rm -rf "$lock" "$lock".owner.* "$lock".steal*
+SH
+  run_everywhere "lock release from a failing shell's trap" "$script" "$TMP_ROOT"
+  pass "a lock is released from the exit trap of a shell that is failing"
+}
+
 test_lock_owner_helpers_match_readlink() {
   local script="$TMP_ROOT/lockowner.sh" shim="$TMP_ROOT/readlink-shim" log="$TMP_ROOT/readlink.log" dir="$TMP_ROOT/lockowner"
   mkdir -p "$shim" "$dir"
@@ -720,6 +752,8 @@ else
     test_status_identity_and_size_read_with_one_stat \
     test_file_read_helper_matches_cat_capture \
     test_lock_owner_helpers_match_readlink \
+    test_file_read_of_a_vanished_file_survives_errexit \
+    test_lock_release_from_the_trap_of_a_failing_shell \
     test_backlog_path_helpers_match_perl_and_byte_validator \
     test_status_span_and_latest_line_match_the_perl_readers \
     test_herdr_journal_and_label_readers_match_commands \

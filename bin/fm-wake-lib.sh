@@ -104,10 +104,15 @@ fi
 # pid, owner, and cursor files per cycle, and on a loaded host every cat exec
 # costs a tenth of a second or more while the redirect costs none.
 fm_read_file_to() {  # <output-variable> <file>
-  local _fm_rf_text
+  local _fm_rf_text='' _fm_rf_part=''
   # cat refuses a directory; the redirect would read it as empty and succeed.
   [ ! -d "$2" ] || { printf -v "$1" '%s' ''; return 1; }
-  { _fm_rf_text=$(<"$2"); } 2>/dev/null || { printf -v "$1" '%s' ''; return 1; }
+  # Not $(<file): on bash 5.2 under errexit a missing file there ends the whole
+  # shell, even with || after it, and a lock file can vanish at any moment.
+  # The loop joins the pieces around any NUL bytes, as $(<file) drops them.
+  { { while IFS= read -r -d '' _fm_rf_part; do _fm_rf_text+=$_fm_rf_part; done
+      _fm_rf_text+=$_fm_rf_part; } < "$2"; } 2>/dev/null || { printf -v "$1" '%s' ''; return 1; }
+  while [ "${_fm_rf_text%$'\n'}" != "$_fm_rf_text" ]; do _fm_rf_text=${_fm_rf_text%$'\n'}; done
   printf -v "$1" '%s' "$_fm_rf_text"
 }
 
@@ -760,7 +765,7 @@ fm_lock_points_to_owner() {
   local lockdir=$1 ownerdir=$2 actual
   if [ -L "$lockdir" ] && [ -e "$ownerdir" ]; then
     [ "$lockdir" -ef "$ownerdir" ]
-    return
+    return $?
   fi
   actual=$(readlink "$lockdir" 2>/dev/null) || return 1
   [ "$actual" = "$ownerdir" ]
@@ -942,7 +947,7 @@ fm_lock_remove_path() {
   local lockdir=$1 ownerdir
   if [ "${2:-}" = stale ] && [ -d "$lockdir" ] && [ ! -L "$lockdir" ]; then
     fm_lock_reap_dead_directory "$lockdir"
-    return
+    return $?
   fi
   if [ -L "$lockdir" ]; then
     ownerdir=$(fm_lock_link_owner "$lockdir" 2>/dev/null || true)
@@ -961,7 +966,7 @@ fm_lock_mid_acquire_is_fresh() {
       mid_acquire_stale=$FM_LOCK_STALE_AFTER
       [ "$mid_acquire_stale" -lt 2 ] && mid_acquire_stale=2
       [ "$(fm_path_age "$lockdir")" -lt "$mid_acquire_stale" ]
-      return
+      return $?
       ;;
   esac
   return 1
@@ -1597,7 +1602,7 @@ fm_lock_reap_dead_link() {
   local lockdir=$1 owner pid token tomb current reaper recorded start
   if [ -d "$lockdir" ] && [ ! -L "$lockdir" ]; then
     fm_lock_remove_path "$lockdir" stale
-    return
+    return $?
   fi
   [ -L "$lockdir" ] || return 1
   owner=$(fm_lock_link_owner "$lockdir" 2>/dev/null) || return 1

@@ -34,13 +34,13 @@ fm_review_only_active() {
 # The explicit overrides every script honours come first, then the home's own
 # config/, then the directory beside the state directory.
 fm_review_only_config_for_state() {
-  local state=${1:-}
+  local state_dir=${1:-}
   if [ -n "${FM_CONFIG_OVERRIDE:-}" ]; then
     printf '%s\n' "$FM_CONFIG_OVERRIDE"
   elif [ -n "${FM_HOME:-}" ]; then
     printf '%s/config\n' "$FM_HOME"
-  elif [ -n "$state" ]; then
-    printf '%s/config\n' "${state%/*}"
+  elif [ -n "$state_dir" ]; then
+    printf '%s/config\n' "${state_dir%/*}"
   fi
 }
 
