@@ -350,6 +350,7 @@ mark_moved() (  # <task-id>
 )
 
 # The open "looks settled" cards of this home, and the keys its live cards hold.
+# shellcheck disable=SC2031  # Only write_change's subshell changes these, for itself.
 ask_records() {
   if [ ! -d "$STATE/ask-records" ]; then
     printf '[]'
@@ -374,6 +375,7 @@ landed_within() {  # <seconds> <task-id>
 }
 
 # Print CALLS with each cut title read in full: the captain decides on the words.
+# shellcheck disable=SC2031  # Only write_change's subshell changes these, for itself.
 with_full_titles() {  # <calls-json>
   local calls=$1 id full
   while IFS= read -r id; do
@@ -385,6 +387,7 @@ with_full_titles() {  # <calls-json>
   printf '%s' "$calls"
 }
 
+# shellcheck disable=SC2031  # Only write_change's subshell changes these, for itself.
 cmd_landed() {
   local id='' bound='' status=0 row text related records carded used calls report='' data home
   while [ "$#" -gt 0 ]; do

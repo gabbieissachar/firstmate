@@ -411,6 +411,7 @@ test_landed_shows_whole_titles_as_data() {
   assert_contains "$out" 'long-call (named by carrier)' "an id late in a long title was not read"
   cmd=$(card_command "$out")
   stub="$home/fakebin/ask-stub"
+  # shellcheck disable=SC2016  # The stand-in expands it when it runs.
   printf '#!/usr/bin/env bash\ncat > "$FM_STUB_OUT/cards"\n' > "$stub"
   chmod +x "$stub"
   cmd=${cmd//"$ROOT/bin/fm-captain-ask.sh"/$stub}
