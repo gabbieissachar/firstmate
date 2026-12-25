@@ -1,0 +1,30 @@
+== before
+claudeMdExcludes: null
+instruction-file sentinels in first model request: (no request sent)
+{"path":"/tmp/fmv.0LFLjg/before/home/state/.treehouse/demo-ecc83b/1/demo","flags":{"hasTrustDialogAccepted":true}}
+{"path":"/tmp/fmv.0LFLjg/before/home/projects/demo","flags":{"hasTrustDialogAccepted":true}}
+== after-scout
+claudeMdExcludes: ["/tmp/fmv.0LFLjg/after-scout/home/CLAUDE.md","/tmp/fmv.0LFLjg/after-scout/home/AGENTS.md"]
+instruction-file sentinels in first model request: SENTINEL-PROJECT-AGENTS SENTINEL-PROJECT-CLAUDE 
+{"path":"/tmp/fmv.0LFLjg/after-scout/home/state/.treehouse/demo-cf16d1/1/demo","flags":{"hasTrustDialogAccepted":true}}
+{"path":"/tmp/fmv.0LFLjg/after-scout/home/projects/demo","flags":{"hasTrustDialogAccepted":true}}
+== after-ship
+claudeMdExcludes: ["/tmp/fmv.0LFLjg/after-ship/mate (a) [b] {c}/CLAUDE.md","/tmp/fmv.0LFLjg/after-ship/mate (a) [b] {c}/AGENTS.md"]
+instruction-file sentinels in first model request: SENTINEL-PROJECT-AGENTS SENTINEL-PROJECT-CLAUDE 
+{"path":"/tmp/fmv.0LFLjg/after-ship/mate (a) [b] {c}/state/.treehouse/demo-3d05b9/1/demo","flags":{"hasTrustDialogAccepted":true}}
+{"path":"/tmp/fmv.0LFLjg/after-ship/mate (a) [b] {c}/projects/demo","flags":{"hasTrustDialogAccepted":true}}
+== project-import
+claudeMdExcludes: ["/tmp/fmv.0LFLjg/project-import/home/CLAUDE.md","/tmp/fmv.0LFLjg/project-import/home/AGENTS.md"]
+instruction-file sentinels in first model request: (no request sent)
+{"path":"/tmp/fmv.0LFLjg/project-import/home/state/.treehouse/demo-3263e0/1/demo","flags":{"hasTrustDialogAccepted":true}}
+{"path":"/tmp/fmv.0LFLjg/project-import/home/projects/demo","flags":{"hasTrustDialogAccepted":true}}
+== plain-home
+claudeMdExcludes: null
+instruction-file sentinels in first model request: (no request sent)
+{"path":"/tmp/fmv.0LFLjg/plain-home/home/state/.treehouse/demo-592432/1/demo","flags":{"hasTrustDialogAccepted":true}}
+{"path":"/tmp/fmv.0LFLjg/plain-home/home/projects/demo","flags":{"hasTrustDialogAccepted":true}}
+== relaunch (after-scout)
+spawned v-after-scout harness=claude kind=scout window=primary:fm-v-after-scout worktree=/tmp/fmv.0LFLjg/after-scout/home/state/.treehouse/demo-cf16d1/1/demo
+RL-EXIT=0
+SENTINEL-PROJECT-AGENTS
+SENTINEL-PROJECT-CLAUDE
