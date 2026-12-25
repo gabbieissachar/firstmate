@@ -21,7 +21,6 @@ This page records how the pieces fit and where each early design choice can be c
   A card has one of seven kinds, and one map in `bin/fm-captain-ask.jq` owns what each must hold, so `open`, `template` and the card as text cannot disagree.
   Code writes the choices of `settled`, `words`, `live` and `you`; a choice that waits is recorded and leaves its call held for the leader.
   `open` refuses only what it can check by shape or count, never wording; the judgement is in the `card-guide` skill, which `guide` prints for a writer in another repository.
-  A `words` card can be drawn with `--dry-run` but not opened yet.
 - **New versions.**
   A record is never edited: `revise` writes the next one from the newest, carries the answers that still wait for another question, and lets code say what changed.
   `bring-back <id> --key K --card` is the same step after a wrong answer: the whole card comes back as one live version with that question open, and its author is told to stop.

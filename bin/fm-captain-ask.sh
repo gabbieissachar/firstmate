@@ -81,8 +81,8 @@
 # the leader; `close` is refused on I am stuck. Words that are no choice of such
 # a card wait too, and a typed reply may spell a fixed choice in any case. No
 # other kind takes a fixed choice, and no card recommends later or still-open.
-# settled and words take questions only, a decision never takes a piece of work,
-# and `words` cannot be opened yet (--dry-run draws it).
+# settled and words take questions only, and a decision never takes a piece of
+# work.
 #
 # PICTURES. drawing.path and a choice's picture must be a regular PNG or JPEG
 # file of at most 5 MB, 20 MB for a card; `open` copies them to
@@ -1010,7 +1010,6 @@ EOF
   [ -z "$card" ] || check_pictures "$card"
 
   # 5. Assemble and size. A dry run stops after the size check.
-  [ "$dry_run" = 1 ] || [ "$form" != words ] || die_card "a words card needs the steps of a message, F12."
 
   local label home_path home_role=main harness session pane writer home_json origin id record
   home_path=$ASK_HOME
@@ -1040,8 +1039,6 @@ EOF
     jq -n -c --arg title "$title" --argjson cards "$cards" --slurpfile card <(printf '%s' "$card") \
       '{title: $title, cards: $cards, card: $card[0]}' \
       | jq -r --arg mode render -f "$JQ_PROG" || die "could not draw the card"
-    [ "$form" != words ] \
-      || printf 'fm-captain-ask: a words card cannot be opened yet: it needs the steps of a message, F12\n' >&2
     return 0
   fi
   umask 077

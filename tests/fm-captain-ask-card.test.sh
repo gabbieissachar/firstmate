@@ -175,7 +175,6 @@ test_each_kind_is_refused_for_what_it_lacks() {
     --card-file "$home/changed.json" --gate B1=ask-row < "$home/words.line" 2>&1) && fail "words without --checked is refused"
   assert_contains "$out" "a words card needs --checked" "and says so"
   refused "$home" words 'del(.message.to)' "a words card needs message.to"
-  refused "$home" words . "needs the steps of a message, F12"
 
   refused "$home" live 'del(.live.task)' "a live card needs live.task"
   refused "$home" live '.live.task = "not a task"' "must be a task id"
