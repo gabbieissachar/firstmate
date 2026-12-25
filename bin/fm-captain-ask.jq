@@ -350,7 +350,7 @@ def decision_mode($task):
 # One entry per held call that no live card shows, with why it needs one. The
 # stamp of a call is the part of its identity before `#`, so a new hold on the
 # same task is a new call.
-def stamp: (. // "") | split("#")[0];
+def stamp: (. // "") | split("#")[0] // "";
 
 def latest_skips:
   reduce .[] as $s ({};
