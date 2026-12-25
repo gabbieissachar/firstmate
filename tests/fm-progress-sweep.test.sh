@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Behavior tests for the orphaned-work sweep (bin/fm-progress-sweep.sh) and its
-# consumer, the watcher heartbeat (bin/fm-watch.sh), which runs the sweep only
-# in a home with the opt-in config/progress-sweep presence flag.
+# two consumers in bin/fm-watch.sh: the heartbeat, which runs the sweep only in a
+# home with the opt-in config/progress-sweep presence flag, and the daily
+# idle_work_tick, only in a home with config/idle-work.
 #
 # The anchor case replays the 31 October stall: an In-flight row whose worker
 # had died and a finished row nobody landed, with no blocker, hold, or wait.
@@ -496,6 +497,135 @@ test_sweep_held_row_speaks_once_its_date_passes() {
   pass "sweep: a held row stays quiet until its date and then speaks"
 }
 
+# --- daily idle-work wake ---------------------------------------------------
+
+# Run one idle_work_tick in a fresh watcher shell, as a restarted watcher would,
+# and print its wake reason.
+idle_tick() {  # <home> <epoch> [env...]
+  local home=$1 now=$2
+  shift 2
+  env PATH="$home/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
+    FM_CONFIG_OVERRIDE="$home/config" FM_CREW_STATE_BIN="$home/fakebin/fm-crew-state.sh" "$@" \
+    bash -c '. "$1"; idle_work_tick "$2" || exit; printf "%s\n" "$IDLE_WORK_REMINDER"' \
+    bash "${IDLE_WATCH:-$WATCH}" "$now"
+}
+
+idle_wakes() {  # <home>
+  awk -F '\t' '$4 ~ /^idle-work:/' "$1/state/.wake-queue" 2>/dev/null | wc -l | tr -d ' '
+}
+
+make_idle_home() {  # <name> -> a home with config/idle-work and no heartbeat sweep
+  local home
+  home=$(MAKE_HOME_SWITCH=off make_home "$1")
+  : > "$home/config/idle-work"
+  printf '%s\n' "$home"
+}
+
+# Noon UTC, so a day later is another local day in any zone.
+DAY_ONE=1794657600
+DAY_TWO=$((DAY_ONE + 86400))
+
+test_idle_tick_wakes_once_a_day_with_the_count() {
+  local home out
+  home=$(make_idle_home tick-count)
+  add_inflight "$home" resting %93 "paused [at=$OLD]: waiting for the next step"
+  axi "$home" add ready-one "Ready to start" --repo demo
+  out=$(idle_tick "$home" "$DAY_ONE") || fail "the tick failed: $out"
+  assert_equals "check: idle work: 1 open item has no next step - load the idle-work skill" "$out" \
+    "one resting item, and the queued-ready row not counted"
+  add_inflight "$home" resting-too %94 "paused [at=$OLD]: waiting for the next step"
+  out=$(idle_tick "$home" "$((DAY_ONE + 600))") || fail "the second tick failed: $out"
+  assert_equals "" "$out" "a restarted watcher must not repeat the day's wake"
+  assert_equals 1 "$(idle_wakes "$home")" "one wake a day"
+  out=$(idle_tick "$home" "$DAY_TWO") || fail "the next day's tick failed: $out"
+  assert_equals "check: idle work: 2 open items have no next step - load the idle-work skill" "$out" \
+    "the next day counts again, one wake for all items"
+  assert_equals 2 "$(idle_wakes "$home")" "one wake per day, not one per item"
+  pass "idle-work tick: one wake a day carrying the count"
+}
+
+test_idle_tick_is_off_without_the_flag() {
+  local home out
+  home=$(MAKE_HOME_SWITCH=off make_home tick-off)
+  add_inflight "$home" resting %93 "paused [at=$OLD]: waiting for the next step"
+  out=$(idle_tick "$home" "$DAY_ONE") || fail "the tick failed: $out"
+  assert_equals "" "$out" "a home without config/idle-work got a wake"
+  assert_absent "$home/state/.idle-work-day" "a home without the flag must not mark the day"
+  assert_equals 0 "$(idle_wakes "$home")" "nothing may be queued"
+  pass "idle-work tick: off without config/idle-work"
+}
+
+test_idle_tick_is_silent_when_nothing_rests() {
+  local home out
+  home=$(make_idle_home tick-quiet)
+  add_inflight "$home" alive %93 "paused [at=$OLD]: waiting for the next step"
+  axi "$home" add ready-one "Ready to start" --repo demo
+  out=$(idle_tick "$home" "$DAY_ONE" FM_FAKE_LIVE_PANES="%93") || fail "the tick failed: $out"
+  assert_equals "" "$out" "only a live paused row and a queued-ready row: nothing rests"
+  assert_equals 0 "$(idle_wakes "$home")" "nothing may be queued"
+  assert_present "$home/state/.idle-work-day" "a day with nothing resting is done"
+  pass "idle-work tick: queued-ready rows alone give no wake"
+}
+
+test_idle_tick_is_silent_while_away() {
+  local home out
+  home=$(make_idle_home tick-away)
+  add_inflight "$home" resting %93 "paused [at=$OLD]: waiting for the next step"
+  : > "$home/state/.afk-contract"
+  out=$(idle_tick "$home" "$DAY_ONE") || fail "the tick failed: $out"
+  assert_equals "" "$out" "an away home got a wake"
+  assert_absent "$home/state/.idle-work-day" "an away day must not be marked done"
+  rm -f -- "$home/state/.afk-contract"
+  out=$(idle_tick "$home" "$((DAY_ONE + 600))") || fail "the tick after the return failed: $out"
+  assert_contains "$out" "check: idle work: 1 open item" "the return must wake the same day"
+  pass "idle-work tick: nothing wakes while an away record exists"
+}
+
+test_idle_tick_says_it_could_not_count() {
+  local home out start elapsed
+  home=$(make_idle_home tick-hung)
+  cp -R "$ROOT/bin" "$home/bin"
+  printf '#!/usr/bin/env bash\nsleep 30\n' > "$home/bin/fm-progress-sweep.sh"
+  chmod +x "$home/bin/fm-progress-sweep.sh"
+  start=$(date +%s)
+  out=$(IDLE_WATCH="$home/bin/fm-watch.sh" idle_tick "$home" "$DAY_ONE" FM_PROGRESS_SWEEP_TIMEOUT_SECS=2) \
+    || fail "the tick failed: $out"
+  elapsed=$(( $(date +%s) - start ))
+  [ "$elapsed" -lt 15 ] || fail "a hung sweep held the tick for ${elapsed}s past its 2s bound"
+  assert_equals "check: idle work: could not count the open items with no next step - load the idle-work skill" "$out" \
+    "a sweep that cannot finish says so"
+  out=$(IDLE_WATCH="$home/bin/fm-watch.sh" idle_tick "$home" "$((DAY_ONE + 900))" FM_PROGRESS_SWEEP_TIMEOUT_SECS=2) \
+    || fail "the second tick failed: $out"
+  assert_equals "" "$out" "a failed count is not retried the same day"
+  assert_equals 1 "$(idle_wakes "$home")" "one wake for the failure"
+  pass "idle-work tick: a count that cannot be made wakes once and says so"
+}
+
+test_idle_tick_through_the_real_watcher() {
+  local home out pid i=0
+  home=$(make_idle_home tick-loop)
+  add_inflight "$home" resting %93 "paused [at=$OLD]: waiting for the next step"
+  settle_status_history "$home"
+  : > "$home/state/home-summary.json"
+  fm_test_track_watcher_state "$home/state"
+  out="$home/watch.out"
+  PATH="$home/fakebin:$PATH" FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
+    FM_CONFIG_OVERRIDE="$home/config" FM_CREW_STATE_BIN="$home/fakebin/fm-crew-state.sh" \
+    FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
+    FM_SECONDMATE_LIVENESS_SECS=99999999 bash "$WATCH" > "$out" 2> "$home/watch.err" &
+  pid=$!
+  while [ "$i" -lt 300 ] && kill -0 "$pid" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    reap "$pid"
+    fail "the real watcher did not wake: $(cat "$home/watch.err")"
+  fi
+  wait "$pid" || fail "the real watcher exited unsuccessfully: $(cat "$home/watch.err")"
+  grep -F "check: idle work: 1 open item has no next step - load the idle-work skill" "$out" >/dev/null \
+    || fail "the real watcher did not print the wake: $(cat "$out")"
+  assert_equals 1 "$(idle_wakes "$home")" "the real watcher queues exactly one wake"
+  pass "idle-work tick: the actual watcher queues the day's wake and exits"
+}
+
 seed_full_lanes() {  # <home> <lane-capacity-content>
   local i
   printf '%s\n' "$2" > "$1/config/lane-capacity"
@@ -709,6 +839,12 @@ fm_test_run \
   test_sweep_captain_driven_rows \
   test_sweep_records_without_an_inflight_row \
   test_sweep_held_row_speaks_once_its_date_passes \
+  test_idle_tick_wakes_once_a_day_with_the_count \
+  test_idle_tick_is_off_without_the_flag \
+  test_idle_tick_is_silent_when_nothing_rests \
+  test_idle_tick_is_silent_while_away \
+  test_idle_tick_says_it_could_not_count \
+  test_idle_tick_through_the_real_watcher \
   test_sweep_full_lane_capacity_is_a_reason \
   test_sweep_undeterminable_lane_capacity_still_orphans \
   test_heartbeat_wakes_on_oct31_orphan \

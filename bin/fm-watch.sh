@@ -150,6 +150,10 @@
 #                          opt-in config/call-cards: held calls still need a
 #                          card; at most once a UTC day and none while away
 #                          (call_cards_tick)
+#   check: idle work: <count> open items have no next step - load the idle-work skill
+#                          opt-in config/idle-work: at most once a local day and
+#                          none while away; a count that could not be made says
+#                          "could not count the open items" (idle_work_tick)
 #   check: process-event result captured: <keys>
 #                          a durably captured process-to-event result is queued
 #                          and has not been surfaced yet; reported once per
@@ -3857,6 +3861,46 @@ call_cards_tick() {  # [now-epoch], for deterministic clock callers
   fi
 }
 
+# Opt-in wake, once a local day, while open work has no next step
+# (config/idle-work; bin/fm-progress-sweep.sh owns what has none). One wake
+# carries the count, never one per item. A queued-ready row is not counted: its
+# next step is dispatch. The day is kept in STATE/.idle-work-day, so a restart
+# does not repeat the wake, and is stored in every case, also when nothing rests.
+# A sweep that fails or outlasts FM_PROGRESS_SWEEP_TIMEOUT_SECS is not retried:
+# its wake says so, and the leader can run the sweep without a bound. Nothing is
+# read while an away record exists.
+IDLE_WORK_REMINDER=
+
+idle_work_tick() {  # [now-epoch], for deterministic clock callers
+  local now=${1:-} today day out count tmp
+  IDLE_WORK_REMINDER=
+  [ -e "$CONFIG/idle-work" ] || return 0
+  ! away_record_present || return 0
+  [ -n "$now" ] || fm_epoch_seconds_to now
+  today=$(date -d "@$now" +%Y-%m-%d 2>/dev/null || date -r "$now" +%Y-%m-%d 2>/dev/null) || return 0
+  day="$STATE/.idle-work-day"
+  [ "$(cat "$day" 2>/dev/null)" != "$today" ] || return 0
+  if out=$(fm_run_timed "$PROGRESS_SWEEP_TIMEOUT" env FM_STATE_OVERRIDE="$STATE" FM_HOME="$FM_HOME" \
+    "$SCRIPT_DIR/fm-progress-sweep.sh" 2>/dev/null); then
+    count=$(printf '%s\n' "$out" | awk -F '\t' '$1 == "orphan" && $3 != "queued-ready" { n++ } END { print n + 0 }')
+    case "$count" in
+      0) ;;
+      1) IDLE_WORK_REMINDER="check: idle work: 1 open item has no next step - load the idle-work skill" ;;
+      *) IDLE_WORK_REMINDER="check: idle work: $count open items have no next step - load the idle-work skill" ;;
+    esac
+  else
+    IDLE_WORK_REMINDER="check: idle work: could not count the open items with no next step - load the idle-work skill"
+  fi
+  if [ -n "$IDLE_WORK_REMINDER" ]; then
+    fm_wake_append check "idle-work:$today" "$IDLE_WORK_REMINDER" || return 1
+  fi
+  tmp=$(mktemp "$STATE/.idle-work-day.XXXXXX") || return 1
+  if ! printf '%s\n' "$today" > "$tmp" || ! mv -f "$tmp" "$day"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
 # The identity a re-surface throttle is bound to: the task's whole status-log
 # signature. Any new status event - a replacement wait, a fresh delivery, a
 # blocker - changes it and so starts its own window instead of inheriting the
@@ -5726,6 +5770,12 @@ while :; do
     exit 1
   }
   [ -z "$CALL_CARDS_REMINDER" ] || wake "$CALL_CARDS_REMINDER"
+
+  idle_work_tick || {
+    echo 'watcher: idle-work check failed' >&2
+    exit 1
+  }
+  [ -z "$IDLE_WORK_REMINDER" ] || wake "$IDLE_WORK_REMINDER"
 
   # Endpoint liveness runs before queue observation: a positively dead or
   # missing secondmate endpoint is relaunched here on a bounded cadence, which
