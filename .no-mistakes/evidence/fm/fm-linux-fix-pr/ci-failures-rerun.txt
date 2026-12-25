@@ -1,0 +1,69 @@
+# Files that failed on main's CI run (base commit), re-run on the target commit
+# Host: macOS arm64, bash 5.2.21, heavily loaded. Not Linux.
+# FILE-GREEN = whole file exit 0; PAST-CI-FAILURE = more checks passed than CI reached, file not green or cut off; NOT-REACHED = see the notes below
+NOT-REACHED      fm-remote-secondmate-lifecycle-e2e.test.sh local_ok_before_fail=22 ci_ok_before_fail=38 
+PAST-CI-FAILURE  fm-pr-merge.test.sh local_ok_before_fail=102 ci_ok_before_fail=0 
+FILE-GREEN       fm-backend-t3code.test.sh local_ok_before_fail=88 ci_ok_before_fail=61 
+PAST-CI-FAILURE  fm-watch-triage-wedge-defer.test.sh local_ok_before_fail=11 ci_ok_before_fail=7 
+FILE-GREEN       fm-spawn-herdr-lease.test.sh local_ok_before_fail=14 ci_ok_before_fail=11 
+FILE-GREEN       fm-polytoken-harness.test.sh local_ok_before_fail=30 ci_ok_before_fail=28 
+FILE-GREEN       fm-backend-zellij.test.sh local_ok_before_fail=64 ci_ok_before_fail=45 
+FILE-GREEN       fm-turnend-guard.test.sh local_ok_before_fail=104 ci_ok_before_fail=76 
+FILE-GREEN       fm-watch-checkpoint.test.sh local_ok_before_fail=14 ci_ok_before_fail=0 
+FILE-GREEN       fm-watch-arm.test.sh local_ok_before_fail=41 ci_ok_before_fail=13 
+NOT-REACHED      fm-watch-triage-pause.test.sh local_ok_before_fail=21 ci_ok_before_fail=23 
+FILE-GREEN       fm-secondmate-safety.test.sh local_ok_before_fail=89 ci_ok_before_fail=21 
+FILE-GREEN       fm-backlog-atomicity.test.sh local_ok_before_fail=103 ci_ok_before_fail=90 
+FILE-GREEN       fm-supervision-host-hook.test.sh local_ok_before_fail=32 ci_ok_before_fail=6 
+NOT-REACHED      fm-captain-hold-teardown.test.sh local_ok_before_fail=3 ci_ok_before_fail=18 
+PAST-CI-FAILURE  fm-wake-queue.test.sh local_ok_before_fail=34 ci_ok_before_fail=20 
+FILE-GREEN       fm-watcher-lock.test.sh local_ok_before_fail=77 ci_ok_before_fail=71 
+FILE-GREEN       fm-supervision-host.test.sh local_ok_before_fail=29 ci_ok_before_fail=21 
+FILE-GREEN       fm-watch-triage-busy.test.sh local_ok_before_fail=41 ci_ok_before_fail=0 
+FILE-GREEN       fm-project-capacity.test.sh local_ok_before_fail=19 ci_ok_before_fail=17 
+FILE-GREEN       fm-backend-rex.test.sh local_ok_before_fail=42 ci_ok_before_fail=24 
+FILE-GREEN       fm-remote-reply.test.sh local_ok_before_fail=44 ci_ok_before_fail=2 
+FILE-GREEN       fm-busy-adapter-wiring.test.sh local_ok_before_fail=28 ci_ok_before_fail=0 
+FILE-GREEN       fm-claude-stop-autoarm.test.sh local_ok_before_fail=81 ci_ok_before_fail=31 
+FILE-GREEN       fm-remote-secondmate-omp.test.sh local_ok_before_fail=4 ci_ok_before_fail=3 
+FILE-GREEN       fm-pr-check-security.test.sh local_ok_before_fail=92 ci_ok_before_fail=6 
+FILE-GREEN       fm-captain-ask.test.sh local_ok_before_fail=12 ci_ok_before_fail=0 
+PAST-CI-FAILURE  fm-backend-herdr-presentation-e2e.test.sh local_ok_before_fail=24 ci_ok_before_fail=7 
+PAST-CI-FAILURE  fm-teardown.test.sh local_ok_before_fail=32 ci_ok_before_fail=9 
+GREEN-NO-ZSH     fm-spawn-orca-worktree.test.sh (scratch copy without the macOS-only /bin/zsh pane case; unmodified file exits 1 at that case)
+FILE-GREEN       fm-lane-capacity-integration.test.sh local_ok_before_fail=5 ci_ok_before_fail=0 
+
+# Notes: targeted re-runs
+watch-triage-busy, alone: exit 0
+spawn-orca-worktree, scratch clone with only the /bin/zsh pane case removed (Ubuntu runners skip it when zsh is absent): exit 0
+watch-triage-pause, only the case that failed in CI:
+ok - a wake that never reached the durable queue arms no re-surface throttle
+captain-hold-teardown, only the case that failed in CI:
+ok - the PR merge entrypoint refuses a captain-held task before merging
+
+# Herdr presentation e2e (real herdr 0.9.5, disposable config root), with the lock-hold lengthened from 15s to 200s in a scratch clone
+ok - real Herdr lab: an opted-out spawn retains the Stage 1 Herdr command sequence with zero ordering calls
+ok - real Herdr lab: a home that configured nothing is projected by default on herdr 0.9.5
+ok - real Herdr lab: every projected create, task-tab create, seeded prune, and move preserves active workspace and tab
+ok - real Herdr lab: persisted-focused seeded prune proceeds when no live client is attached
+ok - real Herdr lab: bounded lock contention warns and falls back flat without projection or focus drift
+ok - real Herdr lab: concurrent primary workers form one stable contiguous block without active workspace/tab drift
+ok - real Herdr lab: forced workspace.move failure leaves a successful worker in default order with a warning and no cleanup
+ok - real Herdr lab: concurrent post-create abort cleanup stays serialized with exact focus restoration
+ok - real Herdr lab: Treehouse commands and metadata shape are byte-identical except for endpoint IDs and spawn incarnation
+ok - real Herdr lab: exact task-pane close removes the projected workspace with no unrestored wrong-focus interval
+ok - real Herdr lab: concurrent projected cleanup is serialized and leaves active workspace/tab unchanged
+ok - real Herdr lab: three repeated concurrent create/order/cleanup waves have zero active workspace or tab drift
+ok - real Herdr lab: the primary presentation setting inherits into real secondmate homes
+ok - real Herdr lab: primary and two secondmate homes each own a top-level contiguous child block
+ok - real Herdr lab: concurrent primary/A/B spawns preserve parent order and exact focus
+ok - real Herdr lab: session lock contention from a secondmate home falls back flat with no journal
+ok - real Herdr lab: Hi Bit and Wheelhouse-style same-identity restarts reclaim one nested space with exact focus and idempotence
+ok - real Herdr lab: default exact resume proceeds while a sibling projected spawn is allocating its copy
+ok - real Herdr lab: secondmate restart binding and reclaim stay isolated to the exact child home and parent
+ok - real Herdr lab: concurrent cross-home recoveries replace exact husks under one session lock with no focus drift
+ok - real Herdr lab: default resumed identity refuses session lock contention
+ok - real Herdr lab: --herdr-resume-lock-wait waits out session lock contention instead of refusing
+ok - real Herdr lab: legacy projection labels and flat secondmate tabs are left unmigrated
+ok - real Herdr lab: multi-home exact-pane teardowns restore captain focus without workspace close authority
+not ok - a duplicate token match with a registered agent should refuse fallback

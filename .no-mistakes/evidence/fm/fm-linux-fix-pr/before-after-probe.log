@@ -1,0 +1,48 @@
+===== base commit, bash 5.2.21(1)-release
+-- lock released from the EXIT trap of a failing shell
+RESULT: lock STILL HELD
+-- reading a vanished file under set -eu
+subshell status 1
+===== base commit, bash 3.2.57(1)-release
+-- lock released from the EXIT trap of a failing shell
+RESULT: lock released
+-- reading a vanished file under set -eu
+RESULT: shell survived
+subshell status 0
+===== target commit, bash 5.2.21(1)-release
+-- lock released from the EXIT trap of a failing shell
+RESULT: lock released
+-- reading a vanished file under set -eu
+RESULT: shell survived
+subshell status 0
+===== target commit, bash 3.2.57(1)-release
+-- lock released from the EXIT trap of a failing shell
+RESULT: lock released
+-- reading a vanished file under set -eu
+RESULT: shell survived
+subshell status 0
+===== target file reader edge cases, bash 5.2.21(1)-release
+NUL bytes: same as cat, status 0, 4 chars
+empty: same as cat, status 0, 0 chars
+newlines only: same as cat, status 0, 0 chars
+CRLF: same as cat, status 0, 4 chars
+unreadable: status 1 value ''
+directory: status 1 value ''
+missing: status 1 value ''
+400KB status log read in 0.026 s
+  410000
+===== target file reader edge cases, bash 3.2.57(1)-release
+NUL bytes: same as cat, status 0, 4 chars
+empty: same as cat, status 0, 0 chars
+newlines only: same as cat, status 0, 0 chars
+CRLF: same as cat, status 0, 4 chars
+unreadable: status 1 value ''
+directory: status 1 value ''
+missing: status 1 value ''
+400KB status log read in 0.974 s
+  410000
+===== /bin/bash -n tests/fm-omp-harness.test.sh
+base/tests/fm-omp-harness.test.sh: line 1021: syntax error near unexpected token `;;'
+base/tests/fm-omp-harness.test.sh: line 1021: `    ;;'
+base: exit 2
+fm: exit 0
