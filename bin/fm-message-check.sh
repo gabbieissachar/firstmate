@@ -227,6 +227,7 @@ receiver_role() {  # <leader|child|mate|session> <home-index> <receiver>
 # for each unread message older than <min-age>: receivers never looked up first,
 # then the one looked up longest ago, each oldest first.
 scan() {  # <now> <min-age> <registry> <state-dir>...
+  # shellcheck disable=SC2016 # Python, not the shell, reads the quoted text.
   python3 -I -c '
 import calendar, json, os, sys, time
 
