@@ -1225,6 +1225,29 @@ test_close_waits_while_the_captain_wrote_after_the_words() {
   pass "close: an answer by words the captain wrote after is left to the button"
 }
 
+test_a_repeat_closes_no_call_on_words_the_captain_wrote_after() {
+  local home id out next changes seq
+  home=$(chat_home cut-carry-stale)
+  id=$(store_card "$home")
+  out=$(send_chat "$home" "$id" r1 "$(message 'the local one')") || fail "chat failed: $out"
+  seq=$(printf '%s' "$out" | jq -r .seq)
+  say_to "$home" "$id" "$seq" "Local." --settles B1=local >/dev/null || fail "settle failed"
+  out=$(send_chat "$home" "$id" r2 "$(message 'no wait, not local')") || fail "chat failed: $out"
+  seq=$(printf '%s' "$out" | jq -r .seq)
+  say_to "$home" "$id" "$seq" "Press it, then." >/dev/null || fail "say failed"
+  changes=$(change_file "$home" '{"advice":"Take the second."}')
+  next=$(new_version "$home" revise "$id" --card-file "$changes")
+  grep -v -e '"event":"card_answered"' -e '"event":"replied"' "$home/state/ask-records/$next.events" > "$home/cut"
+  cat "$home/cut" > "$home/state/ask-records/$next.events"
+  out=$(press "$home" "$next" 'B2=short') || fail "answered failed: $out"
+  out=$(ask "$home" revise "$id" --card-file "$changes" 2>&1) || fail "the repeat failed: $out"
+  assert_not_contains "$out" "gate ask-a: closed" "the copy completes nothing the captain took back"
+  assert_equals yes "$(task_held "$home" ask-a)" "the call stays held"
+  out=$(press "$home" "$next" 'B1=cloud') || fail "answered failed: $out"
+  assert_contains "$out" "gate ask-a: closed" "and the captain's own press closes it"
+  pass "revise: a repeat closes no call on words the captain wrote after"
+}
+
 test_words_naming_a_questions_earlier_key_never_stand_for_a_press() {
   local home id out next key
   home=$(chat_home renamed-guard)
@@ -1995,6 +2018,7 @@ fm_test_run \
   test_a_brought_back_row_held_for_something_else_takes_no_old_question \
   test_words_close_no_call_past_what_the_captain_said_since \
   test_close_waits_while_the_captain_wrote_after_the_words \
+  test_a_repeat_closes_no_call_on_words_the_captain_wrote_after \
   test_a_taken_back_question_never_gets_a_key_its_card_had \
   test_chat_words_never_complete_the_answers_that_start_work \
   test_taking_back_refuses_when_the_work_it_released_asks_something_else \
