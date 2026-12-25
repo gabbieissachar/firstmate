@@ -66,6 +66,7 @@
 #   captain-driven-no-window
 #                   the record is captain-driven and its endpoint is gone, or
 #                   remains while the backend reports its agent dead or missing
+#                   (a parked one whose declared wait is a pause is paused)
 #   wait-no-worker  the declared pause has no live worker, park record, or
 #                   stated wait
 #   no-task-record  the backlog says In flight but state/<id>.meta is absent
@@ -243,9 +244,12 @@ wait_stated() {  # <pause-line>
 
 # Emit the row for a captain-driven record: the captain works in its window, so
 # only a worker that is gone is anyone else's business, whether its window went
-# with it or is left at a shell.
+# with it or is left at a shell. A parked worker whose last word is still a pause
+# was stopped on purpose and is not gone.
 emit_driven() {  # <id> <meta>
-  if endpoint_alive "$2" && ! agent_exited "$2"; then emit progressing "$1" captain-driven
+  if { [ -e "$STATE/$1.review-park" ] || [ -e "$STATE/$1.control-parked" ]; } \
+    && status_is_paused "$(status_declared_wait_line "$STATE/$1.status")"; then emit progressing "$1" paused
+  elif endpoint_alive "$2" && ! agent_exited "$2"; then emit progressing "$1" captain-driven
   elif endpoint_unreadable "$2"; then emit progressing "$1" endpoint-unreadable
   else emit orphan "$1" captain-driven-no-window
   fi

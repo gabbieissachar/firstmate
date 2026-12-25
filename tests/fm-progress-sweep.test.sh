@@ -473,6 +473,29 @@ test_sweep_captain_driven_worker_that_exited_is_named() {
   pass "sweep: a captain-driven worker that exited is named although its window remains"
 }
 
+test_sweep_parked_captain_driven_worker_is_quiet_while_paused() {
+  local home out
+  home=$(make_home pred-driven-parked)
+  add_inflight "$home" review fm:review "paused [at=$OLD]: waiting for the captain in this window" driver=captain
+  : > "$home/state/review.review-park"
+  add_inflight "$home" stopped %66 "paused [at=$OLD]: stopped on purpose" driver=captain
+  : > "$home/state/stopped.control-parked"
+  fm_write_meta "$home/state/adrift.meta" window=fm:adrift backend=tmux kind=ship driver=captain
+  printf 'paused [at=%s]: stopped on purpose\n' "$OLD" > "$home/state/adrift.status"
+  : > "$home/state/adrift.control-parked"
+  age_anchors "$home" adrift
+  add_inflight "$home" asked fm:asked "needs-decision [at=$OLD]: which route" driver=captain
+  : > "$home/state/asked.control-parked"
+  add_inflight "$home" unparked fm:unparked "paused [at=$OLD]: waiting" driver=captain
+  out=$(run_sweep "$home" FM_FAKE_WINDOWS="review adrift asked unparked" FM_FAKE_PANE_CMD=zsh) || fail "sweep failed: $out"
+  assert_equals "progressing paused" "$(row_of "$out" review)" "a captain-driven worker parked for review resumes by itself"
+  assert_equals "progressing paused" "$(row_of "$out" stopped)" "a deliberate stop is a park when its window is gone too"
+  assert_equals "progressing paused" "$(row_of "$out" adrift)" "a parked captain-driven record with no In-flight row stays quiet"
+  assert_equals "orphan captain-driven-no-window" "$(row_of "$out" asked)" "a stopped worker with an open question is still named"
+  assert_equals "orphan captain-driven-no-window" "$(row_of "$out" unparked)" "a pause nobody parked does not cover an exited worker"
+  pass "sweep: a parked captain-driven worker is quiet only while its last word is a pause"
+}
+
 test_sweep_records_without_an_inflight_row() {
   local home out
   home=$(make_home pred-records)
@@ -888,6 +911,7 @@ fm_test_run \
   test_sweep_paused_row_behind_a_shell_or_an_unreadable_window \
   test_sweep_captain_driven_rows \
   test_sweep_captain_driven_worker_that_exited_is_named \
+  test_sweep_parked_captain_driven_worker_is_quiet_while_paused \
   test_sweep_records_without_an_inflight_row \
   test_sweep_held_row_speaks_once_its_date_passes \
   test_idle_tick_wakes_once_a_day_with_the_count \
