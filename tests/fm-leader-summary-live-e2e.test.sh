@@ -70,7 +70,11 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+# Each signal exits through cleanup: the library's own signal traps would remove
+# LAB first, and the account folders are named after what is inside it.
+trap 'exit 129' HUP
 trap 'exit 130' INT
+trap 'exit 131' QUIT
 trap 'exit 143' TERM
 
 # Every session id is recorded for the cleanup.
