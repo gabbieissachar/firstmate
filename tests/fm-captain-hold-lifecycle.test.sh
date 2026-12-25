@@ -938,9 +938,11 @@ test_release_rechecks_away_after_waiting_on_task_lock() {
   sleep 1
   FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" "$ROOT/bin/fm-afk-contract.sh" enter \
     --words 'merge green work' >/dev/null 2>&1 || fail "away entry failed"
-  kill "$holder" 2>/dev/null || true
   pkill -P "$holder" 2>/dev/null || true
-  rm -rf "$home/state/.control-sample-widget.lock"
+  kill "$holder" 2>/dev/null || true
+  # The waiting release reclaims the dead holder's lock itself; removing it here
+  # could take away the lock the release had just claimed.
+  wait "$holder" 2>/dev/null || true
   wait "$release_pid" || rc=$?
   [ "$rc" -ne 0 ] || fail "a release that waited on the task lock lifted the hold after away entry"
   assert_grep "attended session" "$home/race.err" "the late refusal did not name the attended-session requirement"
