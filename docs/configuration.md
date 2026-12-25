@@ -13,7 +13,7 @@ Start with the directory layout, then use the setting reference for the behavior
 | Launching a primary session or using a built-in skill | [Requirements](#requirements) and [built-in skills](#built-in-skills) |
 | Backlog, preferences, and memory | [Backlog backend](#backlog-backend-taskstoml--configbacklog-backend), [captain preferences](#captain-preferences-datacaptainmd--datacaptain-sharedmd), [external memory tiers](#external-memory-tiers-memory-layering-section), [record export](#record-export-configrecord-export-root), [startup memory budget](#startup-memory-budget-configstartup-memory-budget), and [stow guard](#stow-guard-configstow-guard) |
 | Crews the captain works with directly | [Captain-driven crews](#captain-driven-crews-driver-in-the-task-record) |
-| Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [review-only posture](#review-only-posture-configreview-only), [parked-wait wake gate](#parked-wait-wake-gate-configparked-wake-gate-off), [Codex native Stop park](#codex-native-stop-park-configcodex-stop-park), [away standing-order dispatch](#away-standing-order-dispatch-configaway-standing-dispatch), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), [freshness gate](#freshness-gate-configfm-ask-freshness), and [Calm preference](#calm-preference-configcalm) |
+| Supervision and presentation | [Pi supervision branch](#pi-supervision-branch), [supervision host](#supervision-host-configsupervision-host), [review-only posture](#review-only-posture-configreview-only), [parked-wait wake gate](#parked-wait-wake-gate-configparked-wake-gate-off), [Codex native Stop park](#codex-native-stop-park-configcodex-stop-park), [away standing-order dispatch](#away-standing-order-dispatch-configaway-standing-dispatch), [warm-cache compaction](#warm-cache-compaction-configwarm-compact), [freshness gate](#freshness-gate-configfm-ask-freshness), [call records](#call-records-configcall-records), and [Calm preference](#calm-preference-configcalm) |
 | Persistent secondmates | [Secondmate routes](#secondmate-routes-datasecondmatesmd) and [context rollover](#context-rollover-configrollover-live-configrollover-crew-live-configrollover-off-configrollover) |
 | Review bots on owned GitHub pull requests | [Contribution review bots](#contribution-review-bots-configcontribution-review-bots) |
 | Replies on GitHub issues the home opened | Enable [`config/contribution-issue-replies`](#issue-replies-configcontribution-issue-replies) only if you accept the prompt injection risk of letting anyone, including untrusted non-maintainers, wake the agent with a reply. |
@@ -604,6 +604,15 @@ The file's presence turns the gate on; its content is not interpreted.
 `FM_CONFIG_OVERRIDE` overrides where the file is read, as for every other `config/` choice.
 While the gate is on, the AGENTS.md section 7 line applies and the script checks a triage report before a row from it becomes a captain ask.
 The script's own header and `--help` own its CLI, exit codes, and the checked table format.
+
+## Call records (config/call-records)
+
+This is opt-in and off by default.
+`config/call-records` is a home-local, gitignored file whose first line is a start date, `YYYY-MM-DD`.
+While it exists, `bin/fm-captain-hold.sh hold` prints on stderr the commands that give a newly held call its card, unless the call is put off to a later day.
+Every wake drain also names in one line the calls held on or after that date that no card shows, and it reports a first line that is not a date.
+`FM_CONFIG_OVERRIDE` overrides where the file is read, as for every other `config/` choice.
+`bin/fm-captain-ask.sh --help` owns the cards, the `missing` list and `skip`.
 
 ## Backlog backend (.tasks.toml / config/backlog-backend)
 

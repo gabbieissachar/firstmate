@@ -44,7 +44,7 @@ Closing a held row at merge approval instead records completion before landing, 
 When the answer changes what a task must build, follow `AGENTS.md` section 7's mid-task ask rule to preserve the captain's words in the brief and steer the worker.
 When the captain says "later", that is an answer too: re-hold with `bin/fm-captain-hold.sh hold <id> --reason "<reason>" --until <date>` so the item leaves the live Captain's Call and resurfaces on its date, instead of leaving a live-looking card or fabricating a closure.
 "A keyed answer resolves its matching captain-held task" is one capability with one owner, `bin/fm-captain-hold.sh answers`, and every channel that carries a captain answer feeds it the same task id and answer; a channel never maps keys to tasks, records a decision, or resolves anything itself.
-A card-to-gate map a leader declared when it opened a typed ask (`captain-asks` skill, `bin/fm-captain-ask.sh`) is data the leader wrote, not a channel inferring keys: `answered` only executes it and closes through `answer` once every card on a gate is answered.
+A card-to-gate map a leader declared when it opened a typed ask (`captain-asks` skill, `bin/fm-captain-ask.sh`) is data the leader wrote, not a channel inferring keys: `answered` only executes it and closes through `answer` once every card on a gate is answered and none waits for the leader.
 Chat already feeds it through `bin/fm-send.sh --resolve-key`, and a captured-answer source feeds it once bound with `bin/fm-captain-hold.sh bind <source-id>`; bind before arming the source, and key each structured question by the held task's id.
 An unbound source and a key that names no captain-held task both simply feed nothing: the answer is still captured and firstmate is still woken, and closing falls back to the direct command above.
 One answer value is reserved and closes nothing: `reconcile` means "go re-check reality", never "the captain answered", so the shared intake refuses it from every channel and creates nothing.
@@ -71,6 +71,7 @@ The absence of a routed work item is not a divergence and the guard never requir
 1. Read the complete investigation result and complete the visual review before declaring either complete.
 2. Inventory only genuine unresolved choices that require the captain, and find the task each one gates.
 3. Firstmate holds that task - or creates one captain-held task for the review's open questions - with a concise reason carrying the question and options.
+   Then give the held call its card (`captain-asks` skill).
 4. Attest the full inventory for that review pass under the caller authority in Policy above.
 5. When the home enables [answer words](../../../docs/configuration.md#answer-words-confighold-answer-words), use this interview sequence.
    Register one keyed task before presenting the questions, feed each answer with that task id and its displayed option words, then verify that the task closed and retains its selected answer.
