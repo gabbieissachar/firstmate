@@ -429,7 +429,8 @@ family_for_basename() {
     fm-backend-rex-composer-live-e2e.test.sh|\
     fm-watch-wedge-cap-live.test.sh|fm-read-repetition-live.test.sh|\
     fm-secondmate-context-live-e2e.test.sh|fm-pool-treehouse-live-e2e.test.sh|\
-    fm-claude-worker-resume-live-e2e.test.sh|fm-claude-tool-exclude-live.test.sh)
+    fm-claude-worker-resume-live-e2e.test.sh|fm-claude-tool-exclude-live.test.sh|\
+    fm-leader-summary-live-e2e.test.sh)
       printf '%s\n' live-harness-optin
       ;;
     fm-backend-herdr.test.sh|fm-backend-tmux-smoke.test.sh|fm-backend.test.sh|\

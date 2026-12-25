@@ -925,7 +925,7 @@ test_tracked_claude_entries_inert_under_grok() {
   mkdir -p "$dir/bin"
   for script in fm-turnend-guard.sh fm-claude-stop-autoarm.sh fm-sessionstart-run.sh \
     fm-arm-pretool-check.sh fm-cd-pretool-check.sh fm-subagent-pretool-check.sh fm-host-mirror.sh \
-    fm-stow-guard.sh; do
+    fm-stow-guard.sh fm-leader-summary.sh; do
     printf '#!/usr/bin/env bash\nprintf ran >> %q\n' "$dir/invoked" > "$dir/bin/$script"
     chmod +x "$dir/bin/$script"
   done
@@ -967,8 +967,9 @@ test_tracked_claude_entries_inert_under_grok() {
   done < <(jq -r '.hooks[][].hooks[].command' "$ROOT/.claude/settings.json")
 
   # Upstream's nine plus the local SessionStart auto-arm registration
-  # (bin/fm-claude-stop-autoarm.sh), which carries the same guards.
-  [ "$guarded" -eq 10 ] || fail "expected 10 grok-guarded tracked entries, saw $guarded"
+  # (bin/fm-claude-stop-autoarm.sh) and the PreCompact leader summary
+  # (bin/fm-leader-summary.sh), which carry the same guards.
+  [ "$guarded" -eq 11 ] || fail "expected 11 grok-guarded tracked entries, saw $guarded"
   [ "$unguarded" -eq 1 ] || fail "expected 1 documented unguarded tracked entry, saw $unguarded"
   pass "tracked .claude/settings.json entries: $guarded inert under grok, the documented subagent exception still armed, all live under Claude"
 }
