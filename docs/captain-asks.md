@@ -15,6 +15,8 @@ This page records how the pieces fit and where each early design choice can be c
   `answered` closes a gate through the existing `bin/fm-captain-hold.sh answer` only when every card on it is answered, so the keyed intake of `fm-captain-hold.sh answers` is unchanged.
   The kind of the row decides what an answer does, so an answer never marks unfinished work as done, and work starts from a card only on the choice marked as its go.
   An answer that does not settle a gate is recorded and waits for the leader, who finishes it with `close`, and `bring-back` undoes a wrong close.
+  A card also keeps what its row was held for, so an answer never settles a question the call has since been re-held with.
+  `answered`, `close` and `bring-back` take one lock of the home.
 - **Calls with no card.**
   `missing` lists the held calls that no live card shows, and `skip` sets one aside until it is held anew.
   A home with [`config/call-records`](configuration.md#call-records-configcall-records) is told about them when it holds a call and on every wake drain.

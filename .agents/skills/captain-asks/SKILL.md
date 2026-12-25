@@ -40,6 +40,7 @@ Write the card as above, or record why it needs none with `skip <task> --reason 
 3. `Z3=later` answers the card and leaves its gate held: re-hold that task with `bin/fm-captain-hold.sh hold <task> --reason <reason> --until <date>`.
 4. When `answered` says a gate is waiting on you, act on the captain's words and then finish it with `close <ask-id> --gate <task>`.
    For a piece of work add `--go` only when the captain took the go choice, and `--no-start` otherwise.
+   When it says the task is now held for another reason than the card asked about, open a new card instead.
 5. Undo a wrong close with `bring-back <ask-id> --gate <task>`.
 6. A reply that answers an earlier ask under the same key goes to the record that is still open; name the record with `answered <ask-id>` when two are open.
 
