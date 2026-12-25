@@ -78,6 +78,7 @@ test_rows_have_the_whole_shape() {
   assert_equals 'in_flight,ship,true,true,1' \
     "$(row "$rows" build-thing '[.state, .kind, .captain, .held, .priority] | join(",")')" \
     "a work item held in flight is a call"
+  assert_equals 'number' "$(row "$rows" build-thing '.priority | type')" "priority is a number"
   assert_equals 'true,false,2020-01-01' "$(row "$rows" came-back '[.captain, .held, .until] | join(",")')" \
     "a call whose date has come is still a call, and no longer held"
   assert_equals 'true,true,2999-01-01' "$(row "$rows" put-off '[.captain, .held, .until] | join(",")')" \
@@ -100,6 +101,8 @@ test_a_shortened_field_is_marked_and_cleaned() {
   axi "$home" add long-one "$long" --kind captain --body-file "$home/body.txt"
   hold "$home" long-one 'a long one'
   axi "$home" add short-one 'Short' --body 'Small.'
+  # The cut at 500 falls inside this body's Origin line.
+  axi "$home" add half-line 'Half a line' --body "$(printf 'x%.0s' $(seq 1 480))"$'\nOrigin: scout-with-a-long-name'
 
   rows=$(fm_calls_rows_json "$home") || fail "the rows could not be read"
   assert_equals 'true,80,500' "$(row "$rows" long-one '[.cut, (.title | length), (.body | length)] | join(",")')" \
@@ -110,6 +113,8 @@ test_a_shortened_field_is_marked_and_cleaned() {
     "the lines at the top survive the cut"
   assert_equals 'false,Short,Small.' "$(row "$rows" short-one '[.cut, .title, .body] | join(",")')" \
     "a short row is not marked"
+  assert_equals 'true,null' "$(row "$rows" half-line '[.cut, (.origin | tostring)] | join(",")')" \
+    "a line the cut left unfinished is not read as a whole value"
   pass "a shortened title or body is marked, and its notice removed"
 }
 
@@ -238,16 +243,16 @@ test_overrides_apply_only_to_the_callers_own_home() {
 test_related_follows_a_landing_back_to_its_question() {
   local home rows
   home=$(make_home related)
-  axi "$home" add loop-scout 'Look into the loop' --kind scout
-  axi "$home" 'done' loop-scout
-  hold "$home" guard-deaf-fix 'fix the deaf guard or not' --title 'Deaf guard' --origin loop-scout
-  axi "$home" add loop-guard 'Guard the loop' --body 'Build what data/loop-scout/report.md recommends.'
-  axi "$home" add loop-guard-land2 'Carry the guard'
+  axi "$home" add drip-scout 'Look into the drip' --kind scout
+  axi "$home" 'done' drip-scout
+  hold "$home" valve-fix 'replace the old valve or not' --title 'Old valve' --origin drip-scout
+  axi "$home" add tap-repair 'Repair the tap' --body 'Build what data/drip-scout/report.md recommends.'
+  axi "$home" add tap-repair-carry 'Carry the repair'
   hold "$home" unrelated 'something else' --title 'Unrelated'
 
   rows=$(fm_calls_rows_json "$home") || fail "the rows could not be read"
-  assert_equals '[{"id":"guard-deaf-fix","reason":"origin loop-scout"}]' \
-    "$(fm_calls_related "$rows" loop-guard-land2 'Carry the guard')" \
+  assert_equals '[{"id":"valve-fix","reason":"origin drip-scout"}]' \
+    "$(fm_calls_related "$rows" tap-repair-carry 'Carry the repair')" \
     "the landing names the call"
   pass "related finds a call through the id prefix, the report and the origin"
 }

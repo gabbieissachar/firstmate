@@ -32,7 +32,8 @@
 #   <home> is read as its own FM_HOME; the caller's state, data and config
 #   overrides apply only when <home> is the caller's own home.
 #   A backlog that cannot be read returns nonzero and prints nothing on stdout,
-#   so a caller never takes "cannot tell" for "no calls".
+#   so a caller never takes "cannot tell" for "no calls". A data directory with
+#   no backlog.md lists as empty, as tasks-axi reads it.
 #
 # fm_calls_related <rows-json> <task-id> <task-text>
 #   Print [{id, reason}], in row order: the calls in <rows-json> that may belong
@@ -41,6 +42,7 @@
 #   other row id that its id extends with `-`, then do the same once more for the
 #   ids just added. A call matches when it is in that set, its origin is in it,
 #   or its own text names the task. The task itself is listed when it is a call.
+#   Only the rows' text is read, so a `cut` row can hide a match.
 #   Anything but one array of rows, such as the empty output of a failed read,
 #   returns nonzero and prints nothing on stdout.
 
