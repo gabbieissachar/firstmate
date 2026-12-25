@@ -700,7 +700,7 @@ test_an_answer_waits_for_the_answers_lock() {
   local home out id holder answer i
   home=$(make_home lock)
   hold "$home" gate-a
-  out=$(printf 'L1 | q | a*\n' | ask "$home" open --title "Lock" --short s --gate L1=gate-a 2>&1) || fail "open failed: $out"
+  out=$(printf 'L1 | q | a* -- n | b -- n\n' | compare_open "$home" --title "Lock" --short s --gate L1=gate-a 2>&1) || fail "open failed: $out"
   id=$(id_of "$out")
 
   FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" \
@@ -728,24 +728,24 @@ test_a_task_covered_by_also_takes_no_second_card() {
   home=$(make_home covered)
   hold "$home" gate-a
   hold "$home" gate-b
-  out=$(printf 'G1 | q | a*\n' | ask "$home" open --title "Both" --short s --gate G1=gate-a --also G1=gate-b 2>&1) \
+  out=$(printf 'G1 | q | a* -- n | b -- n\n' | compare_open "$home" --title "Both" --short s --gate G1=gate-a --also G1=gate-b 2>&1) \
     || fail "open failed: $out"
   id=$(id_of "$out")
-  out=$(printf 'H1 | r | a*\n' | ask "$home" open --title "Again" --short s --gate H1=gate-b 2>&1); status=$?
+  out=$(printf 'H1 | r | a* -- n | b -- n\n' | compare_open "$home" --title "Again" --short s --gate H1=gate-b 2>&1); status=$?
   expect_code 1 "$status" "a second card on a covered task is refused: $out"
   assert_contains "$out" "gate-b by $id#G1" "and names the card"
-  out=$(printf 'H1 | r | a*\n' | ask "$home" open --title "Again" --short s --gate H1=gate-b --revises "$id#G1" 2>&1) \
+  out=$(printf 'H1 | r | a* -- n | b -- n\n' | compare_open "$home" --title "Again" --short s --gate H1=gate-b --revises "$id#G1" 2>&1) \
     || fail "--revises replaces it: $out"
   # Released and held again it is a new call, which the older answer would skip.
   hold "$home" gate-c
   hold "$home" gate-d
-  out=$(printf 'G2 | q | a*\n' | ask "$home" open --title "Pair" --short s --gate G2=gate-c --also G2=gate-d 2>&1) \
+  out=$(printf 'G2 | q | a* -- n | b -- n\n' | compare_open "$home" --title "Pair" --short s --gate G2=gate-c --also G2=gate-d 2>&1) \
     || fail "open failed: $out"
   printf 'released for other reasons\n' > "$home/answer.txt"
   env_of "$home" "$ROOT/bin/fm-captain-hold.sh" answer gate-d --decision-file "$home/answer.txt" --release >/dev/null \
     || fail "release failed"
   hold "$home" gate-d "a new question"
-  out=$(printf 'J1 | s | a*\n' | ask "$home" open --title "New" --short s --gate J1=gate-d 2>&1) \
+  out=$(printf 'J1 | s | a* -- n | b -- n\n' | compare_open "$home" --title "New" --short s --gate J1=gate-d 2>&1) \
     || fail "a call held again takes its own card: $out"
   pass "open: a task another card covers with --also takes a card only as its replacement"
 }

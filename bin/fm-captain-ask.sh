@@ -84,6 +84,8 @@
 # question whose words were answered on that work in the last 30 days, unless
 # --again KEY=<reason> says why, which it records in `earlier`; an answer taken
 # back with `bring-back` does not count, one ended with `close --no-start` does.
+# An answer on a piece of work refuses only a question on that same task, since
+# many tasks are asked in the same words.
 # Other answers on the work that the card does not name are listed on stderr.
 # `later` is no answer.
 #
@@ -766,7 +768,7 @@ EOF
     card=$(printf '%s' "$card" | jq -c --argjson r "$result" \
       'if ($r.earlier | length) > 0 then .earlier = $r.earlier else . end')
     printf '%s' "$result" | jq -r '
-      (.unused[] | "fm-captain-ask: warning: --again \(.) changes nothing: no answered question has those words"),
+      (.unused[] | "fm-captain-ask: warning: --again \(.) changes nothing: no earlier answer stops that question"),
       (.others[] | "fm-captain-ask: also answered on this work: \(.)")' >&2
 
     # A gate this record asks about again, on which an older record has an answer
@@ -1433,7 +1435,7 @@ cmd_before() {
 $(printf '%s' "$rows" | jq -r --argjson family "$family" --slurpfile views <(printf '%s' "$views") '
     ([$views[0][] | .cards[]? | select(.value != null and .value != "later")
       | .gate | select(. != null) | .task, (.also[]?.task)]) as $carded
-    | .[] | .id as $id
+    | .[] | select(.state == "done") | .id as $id
     | select(any($family[]; . == $id) and (any($carded[]; . == $id) | not)
              and (.cut or ((.body // "") | contains("Resolution recorded by fm-captain-hold."))))
     | $id')
