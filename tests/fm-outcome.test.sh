@@ -268,6 +268,11 @@ landed_home() {  # <name>
   printf '%s\n' "$home"
 }
 
+# The printed lines, from the first one that does something.
+card_command() {  # <landed output>
+  printf '%s\n' "$1" | sed -n '/^  mkdir/,$p'
+}
+
 test_landed_offers_and_never_closes() {
   local home out before stub cmd
   home=$(landed_home landed)
@@ -292,15 +297,18 @@ test_landed_offers_and_never_closes() {
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$FM_STUB_OUT/args"
 cat > "$FM_STUB_OUT/cards"
+printf '%s\n' "$FM_HOME" > "$FM_STUB_OUT/home"
 while [ "$#" -gt 0 ]; do
   [ "$1" != --card-file ] || cp "$2" "$FM_STUB_OUT/card.json"
   shift
 done
 SH
   chmod +x "$stub"
-  cmd=$(printf '%s\n' "$out" | sed -n '/^  printf/,$p')
+  cmd=$(card_command "$out")
   cmd=${cmd//"$ROOT/bin/fm-captain-ask.sh"/$stub}
-  FM_STUB_OUT="$home" bash -c "$cmd" || fail "the printed command did not run"
+  FM_HOME=/nowhere FM_STUB_OUT="$home" bash -c "$cmd" || fail "the printed command did not run"
+  assert_equals "$home" "$(cat "$home/home")" "the command did not address this home"
+  assert_grep "$home/data/carry-signin/settled-card.json" "$home/args" "the card file is not under the home"
   assert_equals 'K1 | Is this settled: Which way do partners sign in?' "$(cat "$home/cards")" \
     "the card line is wrong"
   assert_equals K1 "$(jq -r '.q | keys | join(",")' "$home/card.json")" "the card file has other keys"
@@ -368,7 +376,137 @@ test_landed_reports_a_failed_write() {
   pass "landed still shows the calls when the outcomes file cannot be moved on"
 }
 
+test_a_missing_backlog_does_not_empty_the_file() {
+  local home
+  home=$(make_home missing)
+  axi "$home" add kept 'A row that stays'
+  ok "$home" add goal --name Goal
+  ok "$home" assign kept --to goal
+  mv "$home/data/backlog.md" "$home/backlog.away"
+  refused "$home" 'lists no rows' add two --name Two
+  refused "$home" 'lists no rows' set goal --next 'go'
+  refused "$home" 'lists no rows' retire goal
+  mv "$home/backlog.away" "$home/data/backlog.md"
+  ok "$home" add two --name Two
+  assert_equals goal "$(doc "$home" '.items.kept.outcome')" "the assignment was lost"
+
+  rmdir "$home/config"
+  mv "$home/data" "$home/data.away"
+  refused "$home" 'no data directory' add three --name Three
+  assert_absent "$home/data" "a write made a data directory"
+  pass "a missing backlog or data directory refuses the write instead of emptying the file"
+}
+
+# A title is what somebody typed, and the listing cuts a long one at 80.
+test_landed_shows_whole_titles_as_data() {
+  local home out cmd stub pad question
+  home=$(make_home titles)
+  pad=$(printf 'é%.0s' $(seq 1 90))
+  question="It's \"\$(touch $home/ran)\" \`touch $home/ran\` $pad | the end"
+  axi "$home" add long-call "$question" --kind captain
+  hold "$home" long-call 'say'
+  # The id stands past the eightieth character of the landed row's title.
+  axi "$home" add carrier "Carry what $pad was asked in long-call"
+  out=$(outcome "$home" landed carrier) || fail "landed failed"
+  assert_contains "$out" 'long-call (named by carrier)' "an id late in a long title was not read"
+  cmd=$(card_command "$out")
+  stub="$home/fakebin/ask-stub"
+  printf '#!/usr/bin/env bash\ncat > "$FM_STUB_OUT/cards"\n' > "$stub"
+  chmod +x "$stub"
+  cmd=${cmd//"$ROOT/bin/fm-captain-ask.sh"/$stub}
+  FM_STUB_OUT="$home" bash -c "$cmd" || fail "the printed command did not run"
+  assert_equals "K1 | Is this settled: ${question//|//}?" "$(cat "$home/cards")" "the question was cut or changed"
+  assert_absent "$home/ran" "a title was run as code"
+  out=$(outcome "$home" list --json) || fail "list --json failed"
+  assert_equals true "$(printf '%s' "$out" | jq '.unsorted[] | select(.id == "long-call") | .title | endswith("...")')" \
+    "a cut title is not marked"
+  pass "the card asks with the whole title, printed as data"
+}
+
+test_landed_lists_ten_and_cards_six() {
+  local home out n names=''
+  home=$(make_home many)
+  for n in 01 02 03 04 05 06 07 08 09 10 11 12; do
+    axi "$home" add "call-$n" "Question $n" --kind captain
+    hold "$home" "call-$n" 'say'
+    names="$names call-$n"
+  done
+  # The twelfth is named by the line, so it comes first whatever its place.
+  axi "$home" add says "After$names" --body 'Settles call: call-12'
+  out=$(outcome "$home" landed says) || fail "landed failed"
+  assert_equals 10 "$(printf '%s\n' "$out" | grep -c '^  call-')" "the list was not cut at ten"
+  assert_contains "$out" '(and 2 more)' "the rest was not counted"
+  assert_contains "$out" '(the first 6 of 12)' "the card's share was not said"
+  assert_equals 'call-12 call-01' \
+    "$(printf '%s\n' "$out" | sed -n 's/^  \(call-[0-9]*\) .*/\1/p' | head -n 2 | tr '\n' ' ' | sed 's/ $//')" \
+    "the call the row says it settles did not come first"
+  assert_equals 6 "$(printf '%s\n' "$out" | grep -o -- '--gate ' | grep -c .)" "the card did not take six"
+
+  # Every key letter taken: say so, and print no half command.
+  mkdir -p "$home/state/ask-records"
+  jq -n --arg path "$home" '{
+    schema: "fm-ask.v1", id: "ask-20260301T000000Z-0002", created_at: "2026-03-01T00:00:00Z",
+    home: {path: $path, label: "sample", role: "main"}, title: "Full", kind: "question",
+    cards: [("ABCDEFGHJKLMNPQRSTUVWXYZ" / "")[] | {key: "\(.)1", question: "?", options: []}],
+    revises: [], expires_at: "2999-01-01T00:00:00Z"}' \
+    > "$home/state/ask-records/ask-20260301T000000Z-0002.json"
+  printf '{"event":"opened","at":"2026-03-01T00:00:00Z"}\n' \
+    > "$home/state/ask-records/ask-20260301T000000Z-0002.events"
+  out=$(outcome "$home" landed says) || fail "landed failed with every letter taken"
+  assert_contains "$out" 'No card key letter is free' "nothing said why there is no command"
+  assert_not_contains "$out" 'fill in' "a heading was printed with no command under it"
+  pass "landed lists ten calls, cards six and says when it can print no command"
+}
+
+# A line that names the call wins over leaving out what a scout raised.
+test_a_scout_that_says_it_settles_its_call() {
+  local home out
+  home=$(landed_home named)
+  axi "$home" add recheck 'Check it again' --kind scout
+  hold "$home" from-recheck 'still so?' --title 'Is it still so?' --origin recheck
+  axi "$home" update recheck --body 'Settles call: from-recheck'
+  out=$(outcome "$home" landed recheck) || fail "landed failed"
+  assert_contains "$out" 'from-recheck (this row says it settles it)' "the named call was left out"
+  pass "a scout row that names a call is offered it"
+}
+
+test_landed_says_when_its_time_is_up() {
+  local home out rc=0
+  home=$(landed_home slow)
+  cat > "$home/fakebin/tasks-axi" <<'SH'
+#!/usr/bin/env bash
+sleep 30
+SH
+  chmod +x "$home/fakebin/tasks-axi"
+  out=$(outcome "$home" landed carry-signin --bound 1 2>&1) || rc=$?
+  assert_equals 1 "$rc" "a run out of time was reported as done"
+  assert_contains "$out" 'were not checked within 1 s; run: bin/fm-outcome.sh landed carry-signin' \
+    "it did not say the calls were not checked"
+  pass "a landing that runs out of time says so and how to check"
+}
+
+# Whether this code's ask command knows the card form or not, the printed line
+# either opens a card or changes nothing.
+test_the_printed_line_against_the_real_ask_command() {
+  local home out cmd rc=0 records
+  home=$(landed_home real-ask)
+  out=$(outcome "$home" landed carry-signin) || fail "landed failed"
+  cmd=$(card_command "$out")
+  cmd=${cmd//'<what shows it is settled>'/it shipped}
+  PATH="$home/fakebin:$PATH" bash -c "$cmd" >/dev/null 2>&1 || rc=$?
+  records=$(find "$home/state" -path '*ask-records*' -name '*.json' | wc -l | tr -d ' ')
+  if [ "$rc" = 0 ]; then
+    assert_equals 1 "$records" "an accepted line opened no card"
+  else
+    assert_equals 0 "$records" "a refused line left a record"
+  fi
+  pass "the printed line opens a card or changes nothing"
+}
+
 fm_test_run test_no_file test_add_set_retire test_bad_file_is_left_alone \
   test_writers_do_not_lose_each_other test_assign_and_closed_rows test_who_moves_next \
   test_check_names_and_titles test_landed_offers_and_never_closes test_landed_leaves_out \
-  test_landed_skips_a_call_already_on_a_card test_landed_reports_a_failed_write
+  test_landed_skips_a_call_already_on_a_card test_landed_reports_a_failed_write \
+  test_a_missing_backlog_does_not_empty_the_file test_landed_shows_whole_titles_as_data \
+  test_landed_lists_ten_and_cards_six test_a_scout_that_says_it_settles_its_call \
+  test_landed_says_when_its_time_is_up test_the_printed_line_against_the_real_ask_command

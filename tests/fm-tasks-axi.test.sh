@@ -321,6 +321,32 @@ test_wrapper_outcome_and_settles() {
   assert_contains "$out" 'Settles call: call-1' "the settles line is missing"
   assert_contains "$out" 'second line' "the body file was lost"
   assert_contains "$out" 'Created: ' "the creation line was lost"
+
+  # tasks-axi also takes the title as a flag; the id is then the only word.
+  : > "$dir/home/config/task-rules"
+  wrapper_from_code "$dir" add --title "$(printf 'x%.0s' $(seq 1 65))" t-3 --outcome goal >/dev/null 2>"$dir/err" \
+    || fail "add --title failed: $(cat "$dir/err")"
+  assert_equals goal "$(jq -r '.items["t-3"].outcome' "$dir/home/data/outcomes.json")" \
+    "the title was taken for the id"
+  assert_grep 'the title is 65 characters' "$dir/err" "the title flag was not measured"
+  rm "$dir/home/config/task-rules"
+
+  # tasks-axi calls adding an id twice a success and writes nothing.
+  rc=0
+  out=$(wrapper_from_code "$dir" add t-2 'Again' --outcome goal 2>&1) || rc=$?
+  assert_equals 2 "$rc" "--outcome was applied through an add that writes nothing"
+  assert_contains "$out" 'already has t-2' "the refusal did not say why"
+  assert_equals null "$(jq -r '.items["t-2"].outcome' "$dir/home/data/outcomes.json")" "the old row was assigned"
+  rc=0
+  wrapper_from_code "$dir" add t-1 'Again' --settles call-1 >/dev/null 2>&1 || rc=$?
+  assert_equals 2 "$rc" "--settles was dropped without a word"
+
+  for out in --outcome --settles; do
+    rc=0
+    wrapper_from_code "$dir" add t-4 'Fourth' "$out" '' >/dev/null 2>&1 || rc=$?
+    assert_equals 2 "$rc" "an empty $out was taken as not given"
+  done
+  assert_no_grep 't-4' "$backlog" "a refused add wrote the row"
   pass "fm-tasks-axi.sh add assigns an outcome and records the call a row settles"
 }
 

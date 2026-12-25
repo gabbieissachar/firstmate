@@ -13,8 +13,12 @@
 #                       ["refused", why].
 # --arg mode list|check|json  input: the document. --arg home, --slurpfile rows,
 #                       --slurpfile live, and for check --arg since.
-# --arg mode landed     -n. --arg task, --slurpfile rows, related, carded, used;
-#                       --arg ask, report, tmp. Prints the lines `landed` shows.
+# --arg mode calls      -n. --arg task, --slurpfile rows, related, carded.
+#                       Prints {total, questions, shown[]}: the calls `landed`
+#                       shows, of how many.
+# --arg mode landed     -n. --arg task, --slurpfile calls (as `calls` printed
+#                       it), used; --arg home_dir, ask, report, dir. Prints the
+#                       lines `landed` shows.
 
 def kinds: ["owner", "agent", "person", "date", "nobody"];
 
@@ -145,7 +149,8 @@ def view($home; $rows; $live):
   | ([$doc.outcomes[] | {(.slug): true}] | add // {}) as $known
   | [$rows[] | select(.state != "done")
      | ($doc.items[.id] // {}) as $item
-     | {id, title, state, call: .captain, who: mover($item; $live),
+     | {id, title: (.title + (if .title_cut then "..." else "" end)), state, call: .captain,
+        who: mover($item; $live),
         outcome: (if $item.outcome != null and $known[$item.outcome] then $item.outcome else null end)}] as $items
   | {schema: "outcomes-list.v1", home: $home, at: ($doc.at // null),
      outcomes: [$doc.outcomes[] | .slug as $slug | [$items[] | select(.outcome == $slug)] as $mine
@@ -182,7 +187,8 @@ def check_text($rows; $since):
 
 def one_cut($n): if length > $n then .[:$n - 3] + "..." else . end;
 
-# The calls to show, the ones the row says it settles first.
+# The calls to show: those the row says it settles, then those tied to the row
+# itself, then those one step further, ten in all.
 def settle_calls($task; $rows; $related; $carded):
   (INDEX($rows[]; .id)) as $by_id
   | ($by_id[$task] // {}) as $row
@@ -190,54 +196,63 @@ def settle_calls($task; $rows; $related; $carded):
      | ltrimstr("Settles call: ") | sub("\\s+$"; "")] as $named
   | [$related[]
      | select(.id != $task)
-     | $by_id[.id] as $call
+     | .id as $id
+     | .reason as $reason
+     | $by_id[$id] as $call
+     | any($named[]; . == $id) as $says
      # A scout raises calls; it does not settle the ones that came out of it.
-     | select($row.kind != "scout"
+     | select($says or $row.kind != "scout"
               or ($call.origin != $task and ($call.reports | index("data/\($task)/report.md") | not)))
      # The stamp ties a card to this hold: a card on an earlier hold does not count.
-     | select(any($carded[]; .task == $call.id and .stamp == ($call.hold_set // "")) | not)
-     | .id as $id
+     | select(any($carded[]; .task == $id and .stamp == ($call.hold_set // "")) | not)
      | {id: $id, question: ($call.kind == "captain"), title: $call.title, hold: ($call.reason // ""),
-        why: (if any($named[]; . == $id) then "this row says it settles it" else .reason end),
-        first: (if any($named[]; . == $id) then 0 else 1 end)}]
-  | sort_by(.first);
+        cut: ($call.title_cut // false),
+        why: (if $says then "this row says it settles it" else $reason end),
+        near: (if $says then 0 elif $reason | endswith(" \($task)") then 1 else 2 end)}]
+  | {total: length, questions: ([.[] | select(.question)] | length),
+     shown: (sort_by([.near, (if .question then 0 else 1 end)]) | .[:10])};
 
 def free_letter($used):
-  first(("KLMNPQRSTUVWXYZABCDEFGHJ" / "")[] | . as $letter | select(any($used[]; startswith($letter)) | not));
+  [("KLMNPQRSTUVWXYZABCDEFGHJ" / "")[] | . as $letter | select(any($used[]; startswith($letter)) | not)][0];
 
-def settled_command($task; $calls; $used; $ask; $report; $tmp):
-  free_letter($used) as $letter
-  | [$calls[:6] | to_entries[] | .value + {key: "\($letter)\(.key + 1)"}] as $keyed
-  | ("\($tmp)/settled-\($task).json" | @sh) as $file
+def settled_command($task; $calls; $letter; $home_dir; $ask; $report; $dir):
+  [$calls[:6] | to_entries[] | .value + {key: "\($letter)\(.key + 1)"}] as $keyed
+  | ("\($dir)/settled-card.json" | @sh) as $file
   | ({q: ([$keyed[] | {(.key): {because: "<what shows it is settled>"}}] | add)} | tojson | @sh) as $card
-  | "  printf '%s' \($card) > \($file)",
+  | "  mkdir -p \($dir | @sh) && printf '%s' \($card) > \($file)",
     "  printf '%s\\n' "
       + ([$keyed[] | "\(.key) | Is this settled: \(.title | gsub("\\|"; "/") | sub("[?.!\\s]+$"; "") | one_cut(300))?"
           | @sh] | join(" "))
       + " \\",
-    "    | \($ask | @sh) open --form settled --title \("Looks settled after \($task)" | one_cut(120) | @sh)"
-      + " \\",
+    "    | FM_HOME=\($home_dir | @sh) \($ask | @sh) open --form settled"
+      + " --title \("Looks settled after \($task)" | one_cut(120) | @sh) \\",
     "      --short \("Looks settled after \($task)" | one_cut(64) | @sh)"
       + " --why \("\($task) is finished and these are still open" | one_cut(80) | @sh)"
       + (if $report == "" then "" else " --proof \("Report=\($report)" | @sh)" end)
       + " --card-file \($file)"
       + ([$keyed[] | " --gate " + ("\(.key)=\(.id)" | @sh)] | join(""));
 
-def landed_text($task; $calls; $used; $ask; $report; $tmp):
-  [$calls[] | select(.question)] as $questions
-  | [$calls[] | select(.question | not)] as $work
-  | if ($calls | length) == 0 then empty
+def landed_text($task; $calls; $used; $home_dir; $ask; $report; $dir):
+  [$calls.shown[] | select(.question)] as $questions
+  | [$calls.shown[] | select(.question | not)] as $work
+  | ($calls.total - ($calls.shown | length)) as $more
+  | free_letter($used) as $letter
+  | if $calls.total == 0 then empty
     else
       "calls this work may settle (\($task)):",
       ($questions[] | "  \(.id) (\(.why)): \(.title | one_cut(120))",
         (if .hold == "" then empty else "    held: \(.hold | gsub("\\s+"; " ") | one_cut(200))" end)),
       ($work[] | "  \(.id) (\(.why)): \(.title | one_cut(120))",
         "    a piece of work held for the captain, so no card: an answer must never mark work as Done"),
+      (if $more > 0 then "  (and \($more) more)" else empty end),
       (if ($questions | length) == 0 then empty
+       elif $letter == null then
+         "No card key letter is free, so there is no command: answer or close an open card,"
+           + " then run bin/fm-outcome.sh landed \($task)"
        else "Check each against what landed. To ask the captain whether they are settled"
-              + (if ($questions | length) > 6 then " (the first 6 of \($questions | length))" else "" end)
+              + (if $calls.questions > 6 then " (the first 6 of \($calls.questions))" else "" end)
               + ", fill in the <...> and run:",
-         settled_command($task; $questions; $used; $ask; $report; $tmp)
+         settled_command($task; $questions; $letter; $home_dir; $ask; $report; $dir)
        end)
     end;
 
@@ -250,8 +265,8 @@ $ARGS.named as $a
   elif $a.mode == "json" then view($a.home; $a.rows[0]; $a.live[0])
   elif $a.mode == "list" then view($a.home; $a.rows[0]; $a.live[0]) | list_text
   elif $a.mode == "check" then view($a.home; $a.rows[0]; $a.live[0]) | check_text($a.rows[0]; $a.since)
+  elif $a.mode == "calls" then settle_calls($a.task; $a.rows[0]; $a.related[0]; $a.carded[0])
   elif $a.mode == "landed" then
-    settle_calls($a.task; $a.rows[0]; $a.related[0]; $a.carded[0]) as $calls
-    | landed_text($a.task; $calls; $a.used[0]; $a.ask; $a.report; $a.tmp)
+    landed_text($a.task; $a.calls[0]; $a.used[0]; $a.home_dir; $a.ask; $a.report; $a.dir)
   else error("fm-outcome: unknown mode")
   end

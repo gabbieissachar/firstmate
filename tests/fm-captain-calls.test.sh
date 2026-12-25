@@ -71,7 +71,7 @@ test_rows_have_the_whole_shape() {
     id: "gate-question", state: "queued", kind: "captain", repo: "sample", title: "Which way, then?",
     captain: true, held: true, hold_kind: "captain", until: null, blocked_by: [], priority: null, reason: $reason,
     hold_set: "2026-02-03T04:05:06Z", origin: "scout-a", reports: ["data/scout-a/report.md"],
-    cut: false}')" "$got" "a held question has every field"
+    cut: false, title_cut: false}')" "$got" "a held question has every field"
   assert_equals true "$(row "$rows" gate-question '.created | test("^\\d{4}-\\d\\d-\\d\\d$")')" "created is a date"
   assert_contains "$(row "$rows" gate-question .body)" 'Captain hold origin: scout-a' "body is the row's text"
 
@@ -121,6 +121,11 @@ test_a_shortened_field_is_marked_and_cleaned() {
 
   rows=$(fm_calls_rows_json "$home" half-line no-such-row) || fail "the named rows could not be read"
   assert_equals 'scout-with-a-long-name' "$(row "$rows" half-line .origin)" "a named row is read in full"
+  assert_equals 'true,true' "$(row "$rows" long-one '[.cut, .title_cut] | join(",")')" "a cut title is marked"
+  rows=$(fm_calls_rows_json "$home" long-one) || fail "the long row could not be read"
+  assert_equals "false,false,${#long}" "$(row "$rows" long-one '[.cut, .title_cut, (.title | length) + 1] | join(",")')" \
+    "a named row has its title in full"
+  rows=$(fm_calls_rows_json "$home" half-line) || fail "the named row could not be read"
   assert_equals 500 "$(row "$rows" long-one '.body | length')" "a row not named is still cut"
   pass "a shortened title or body is marked, its notice removed, and a named row read in full"
 }

@@ -37,6 +37,8 @@
 #                       for the captain; the body gets the line
 #                       `Settles call: <call-id>` below the creation line, which
 #                       `fm-outcome.sh landed` reads.
+# tasks-axi answers an `add` of an id the backlog already has with success and
+# writes nothing, so with either flag such an `add` is refused.
 # With config/task-rules in the home, `add`, and `update` with --title, print one
 # warning on stderr for a title over 64 characters, and `add` with no --outcome,
 # in a home that has outcomes, prints one naming them. Neither refuses. Rows that
@@ -63,7 +65,8 @@
 # Refusals (exit 2, nothing run):
 #   - tasks-axi missing from PATH;
 #   - `add` with an --outcome that does not exist or is given with --mint, a
-#     --settles that is not a captain call, or either flag without a value;
+#     --settles that is not a captain call, either flag without a value, or
+#     either flag for an id the backlog already has;
 #   - a caller-supplied --file, because this command owns the addressing and
 #     tasks-axi would silently let the last --file win;
 #   - `add` (or its `create` alias) with --start, so neither spelling places a
@@ -173,12 +176,13 @@ ADD_OUTCOME=''
 ADD_SETTLES=''
 ADD_ID=''
 read_add_args() {
-  local kept=() words=() arg value_of='' mint=0 help=0 index=0
+  local kept=() words=() arg value_of='' mint=0 help=0 index=0 title='' has_title=0 rc=0
   for arg in "${ARGS[@]}"; do
     index=$((index + 1))
     case "$value_of" in
-      outcome) ADD_OUTCOME=$arg; value_of=''; continue ;;
-      settles) ADD_SETTLES=$arg; value_of=''; continue ;;
+      outcome) [ -n "$arg" ] || fail "--outcome needs a slug"; ADD_OUTCOME=$arg; value_of=''; continue ;;
+      settles) [ -n "$arg" ] || fail "--settles needs a task id"; ADD_SETTLES=$arg; value_of=''; continue ;;
+      title) title=$arg; has_title=1; kept+=("$arg"); value_of=''; continue ;;
       other) kept+=("$arg"); value_of=''; continue ;;
     esac
     case "$arg" in
@@ -187,6 +191,9 @@ read_add_args() {
       --outcome=*) ADD_OUTCOME=${arg#*=}; [ -n "$ADD_OUTCOME" ] || fail "--outcome needs a slug"; continue ;;
       --settles=*) ADD_SETTLES=${arg#*=}; [ -n "$ADD_SETTLES" ] || fail "--settles needs a task id"; continue ;;
       --kind|--repo|--body|--body-file|--blocked-by|--pr|--report|--priority|--prefix|--backend) value_of=other ;;
+      # tasks-axi also takes the title as a flag, with the id as the only word.
+      --title) value_of=title ;;
+      --title=*) title=${arg#*=}; has_title=1 ;;
       --mint) mint=1 ;;
       -h|--help) help=1 ;;
       -*) ;;
@@ -205,11 +212,17 @@ read_add_args() {
     return 0
   fi
   [ -z "$ADD_OUTCOME" ] || [ "$mint" = 0 ] || fail "--outcome cannot be used with --mint; assign the row after it has its id"
-  [ -z "$ADD_SETTLES" ] \
-    || "$SCRIPT_DIR/fm-captain-hold.sh" open "$ADD_SETTLES" >/dev/null \
-    || fail "--settles $ADD_SETTLES: that is not a row held for the captain"
+  if [ -n "$ADD_SETTLES" ]; then
+    "$SCRIPT_DIR/fm-captain-hold.sh" open "$ADD_SETTLES" >/dev/null || rc=$?
+    case "$rc" in
+      0) ;;
+      1) fail "--settles $ADD_SETTLES: that is not a row held for the captain" ;;
+      *) fail "--settles $ADD_SETTLES: cannot tell whether that row is held for the captain" ;;
+    esac
+  fi
   [ "$mint" = 0 ] || return 0
   ADD_ID=${words[0]-}
+  [ "$has_title" = 1 ] || title=${words[1]-}
   local slugs=''
   if [ -n "$ADD_OUTCOME" ]; then
     slugs=$("$SCRIPT_DIR/fm-outcome.sh" slugs) || fail "--outcome $ADD_OUTCOME: the outcomes cannot be read"
@@ -217,7 +230,7 @@ read_add_args() {
       || fail "--outcome $ADD_OUTCOME: there is no such outcome (bin/fm-outcome.sh list)"
   fi
   [ -f "$CONFIG/task-rules" ] || return 0
-  warn_long_title "${words[1]-}"
+  warn_long_title "$title"
   [ -z "$ADD_OUTCOME" ] || return 0
   if ! slugs=$("$SCRIPT_DIR/fm-outcome.sh" slugs 2>/dev/null); then
     warn "the outcomes file cannot be read; run bin/fm-outcome.sh check"
@@ -283,6 +296,10 @@ case "${1:-}" in
     exit $?
     ;;
 esac
+if [ -n "$ADD_ID" ] && [ -n "$ADD_OUTCOME$ADD_SETTLES" ] \
+  && tasks-axi show "$ADD_ID" </dev/null >/dev/null 2>&1; then
+  fail "the backlog already has $ADD_ID, so add would write nothing and --outcome or --settles would not apply (for an outcome: bin/fm-outcome.sh assign $ADD_ID --to <slug>)"
+fi
 [ -n "$ADD_OUTCOME" ] || exec tasks-axi ${ARGS[@]+"${ARGS[@]}"}
 tasks-axi "${ARGS[@]}" || exit $?
 # From the caller's directory, so a relative home still names the same one.
