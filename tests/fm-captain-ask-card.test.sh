@@ -408,7 +408,8 @@ test_an_answered_question_is_not_asked_again_without_a_reason() {
   printf 'Not yet.\n' > "$home/words.txt"
   env_of "$home" "$ROOT/bin/fm-captain-hold.sh" answer store-new --decision-file "$home/words.txt" --release >/dev/null \
     || fail "release failed"
-  assert_not_contains "$(ask "$home" before store-new)" "no card store-new" "only a closed row's resolution is read"
+  hold "$home" store-new "ask again"
+  assert_not_contains "$(ask "$home" before store-new)" "no card store-new" "a call that is held again is not read"
   assert_equals right "$(ask "$home" before store --json | jq -r '.answers[0].value')" "as JSON too"
   assert_equals "" "$(ask "$home" before other)" "other work has none"
 

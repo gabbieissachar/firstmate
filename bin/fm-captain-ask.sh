@@ -1435,7 +1435,7 @@ cmd_before() {
 $(printf '%s' "$rows" | jq -r --argjson family "$family" --slurpfile views <(printf '%s' "$views") '
     ([$views[0][] | .cards[]? | select(.value != null and .value != "later")
       | .gate | select(. != null) | .task, (.also[]?.task)]) as $carded
-    | .[] | select(.state == "done") | .id as $id
+    | .[] | select(.captain | not) | .id as $id
     | select(any($family[]; . == $id) and (any($carded[]; . == $id) | not)
              and (.cut or ((.body // "") | contains("Resolution recorded by fm-captain-hold."))))
     | $id')
