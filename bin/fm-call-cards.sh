@@ -472,7 +472,13 @@ cmd_next() {
     printf '%s\n' "$calls"
   else
     printf '%s' "$calls" | jq -r --arg mode text --argjson due "$DUE" -f "$JQ_PROG"
-    [ "$count" -gt 0 ] || printf 'fm-call-cards: no call needs a card\n' >&2
+    if [ "$count" -eq 0 ]; then
+      if [ "$(printf '%s' "$DUE" | jq -r '.need')" = 0 ]; then
+        printf 'fm-call-cards: no call needs a card\n' >&2
+      else
+        printf "fm-call-cards: the card for the answered rows takes the day's one place; --limit N lists the other calls\n" >&2
+      fi
+    fi
   fi
 }
 

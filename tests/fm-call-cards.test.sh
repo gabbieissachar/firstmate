@@ -453,7 +453,16 @@ test_answered_rows_come_back_on_one_settled_card() {
   assert_equals 'prepare 1: 8 answered rows still open' "$(cards "$home" due)" \
     "the answered rows do not take one place in the batch"
   assert_equals '[]' "$(cards "$home" next --json)" "next took the settled card's place"
-  assert_contains "$(cards "$home" next)" "bin/fm-call-cards.sh settled" "next did not point at the answered rows"
+  out=$(cards "$home" next 2>&1) || fail "next failed with only answered rows"
+  assert_contains "$out" "bin/fm-call-cards.sh settled" "next did not point at the answered rows"
+  assert_contains "$out" "no call needs a card" "next did not say that no call waits"
+  printf '1\n' > "$home/config/call-cards"
+  question "$home" waiting 'still without a card'
+  out=$(cards "$home" next 2>&1) || fail "next failed with the day's place taken"
+  assert_contains "$out" "takes the day's one place" "next did not say what took the day's place"
+  assert_not_contains "$out" "no call needs a card" "next denied a call that has no card"
+  axi "$home" rm waiting
+  rm -f -- "$home/config/call-cards"
 
   out=$(cards "$home" settled) || fail "settled failed"
   assert_contains "$out" "Answered rows still open: 6 of 8" "the rows are not six with a count"
