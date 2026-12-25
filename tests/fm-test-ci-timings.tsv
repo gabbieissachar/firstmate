@@ -186,6 +186,8 @@ tests/fm-lane-capacity-integration.test.sh	33504
 tests/fm-lane-vitals.test.sh	710
 tests/fm-launch-prompt-signals-live-e2e.test.sh	74
 tests/fm-lavish-url.test.sh	15407
+tests/fm-leader-summary-live-e2e.test.sh	550
+tests/fm-leader-summary.test.sh	5766
 tests/fm-lint-workflows.test.sh	1120
 tests/fm-lint.test.sh	411779
 tests/fm-live-gate.test.sh	13972
